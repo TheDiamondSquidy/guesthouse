@@ -340,6 +340,11 @@ pub struct Machine {
     /// with it, so it can't start the machine from that image instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_drive: Option<Drive>,
+    /// The host CPUs the VM is kept on, as taskset takes them: `0-7,16-23`. Empty lets it run on any.
+    /// When set it is used instead of `vcache_pin`. Left out of the file when empty, so an older build
+    /// can still read it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pin_cpus: String,
 }
 
 impl Machine {
@@ -401,6 +406,7 @@ impl Machine {
             auto_snapshot: None,
             throwaway: false,
             system_drive: None,
+            pin_cpus: String::new(),
         }
     }
 
@@ -652,6 +658,9 @@ impl Machine {
         found.extend(self.drive_problems());
         if self.vram_gib > max_vram_gib {
             found.push(format!("The video memory cap must be a whole number up to {max_vram_gib} GiB."));
+        }
+        if let Err(why) = crate::host::parse_cpu_list(&self.pin_cpus) {
+            found.push(format!("The CPUs for the machine: {why}"));
         }
         found
     }
