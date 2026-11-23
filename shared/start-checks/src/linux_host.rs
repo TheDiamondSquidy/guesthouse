@@ -144,6 +144,11 @@ pub struct StartFacts {
     pub ram_limit: u64,
     /// The PC's V-Cache threads, read for a machine pinned to them.
     pub vcache_threads: usize,
+    /// How many CPUs the user chose to keep the machine on, 0 when they chose none. Chosen CPUs take
+    /// the place of V-Cache pinning.
+    pub chosen_cpus: usize,
+    /// What to say when a chosen CPU isn't on this PC, if one isn't.
+    pub chosen_cpus_missing: Option<String>,
     /// Whether a machine running now runs on its disk.
     pub disk_in_use: bool,
     /// What is wrong with the drives it's given.
@@ -194,7 +199,16 @@ pub fn judge(facts: &StartFacts) -> Vec<String> {
     if u64::from(machine.ram_gib) > limit {
         found.push(format!("This PC can give a machine {limit} GiB at most right now."));
     }
-    if machine.vcache_pin {
+    if facts.chosen_cpus > 0 {
+        if let Some(missing) = &facts.chosen_cpus_missing {
+            found.push(missing.clone());
+        } else if machine.cores as usize > facts.chosen_cpus {
+            found.push(format!(
+                "{} CPUs are chosen for the machine, too few for {} cores.",
+                facts.chosen_cpus, machine.cores
+            ));
+        }
+    } else if machine.vcache_pin {
         let cpus = facts.vcache_threads;
         if cpus == 0 {
             found.push("This CPU has no V-Cache cores to pin to.".to_owned());
