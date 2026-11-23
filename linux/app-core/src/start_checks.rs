@@ -6,7 +6,7 @@ use crate::failure::Result;
 use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{NO_GPU_PART, gpu_ready};
 use crate::held_memory::used_by_others;
-use crate::host::{GIB, physical_cores, ram_limit_for};
+use crate::host::{self, GIB, physical_cores, ram_limit_for};
 use crate::host_drives::{OtherMachines, drive_problems};
 use crate::machine::{Kind, Machine, load_all};
 use crate::network_settings::{network_start_problems, other_machines};
@@ -185,6 +185,16 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let pc_cores = physical_cores(&context.cpus);
     let ram_limit = ram_limit_for(context, machine)?;
     let vcache_threads = if machine.fixed_pin() { preferred_cpus(&context.cpus).len() } else { 0 };
+    let chosen = machine.chosen_cpus();
+    let chosen_cpus_missing = if chosen.is_empty() {
+        None
+    } else {
+        let present = host::cpus_present(&context.cpus);
+        let missing: Vec<u32> = chosen.iter().copied().filter(|cpu| !present.contains(cpu)).collect();
+        (!missing.is_empty()).then(|| {
+            format!("This PC has no CPU {}. Choose from {}.", host::cpu_list(&missing), host::cpu_list(&present))
+        })
+    };
     let others = other_machines(context);
     let own_disks = image
         .map(String::as_str)
@@ -222,6 +232,8 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
         pc_cores,
         ram_limit,
         vcache_threads,
+        chosen_cpus: chosen.len(),
+        chosen_cpus_missing,
         disk_in_use,
         drive_problems,
         slot_taken,
@@ -492,6 +504,30 @@ mod tests {
         context.cpus = fake_cpus(&scratch, "few", &[32768; 4]);
         let found = start_problems(&context, &Machine { cores: 2, ..pinned }).unwrap();
         assert!(says(&found, "no set of cores"));
+    }
+
+    #[test]
+    fn chosen_cpus_must_exist_and_be_enough() {
+        let scratch = Scratch::new();
+        let (context, machine) = startable(&scratch);
+        let problems = |cpus: &str| {
+            start_problems(&context, &Machine { pin_cpus: cpus.to_owned(), ..machine.clone() }).unwrap()
+        };
+        assert!(problems("").is_empty() && problems("0-7").is_empty() && problems("8-15").is_empty());
+        assert!(says(&problems("0-3"), "too few for 8 cores"));
+        assert!(says(&problems("0-6,40"), "no CPU 40"));
+        // A list that can't be read is the machine's own problem, named before any start.
+        let broken = Machine { pin_cpus: "5-2".to_owned(), ..machine.clone() };
+        assert!(says(&broken.problems(0), "runs backwards"));
+    }
+
+    #[test]
+    fn chosen_cpus_take_the_place_of_vcache_pinning() {
+        let scratch = Scratch::new();
+        let (context, machine) = startable(&scratch);
+        // The fixture has no V-Cache cores, which alone would refuse the start.
+        let both = Machine { vcache_pin: true, pin_cpus: "0-7".to_owned(), ..machine };
+        assert!(!says(&start_problems(&context, &both).unwrap(), "V-Cache"));
     }
 
     #[test]

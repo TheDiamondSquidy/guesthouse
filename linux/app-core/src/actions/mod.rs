@@ -233,8 +233,13 @@ pub fn plan_for(context: &Context, machine: &Machine, boot: Boot) -> VmPlan {
     let mates = card_mates(machine, &other_machines(context), &setup_card(context));
     let cap = video_cap(machine, &mates, max_vram_gib_for(context, machine));
     let mut plan = VmPlan::new(context, machine, boot, context.slot, cap);
-    if machine.fixed_pin() {
-        pin(context, machine, &mut plan);
+    // CPUs the user chose win over the PC's preferred cores, as long as the machine isn't set to use
+    // the entire CPU. An unreadable list never gets here: the start checks refuse it first.
+    let chosen = machine.chosen_cpus();
+    if !chosen.is_empty() {
+        pin(context, machine, &mut plan, &chosen);
+    } else if machine.fixed_pin() {
+        pin(context, machine, &mut plan, &preferred_cpus(&context.cpus));
     }
     plan
 }
@@ -242,12 +247,11 @@ pub fn plan_for(context: &Context, machine: &Machine, boot: Boot) -> VmPlan {
 /// Keeps a pinned machine's plan to its cores: a CPU for each vCPU and the rest for QEMU's own
 /// threads where that can be had, and the whole set otherwise. Only the plain and the Windows
 /// machine's guest is told of threads: the others' own arguments say one thread to a core.
-fn pin(context: &Context, machine: &Machine, plan: &mut VmPlan) {
-    let set = preferred_cpus(&context.cpus);
-    plan.pin = Some(cpu_list(&set));
+fn pin(context: &Context, machine: &Machine, plan: &mut VmPlan, set: &[u32]) {
+    plan.pin = Some(cpu_list(set));
     let pairs = machine.kind != Kind::Linux && !machine.macos() && !machine.android();
     let taken = crate::pin_layout::taken_cpus(context);
-    if let Some(layout) = crate::pin_layout::layout(&context.cpus, &set, machine.cores, &taken, pairs) {
+    if let Some(layout) = crate::pin_layout::layout(&context.cpus, set, machine.cores, &taken, pairs) {
         plan.pin = Some(cpu_list(&layout.rest));
         plan.thread_pairs = layout.pairs;
         plan.topoext = layout.pairs && crate::pin_layout::has_topoext(&context.processes);

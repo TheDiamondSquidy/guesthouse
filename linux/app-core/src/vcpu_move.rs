@@ -116,11 +116,23 @@ fn set_of(root: &Path, machine: &Machine, target: &Target) -> std::result::Resul
             }
             Some(cpus.clone())
         }
-        // A machine pinned to cores goes back on them, and one that isn't, or whose CPU has no cores
-        // to pin to any more, back on every CPU.
-        Target::All if machine.fixed_pin() => Some(preferred_cpus(root)).filter(|cpus| !cpus.is_empty()),
-        Target::All => None,
+        // A machine pinned to cores, or to CPUs its user chose, goes back on them, and one that isn't,
+        // or whose CPU has no cores to pin to any more, back on every CPU.
+        Target::All => machine_set(root, machine),
     })
+}
+
+/// The CPUs a machine is kept on when it isn't being moved: those the user chose, else the PC's
+/// preferred cores for a pinned one, else `None` for every CPU.
+fn machine_set(root: &Path, machine: &Machine) -> Option<Vec<u32>> {
+    let chosen = machine.chosen_cpus();
+    if !chosen.is_empty() {
+        Some(chosen)
+    } else if machine.fixed_pin() {
+        Some(preferred_cpus(root)).filter(|cpus| !cpus.is_empty())
+    } else {
+        None
+    }
 }
 
 /// Where `vcpus` vCPUs in the shape given go for `target`, with `taken` the CPUs other machines'

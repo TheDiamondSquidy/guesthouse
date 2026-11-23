@@ -56,6 +56,16 @@ impl Machine {
     pub(crate) fn fixed_pin(&self) -> bool {
         self.vcache_pin && !self.entire_cpu()
     }
+
+    /// The CPUs the user chose to keep the machine on, none if they chose none, or if the machine is set
+    /// to use the entire CPU, which the chosen CPUs stay saved under. An unreadable list is none too:
+    /// the start checks refuse it before it is used.
+    pub(crate) fn chosen_cpus(&self) -> Vec<u32> {
+        if self.entire_cpu() {
+            return Vec::new();
+        }
+        crate::host::parse_cpu_list(&self.pin_cpus).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
