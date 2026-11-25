@@ -153,6 +153,10 @@ pub struct StartFacts {
     pub chosen_cpus: usize,
     /// What to say when a chosen CPU isn't on this PC, if one isn't.
     pub chosen_cpus_missing: Option<String>,
+    /// Whether the machine pins each vCPU with no CPUs chosen and no V-Cache pinning to say where.
+    pub pin_vcpus_needs_cpus: bool,
+    /// What to say when a CPU chosen for the emulator isn't on this PC, if one isn't.
+    pub emulator_cpus_missing: Option<String>,
     /// Whether a machine running now runs on its disk.
     pub disk_in_use: bool,
     /// What is wrong with the drives it's given.
@@ -223,6 +227,10 @@ pub fn judge(facts: &StartFacts) -> Vec<String> {
             ));
         }
     }
+    if facts.pin_vcpus_needs_cpus {
+        found.push("Pinning each vCPU needs CPUs chosen for the machine, or V-Cache pinning.".to_owned());
+    }
+    found.extend(facts.emulator_cpus_missing.clone());
     if facts.disk_in_use {
         found.push(ALREADY_RUNNING.to_owned());
     }
