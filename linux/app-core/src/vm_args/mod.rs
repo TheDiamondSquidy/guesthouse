@@ -161,6 +161,8 @@ pub struct VmPlan {
     /// it runs; nothing but this PC can reach it. QEMU picks the port, and its monitor says which.
     pub remote_view_forward: bool,
     pub cores: u32,
+    /// QEMU's `-smp` words: with hyperthreading on the host, the guest's cores have its threads too.
+    pub smp: String,
     pub ram: String,
     pub screen: String,
     pub disk: String,
@@ -278,6 +280,7 @@ impl VmPlan {
             app_windows_forward: crate::app_windows::is_on(context, machine),
             remote_view_forward: machine.kind == crate::machine::Kind::Windows,
             cores: machine.cores,
+            smp: crate::host::smp_topology(&context.cpus, machine.cores),
             ram: format!("{}G", machine.ram_gib),
             // Its device takes any size, where the VGA only has the firmware's.
             screen: if machine.macos() || machine.android() {
