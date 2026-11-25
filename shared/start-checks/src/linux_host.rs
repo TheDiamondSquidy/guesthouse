@@ -41,6 +41,8 @@ pub struct MachineFacts {
     /// Its video memory cap in GiB, or 0 for none.
     pub vram_gib: u32,
     pub vcache_pin: bool,
+    /// Whether it is to have the whole card, not what the host's desktop leaves of it.
+    pub vram_whole_card: bool,
     /// Where the card it was given is, or empty for setup's NVIDIA card.
     pub own_card: String,
 }
@@ -106,10 +108,12 @@ pub fn shared_problems(machine: &MachineFacts, others: &[MachineFacts], facts: &
 }
 
 /// The cap a machine starts with: its own, or what `others`, the machines running on its card, leave.
-/// Alone on its card it needs none.
+/// Alone on its card it needs none, unless it is to have the whole card: the daemon with no cap keeps
+/// the host's share back, so such a machine is given the card's size as its cap.
 pub fn video_cap(machine: &MachineFacts, others: &[MachineFacts], max_vram_gib: u32) -> u32 {
     match (machine.vram_gib, others.is_empty()) {
         (0, false) => video_memory_left(others, max_vram_gib),
+        (0, true) if machine.vram_whole_card => max_vram_gib,
         (cap, _) => cap,
     }
 }

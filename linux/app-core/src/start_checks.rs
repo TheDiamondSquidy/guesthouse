@@ -49,6 +49,7 @@ pub fn facts_of(machine: &Machine) -> MachineFacts {
         ram_gib: machine.ram_gib,
         vram_gib: machine.vram_gib,
         vcache_pin: machine.vcache_pin,
+        vram_whole_card: machine.vram_whole_card,
         own_card: machine.amd_gpu.clone(),
     }
 }
@@ -491,6 +492,15 @@ mod tests {
         let (context, machine) = startable(&scratch);
         let found = start_problems(&context, &Machine { vcache_pin: true, ..machine }).unwrap();
         assert!(says(&found, "no V-Cache"));
+    }
+
+    #[test]
+    fn a_machine_with_the_whole_card_is_capped_at_it_and_others_at_their_own() {
+        let whole = Machine { vram_whole_card: true, ..Machine::new("w", "W", "/d", "/v") };
+        assert_eq!(video_cap(&whole, &[], 8), 8, "no cap means the whole card for it");
+        assert_eq!(video_cap(&Machine { vram_gib: 5, ..whole.clone() }, &[], 8), 5, "its own cap still wins");
+        assert_eq!(video_cap(&Machine { vram_whole_card: false, ..whole.clone() }, &[], 6), 0, "as ever");
+        assert_eq!(video_cap(&whole, &[], 0), 0, "a card setup doesn't know has nothing to cap by");
     }
 
     #[test]
