@@ -20,16 +20,16 @@ pub const CARD_MEMORY_FIELD: &str = "card_memory_mib";
 /// Every NVIDIA card's memory in MiB, by its address, in `setup.json`. A setup from before machines
 /// had their own NVIDIA card has none.
 pub const CARD_MEMORIES_FIELD: &str = "card_memories";
-/// The host keeps an eighth of the card, and at least 2 GiB, for its desktop, but never more than
-/// half of it. The daemon's own budget, in guesthouse-core's `config.rs`, is the same.
-const HOST_SHARE: u64 = 8;
-const HOST_MINIMUM_GIB: u64 = 2;
-const HOST_MOST_PART: u64 = 2;
-/// amdgpu's files in an AMD card's PCI folder: its video memory, the system memory its GART
-/// reaches, and the maker of its memory chips, which an APU's carve-out of system RAM has none of.
-const AMD_VIDEO_MEMORY: &str = "mem_info_vram_total";
-const AMD_GART_MEMORY: &str = "mem_info_gtt_total";
-const AMD_MEMORY_MAKER: &str = "mem_info_vram_vendor";
+    /// The host keeps an eighth of the card, and at least 2 GiB, for its desktop, but never more than
+    /// half of it. The daemon's own budget, in guesthouse-core's `config.rs`, is the same.
+    const HOST_SHARE: u64 = 8;
+    const HOST_MINIMUM_GIB: u64 = 2;
+    const HOST_MOST_PART: u64 = 2;
+    /// amdgpu's files in an AMD card's PCI folder: its video memory, the system memory its GART
+    /// reaches, and the maker of its memory chips, which an APU's carve-out of system RAM has none of.
+    const AMD_VIDEO_MEMORY: &str = "mem_info_vram_total";
+    const AMD_GART_MEMORY: &str = "mem_info_gtt_total";
+    const AMD_MEMORY_MAKER: &str = "mem_info_vram_vendor";
 
 pub type Fields = Map<String, Value>;
 

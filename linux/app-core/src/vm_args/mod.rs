@@ -171,6 +171,8 @@ pub struct VmPlan {
     /// view's forward rather than QEMU: for a Windows machine on passt. See `remote_view_forward.rs`.
     pub remote_view_passt_port: Option<u16>,
     pub cores: u32,
+    /// QEMU's `-smp` words: with hyperthreading on the host, the guest's cores have its threads too.
+    pub smp: String,
     pub ram: String,
     pub screen: String,
     /// The disk image. Empty for a machine that starts from `system_drive`.
@@ -305,6 +307,7 @@ impl VmPlan {
                 .then(remote_view_forward::free_loopback_udp_port)
                 .flatten(),
             cores: machine.cores,
+            smp: crate::host::smp_topology(&context.cpus, machine.cores),
             ram: format!("{}G", machine.ram_gib),
             // Its device takes any size, where the VGA only has the firmware's.
             screen: if machine.macos() || machine.android() {
