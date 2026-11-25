@@ -196,6 +196,10 @@ pub struct VmPlan {
     pub tpm: Option<PathBuf>,
     /// CPUs to run on, as taskset takes them.
     pub pin: Option<String>,
+    /// Where each thread of QEMU goes once it is running, when they are pinned one by one.
+    pub thread_pins: Option<crate::thread_pins::ThreadPins>,
+    /// Whether the guest's CPU takes the host's invariant TSC and cache sizes.
+    pub cpu_tuning: bool,
     pub share: Option<String>,
     /// The key the share is served under: see [`crate::agent::share_key`].
     pub share_key: String,
@@ -326,6 +330,8 @@ impl VmPlan {
             vars: machine.vars.clone(),
             tpm: machine.tpm.then(|| machine.tpm_folder(context)),
             pin: None,
+            thread_pins: None,
+            cpu_tuning: machine.cpu_tuning,
             share: Some(machine.share.clone()).filter(|share| !share.is_empty()),
             // Without its key the share's program serves nothing, and the guest is told the folder
             // didn't come: see `apply_share`, which makes the key the same way.
