@@ -254,7 +254,7 @@ fn tell_screen(id: &str, wanted: crate::screen_size::Wanted) -> Result<crate::sc
     }
     let told = crate::screen_size::send(id, &launch.host_control, wanted)?;
     if let Told::Applied(mode) = &told {
-        // A Linux machine starts in it next time (store::default_modes). A folder that cannot be
+        // The machine starts in it next time (store::default_modes). A folder that cannot be
         // written to only loses that: the size was applied all the same.
         let folder = std::path::Path::new(&machine.folder);
         let _ = store::remember_screen_mode(folder, &machine.kind, mode);
