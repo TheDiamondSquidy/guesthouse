@@ -192,13 +192,13 @@ pub unsafe extern "C" fn guesthouse_machine_set_graphics(
     })
 }
 
-/// Records the size machine `id`'s screen should be so that it fills its window: the pixels and
-/// the scaling (100 or 200). For a running machine on the guarded path it is sent to the
-/// graphics process as its display mode, at most one a second (`screen_size::send`), so this
-/// can wait a second or more: call it off the main thread. Returns `{"ok": true, "applied":
-/// true, "mode": "WxH@60"}` when the graphics process took it, `{"ok": true, "applied": false,
-/// "why": "..."}` when it was not sent (QEMU's own device, a machine that is not running, or a
-/// newer size sent in its place), or `{"error": "..."}`.
+/// Records the size machine `id`'s screen should be so that it fills its window: the pixels,
+/// the scaling (100 or 200), and refresh rate (`refresh_hz`, 0 for 60 Hz). For a running machine on
+/// the guarded path it is sent to the graphics process as its display mode, at most one a second
+/// (`screen_size::send`), so this can wait a second or more: call it off the main thread. Returns
+/// `{"ok": true, "applied": true, "mode": "WxH@R"}` when the graphics process took it, `{"ok":
+/// true, "applied": false, "why": "..."}` when it was not sent (QEMU's own device, a machine that
+/// is not running, or a newer size sent in its place), or `{"error": "..."}`.
 ///
 /// # Safety
 /// `id` is null or points to a nul-terminated string.
@@ -208,13 +208,19 @@ pub unsafe extern "C" fn guesthouse_machine_set_wanted_screen(
     width_px: u32,
     height_px: u32,
     scaling_percent: u32,
+    refresh_hz: u32,
 ) -> *mut c_char {
     // SAFETY: passed on from the caller.
     let id = unsafe { text(id) };
     let Some(id) = id else {
         return into_c_string(error_json("the machine is not text"));
     };
-    let wanted = crate::screen_size::Wanted { width_px, height_px, scaling_percent };
+    let wanted = crate::screen_size::Wanted {
+        width_px,
+        height_px,
+        scaling_percent,
+        refresh_hz: crate::screen_size::clamp_refresh_hz(refresh_hz),
+    };
     if let Err(error) = crate::screen_size::record(id, wanted) {
         return into_c_string(error_json(&error));
     }
@@ -248,7 +254,7 @@ fn tell_screen(id: &str, wanted: crate::screen_size::Wanted) -> Result<crate::sc
     }
     let told = crate::screen_size::send(id, &launch.host_control, wanted)?;
     if let Told::Applied(mode) = &told {
-        // A Linux machine starts in it next time (store::default_modes). A folder that cannot be
+        // The machine starts in it next time (store::default_modes). A folder that cannot be
         // written to only loses that: the size was applied all the same.
         let folder = std::path::Path::new(&machine.folder);
         let _ = store::remember_screen_mode(folder, &machine.kind, mode);

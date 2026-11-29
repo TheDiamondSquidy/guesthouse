@@ -112,6 +112,7 @@ targets:
       - App/InstallStatus.swift
       - App/InstallText.swift
       - App/GuestPassword.swift
+      - App/ScreenCursor.swift
       - App/ScreenSizing.swift
       - App/ProblemText.swift
       - App/ReportText.swift

@@ -165,7 +165,7 @@ struct ruxnpvg_get_param {
 // the GPU writes it; user_address is 0.
 #define RUXNPVG_BO_NO_CPU		2
 // At most this many bytes and pixels a side; Linux takes 64 MiB and 8192.
-#define RUXNPVG_SURFACE_MAX_BYTES	(16ULL << 20)
+#define RUXNPVG_SURFACE_MAX_BYTES	(64ULL << 20)
 #define RUXNPVG_SURFACE_MAX_SIDE	8192
 // How many surfaces one handle can have.
 #define RUXNPVG_MAX_SURFACES		512

@@ -218,16 +218,17 @@ static D3DDDIFORMAT ddi_format(unsigned int dxgi)
 NTSTATUS ruxnwddm_describe_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_DESCRIBEALLOCATION *args)
 {
 	const RUXNWDDM_ALLOCATION *al = args->hAllocation;
+	ULONG hz;
 
-	UNREFERENCED_PARAMETER(a);
 	if (!al)
 		return STATUS_INVALID_PARAMETER;
+	hz = (ULONG)InterlockedCompareExchange(&a->active_refresh_hz, 0, 0);
 	args->Width = al->info.width;
 	args->Height = al->info.height;
 	args->Format = ddi_format(al->info.format);
 	args->MultisampleMethod.NumSamples = 1;
 	args->MultisampleMethod.NumQualityLevels = 0;
-	args->RefreshRate.Numerator = RUXNWDDM_REFRESH_HZ;
+	args->RefreshRate.Numerator = hz ? hz : RUXNWDDM_REFRESH_HZ;
 	args->RefreshRate.Denominator = 1;
 	args->PrivateDriverFormatAttribute = 0;
 	return STATUS_SUCCESS;

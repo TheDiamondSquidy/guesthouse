@@ -17,6 +17,7 @@ pub mod fake;
 pub mod fedora;
 pub mod fetch;
 pub mod machine;
+pub mod net_driver;
 pub mod password;
 pub mod plan;
 pub mod runner;

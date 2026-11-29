@@ -188,13 +188,11 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     add(&["-qmp", &format!("unix:{},server,nowait", value(&launch.control_socket))]);
     // QEMU takes all after `file:` as the path, commas too.
     add(&["-serial", &format!("file:{}", path(&launch.run_dir.join("serial.log")))]);
-    // Only a Linux machine has a network, and its scale as a file for the guest to read.
+    // Every guest gets QEMU's user-mode NAT on virtio-net-pci (host loopback blocked).
+    // Linux has an inbox virtio-net driver; Windows installs WHQL-signed NetKVM at first logon,
+    // which also keeps Windows 11 OOBE offline so unattended local-account setup stays fast.
     let linux = launch.kind == LINUX;
-    if linux {
-        add(&["-netdev", NETWORK, "-device", NETWORK_DEVICE]);
-    } else {
-        add(&["-nic", "none"]);
-    }
+    add(&["-netdev", NETWORK, "-device", NETWORK_DEVICE]);
     // Windows keeps the clock in local time, Linux in UTC.
     add(&["-rtc", if linux { "base=utc" } else { "base=localtime" }]);
     if linux {
@@ -258,6 +256,19 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         Graphics::Guarded => add(&["-device", &forwarding_device(launch)]),
     }
     args
+}
+
+/// Rewrites each `WxH@R` entry in `modes` to advertise `refresh_hz` (clamped to `1..=240`),
+/// preserving any string that does not contain `@`.
+pub fn modes_at_refresh(modes: &[String], refresh_hz: u16) -> Vec<String> {
+    let hz = crate::screen_size::clamp_refresh_hz(u32::from(refresh_hz));
+    modes
+        .iter()
+        .map(|mode| match mode.split_once('@') {
+            Some((size, _)) => format!("{size}@{hz}"),
+            None => mode.clone(),
+        })
+        .collect()
 }
 
 /// The arguments for `guesthouse-pvg-host`, in run.sh's order. No `--window`: the picture goes
@@ -423,8 +434,10 @@ mod tests {
             "unix:/s/Run/win/qmp.sock,server,nowait",
             "-serial",
             "file:/s/Run/win/serial.log",
-            "-nic",
-            "none",
+            "-netdev",
+            "user,id=net,host-loopback=off",
+            "-device",
+            "virtio-net-pci,netdev=net,romfile=",
             "-rtc",
             "base=localtime",
             "-device",
@@ -456,9 +469,8 @@ mod tests {
         assert_eq!(got.len(), want.len());
     }
 
-    /// A Linux machine's line is the Windows one with the user-mode network and its card in
-    /// place of `-nic none`, the clock in UTC and the scale file after `-rtc`, on either path;
-    /// nothing else moves.
+    /// A Linux machine's line is the Windows one with the clock in UTC and the scale file after
+    /// `-rtc`, on either path; both get the user-mode network and `virtio-net-pci`.
     #[test]
     fn a_linux_machine_gets_a_network_and_its_scale_and_nothing_else_changes() {
         for (graphics, windows) in
@@ -467,12 +479,6 @@ mod tests {
             let linux = Launch { graphics, kind: LINUX.into(), scale: 1, ..launch() };
             let got = qemu_args(&linux);
             let mut want = windows.clone();
-            let nic = want.iter().position(|arg| arg == "-nic").unwrap();
-            assert_eq!(want[nic + 1], "none");
-            assert_eq!(want[nic + 2], "-rtc");
-            let network =
-                ["-netdev", "user,id=net,host-loopback=off", "-device", "virtio-net-pci,netdev=net,romfile="];
-            want.splice(nic..nic + 2, network.map(String::from));
             let rtc = want.iter().position(|arg| arg == "-rtc").unwrap();
             assert_eq!(want[rtc + 1], "base=localtime");
             want[rtc + 1] = "base=utc".into();
@@ -504,8 +510,17 @@ mod tests {
             let other = Launch { kind: kind.into(), scale: 1, ..guarded() };
             let args = qemu_args(&other);
             assert!(!args.iter().any(|arg| arg == "-fw_cfg"), "{kind}");
-            assert!(args.windows(2).any(|pair| pair == ["-nic", "none"]), "{kind}");
+            assert!(args.windows(2).any(|pair| pair == ["-netdev", NETWORK]), "{kind}");
+            assert!(args.windows(2).any(|pair| pair == ["-device", NETWORK_DEVICE]), "{kind}");
         }
+    }
+
+    #[test]
+    fn modes_at_refresh_updates_rate_and_clamps_bounds() {
+        let base = vec!["1280x800@60".into(), "1920x1080@120".into(), "plain".into()];
+        assert_eq!(modes_at_refresh(&base, 240), vec!["1280x800@240", "1920x1080@240", "plain"]);
+        assert_eq!(modes_at_refresh(&base, 0), vec!["1280x800@60", "1920x1080@60", "plain"]);
+        assert_eq!(modes_at_refresh(&base, 500), vec!["1280x800@240", "1920x1080@240", "plain"]);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! the app says how many points the window is, how many pixels the screen should have and the
 //! scaling to set (200 for Sharp, 100 for Standard). The last answer for each machine is
 //! recorded. For a running machine on the guarded path it is also sent to the graphics process
-//! as its one display mode (`modes WxH@60` on the control socket), which offers it to the guest;
+//! as its one display mode (`modes WxH@R` on the control socket), which offers it to the guest;
 //! a guest whose driver follows the device's modes (our Linux driver does) takes it. At most one
 //! a second for each machine, the last one winning. QEMU's own device takes no size from the
 //! app. The scaling is not sent: a Linux guest is given its scale when it starts
@@ -20,12 +20,23 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The default refresh rate when none is named or 0 is passed.
+pub const DEFAULT_REFRESH_HZ: u16 = 60;
+/// The highest refresh rate offered to a guest (`store::is_mode` accepts 1..=240).
+pub const MAX_REFRESH_HZ: u16 = 240;
+
 /// What the app asks the machine's screen to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Wanted {
     pub width_px: u32,
     pub height_px: u32,
     pub scaling_percent: u32,
+    pub refresh_hz: u16,
+}
+
+/// Clamps a requested refresh rate into `1..=MAX_REFRESH_HZ`, defaulting `0` to `DEFAULT_REFRESH_HZ`.
+pub fn clamp_refresh_hz(hz: u32) -> u16 {
+    if hz == 0 { DEFAULT_REFRESH_HZ } else { hz.clamp(1, u32::from(MAX_REFRESH_HZ)) as u16 }
 }
 
 /// The scalings that mean something to a guest.
@@ -79,7 +90,8 @@ pub enum Told {
 pub fn mode_for(wanted: Wanted) -> String {
     let width = wanted.width_px.min(MOST_PIXELS.0) & !7;
     let height = wanted.height_px.min(MOST_PIXELS.1);
-    format!("{width}x{height}@60")
+    let hz = clamp_refresh_hz(u32::from(wanted.refresh_hz));
+    format!("{width}x{height}@{hz}")
 }
 
 /// For each machine: when a size was last sent, and the number of the newest one asked for.
@@ -155,8 +167,8 @@ mod tests {
 
     #[test]
     fn the_last_size_asked_for_is_the_one_kept() {
-        let first = Wanted { width_px: 2360, height_px: 1392, scaling_percent: 200 };
-        let second = Wanted { width_px: 1180, height_px: 696, scaling_percent: 100 };
+        let first = Wanted { width_px: 2360, height_px: 1392, scaling_percent: 200, refresh_hz: 60 };
+        let second = Wanted { width_px: 1180, height_px: 696, scaling_percent: 100, refresh_hz: 240 };
         assert_eq!(last("screen-size-test"), None);
         record("screen-size-test", first).unwrap();
         record("screen-size-test", second).unwrap();
@@ -165,10 +177,17 @@ mod tests {
 
     #[test]
     fn the_mode_sent_is_a_multiple_of_8_wide_and_no_larger_than_the_window_offers() {
-        let wanted = |width_px, height_px| Wanted { width_px, height_px, scaling_percent: 200 };
-        assert_eq!(mode_for(wanted(2560, 1440)), "2560x1440@60");
-        assert_eq!(mode_for(wanted(2362, 1392)), "2360x1392@60");
-        assert_eq!(mode_for(wanted(7680, 4320)), "5120x2880@60");
+        let wanted = |width_px, height_px, refresh_hz| Wanted {
+            width_px,
+            height_px,
+            scaling_percent: 200,
+            refresh_hz,
+        };
+        assert_eq!(mode_for(wanted(2560, 1440, 60)), "2560x1440@60");
+        assert_eq!(mode_for(wanted(2362, 1392, 120)), "2360x1392@120");
+        assert_eq!(mode_for(wanted(7680, 4320, 240)), "5120x2880@240");
+        assert_eq!(mode_for(wanted(1920, 1080, 0)), "1920x1080@60");
+        assert_eq!(mode_for(wanted(1920, 1080, 500)), "1920x1080@240");
     }
 
     /// A stand-in graphics process on a socket of its own: answers every line it is given with
@@ -190,7 +209,7 @@ mod tests {
     }
 
     fn sized(width_px: u32) -> Wanted {
-        Wanted { width_px, height_px: 800, scaling_percent: 100 }
+        Wanted { width_px, height_px: 800, scaling_percent: 100, refresh_hz: 60 }
     }
 
     #[test]
@@ -230,9 +249,9 @@ mod tests {
 
     #[test]
     fn nothing_that_is_not_a_screen_is_kept() {
-        let empty = Wanted { width_px: 0, height_px: 10, scaling_percent: 100 };
+        let empty = Wanted { width_px: 0, height_px: 10, scaling_percent: 100, refresh_hz: 60 };
         assert!(record("screen-size-bad", empty).is_err());
-        let odd = Wanted { width_px: 10, height_px: 10, scaling_percent: 150 };
+        let odd = Wanted { width_px: 10, height_px: 10, scaling_percent: 150, refresh_hz: 60 };
         assert!(record("screen-size-bad", odd).unwrap_err().contains("150%"));
         assert_eq!(last("screen-size-bad"), None);
     }

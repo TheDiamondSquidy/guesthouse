@@ -28,13 +28,22 @@
 #include "pvg.h"
 
 #define VSYNC_PERIOD_MS		16
-#define VSYNC_PERIOD_100NS	166667LL	// 60 Hz, for the high-resolution timer
 #define VSYNC_CATCH_UP_100NS	10000LL		// the soonest the timer is re-armed for, 1 ms
 #define COPY_EVERY_VSYNCS	4	// about 15 copies a second at most
 #define TICKS_PER_MS		10000LL
+#define HOTPLUG_PULSE_MS	100LL
 // What the early framebuffer is painted once the display shows surfaces: a
 // colour no desktop has, so a picture from it could never pass for ours.
 #define EFB_MARKER		0x00ff00ffU	// magenta, as B, G, R, A bytes
+
+static LONGLONG vsync_period_100ns(RUXNWDDM_ADAPTER *a)
+{
+	LONG hz = InterlockedCompareExchange(&a->active_refresh_hz, 0, 0);
+
+	if (hz <= 0 || hz > RUXNWDDM_MAX_REFRESH_HZ)
+		hz = RUXNWDDM_REFRESH_HZ;
+	return 10000000LL / (LONGLONG)hz;
+}
 
 // At the interrupt's level, under the graphics kernel's lock.
 static BOOLEAN report_vsync(PVOID context)
@@ -103,29 +112,40 @@ static void vsync_dpc(PKDPC dpc, PVOID context, PVOID arg1, PVOID arg2)
 
 static EXT_CALLBACK vsync_high_res;
 
-// Arms the one-shot timer for the next slot of an absolute 60 Hz schedule.
+// Arms the one-shot timer for the next slot of an absolute VSync schedule at the active refresh rate.
 // A periodic timer re-arms from its own late expiry, so under the
 // hypervisor every lateness added up (expiries every 17.1 to 17.4 ms, about
 // 52 vertical blanks a second, rn20); here a late callback only shortens
 // the next gap, as viogpu3d does. A callback more than a period late gets
-// one more blank about a millisecond later rather than losing the slot; one
-// more than two periods late moves the schedule on.
+// one more blank about a catch-up delay later rather than losing the slot;
+// more than two periods late (or shifted across a rate change) moves the schedule on.
 static void vsync_arm(RUXNWDDM_ADAPTER *a)
 {
 	LONGLONG now = (LONGLONG)KeQueryInterruptTime();
+	LONGLONG period = vsync_period_100ns(a);
+	LONGLONG catch_up = min(VSYNC_CATCH_UP_100NS, period / 4);
 	LONGLONG wait;
 
-	a->flip.next_due += VSYNC_PERIOD_100NS;
-	if (a->flip.next_due + 2 * VSYNC_PERIOD_100NS <= now) {
-		a->flip.next_due = now + VSYNC_PERIOD_100NS;
-		a->flip.vsyncs_resynced++;
-	} else if (a->flip.next_due <= now) {
-		a->flip.vsyncs_late++;
+	if (InterlockedExchange(&a->flip.rate_reset, 0)) {
+		a->flip.next_due = now + period;
+	} else {
+		a->flip.next_due += period;
+		if (a->flip.next_due + 2 * period <= now || a->flip.next_due > now + 2 * period) {
+			a->flip.next_due = now + period;
+			a->flip.vsyncs_resynced++;
+		} else if (a->flip.next_due <= now) {
+			a->flip.vsyncs_late++;
+		}
 	}
 	wait = a->flip.next_due - now;
-	if (wait < VSYNC_CATCH_UP_100NS)
-		wait = VSYNC_CATCH_UP_100NS;
+	if (wait < catch_up)
+		wait = catch_up;
 	ExSetTimer(a->flip.high_res_timer, -wait, 0, NULL);
+}
+
+void ruxnwddm_flip_rate_changed(RUXNWDDM_ADAPTER *a)
+{
+	InterlockedExchange(&a->flip.rate_reset, 1);
 }
 
 static void vsync_high_res(PEX_TIMER timer, PVOID context)
@@ -228,6 +248,46 @@ static void copy_primary(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 	a->present.presents++;
 }
 
+// Pulses target connection status at PASSIVE_LEVEL so Windows re-reads
+// RecommendMonitorModes and switches to the host's updated preferred mode.
+static void notify_modes_changed(RUXNWDDM_ADAPTER *a)
+{
+	DXGK_CHILD_STATUS child_status;
+	LARGE_INTEGER delay;
+	KIRQL irql;
+	BOOLEAN mismatch;
+
+	if (!a->started || a->flip.stopping || !a->flip.powered ||
+	    !a->dxgk.DxgkCbIndicateChildStatus)
+		return;
+	KeAcquireSpinLock(&a->mode_lock, &irql);
+	mismatch = a->mode_count > 0 &&
+		   (!a->mode_set ||
+		    a->modes[0].width != a->active_mode.width ||
+		    a->modes[0].height != a->active_mode.height ||
+		    a->modes[0].refresh_hz != a->active_mode.refresh_hz);
+	KeReleaseSpinLock(&a->mode_lock, irql);
+	if (!mismatch)
+		return;
+
+	RtlZeroMemory(&child_status, sizeof(child_status));
+	child_status.Type = StatusConnection;
+	child_status.ChildUid = RUXNWDDM_TARGET_ID;
+
+	InterlockedExchange(&a->hotplug_connected, 0);
+	child_status.HotPlug.Connected = FALSE;
+	a->dxgk.DxgkCbIndicateChildStatus(a->dxgk.DeviceHandle, &child_status);
+
+	delay.QuadPart = -HOTPLUG_PULSE_MS * TICKS_PER_MS;
+	KeDelayExecutionThread(KernelMode, FALSE, &delay);
+	if (a->flip.stopping || !a->started)
+		return;
+
+	InterlockedExchange(&a->hotplug_connected, 1);
+	child_status.HotPlug.Connected = TRUE;
+	a->dxgk.DxgkCbIndicateChildStatus(a->dxgk.DeviceHandle, &child_status);
+}
+
 static KSTART_ROUTINE copy_thread;
 
 static void copy_thread(PVOID context)
@@ -261,6 +321,11 @@ static void copy_thread(PVOID context)
 			}
 		}
 		InterlockedExchangePointer((PVOID volatile *)&a->flip.copying, NULL);
+		if (a->pvg && a->pvg->display_client &&
+		    InterlockedCompareExchange(&a->pvg->display->modes_waiting, 0, 0))
+			pvg_display_poll_modes(a->pvg->display_client);
+		if (InterlockedExchange(&a->modes_dirty, 0))
+			notify_modes_changed(a);
 	}
 	PsTerminateSystemThread(STATUS_SUCCESS);
 }

@@ -31,12 +31,17 @@ final class ScreenSession {
     let machineName: String
     /// The machine's folder, which names it.
     let machineID: String
+    /// `windows`, `linux`, etc. Windows guests composite their cursor into the picture.
+    let machineKind: String
     let service: String
     let qmpSocket: String?
     /// The machine's input while the window is open and the machine has a QMP socket.
     private(set) var input: GuestInput?
     /// Whether the window has the keyboard.
     var captured = false
+    /// Windows guests draw their cursor into the exported frame; hiding the Mac pointer prevents
+    /// two stacked pointers while hovering over the guest screen.
+    var guestDrawsCursor: Bool { machineKind == "windows" }
     private(set) var state = State.waiting
     /// The picture's size in pixels, once a frame has been shown.
     private(set) var pictureSize: (width: Int, height: Int)?
@@ -84,6 +89,7 @@ final class ScreenSession {
     init(machine: Machine, service: String) {
         machineName = machine.name
         machineID = machine.id
+        machineKind = machine.kind
         self.service = service
         qmpSocket = machine.qmp
         reader.onSlots = { [unowned self] in newSlots($0) }

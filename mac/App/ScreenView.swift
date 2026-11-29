@@ -12,14 +12,24 @@ import SwiftUI
 final class ScreenView: NSView {
     private let session: ScreenSession
     private var displayLink: CADisplayLink?
-    private var resignObserver: NSObjectProtocol?
+    private var windowObservers: [NSObjectProtocol] = []
     private let presenterID = UUID()
 
-    /// Told the view's size in points when a resize of the window ends, and once when it first has
-    /// a size: the app's half of "the screen follows the window".
-    var onSizeSettled: ((CGSize) -> Void)?
-    private var settledObserver: NSObjectProtocol?
+    private var pointerInside = false
+    private var liveResizing = false
+    private var hostCursorHidden = false
+
+    private static let hiddenCursor: NSCursor = {
+        let image = NSImage(size: NSSize(width: 1, height: 1))
+        return NSCursor(image: image, hotSpot: .zero)
+    }()
+
+    /// Told the view's size in points, screen max refresh rate in Hz, and backing scale when a
+    /// resize of the window ends, when its screen changes, and once when it first has a size.
+    var onSizeSettled: ((CGSize, Int, CGFloat) -> Void)?
     private var told: CGSize = .zero
+    private var toldRefreshHz = 0
+    private var toldScale: CGFloat = 0
     /// The preferences' stamp last seen (see the representable).
     fileprivate var stamp = Int.min
 
@@ -59,42 +69,96 @@ final class ScreenView: NSView {
         super.viewDidMoveToWindow()
         displayLink?.invalidate()
         displayLink = nil
-        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
-        resignObserver = nil
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
+        windowObservers = []
         guard let window else {
+            pointerInside = false
+            liveResizing = false
+            restoreHostCursorIfHidden()
             releaseKeyboard()
             return
         }
-        let link = displayLink(target: self, selector: #selector(refresh(_:)))
-        link.add(to: .main, forMode: .common)
-        displayLink = link
-        resignObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didResignKeyNotification, object: window, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.releaseKeyboard() }
+        configureDisplayLink()
+        observe(window, NSWindow.didBecomeKeyNotification) { view in
+            if let window = view.window {
+                let point = view.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                view.pointerInside = view.bounds.contains(point)
+            }
+            view.updateCursor()
+        }
+        observe(window, NSWindow.didResignKeyNotification) { view in
+            view.releaseKeyboard()
+            view.updateCursor()
+        }
+        observe(window, NSWindow.willStartLiveResizeNotification) { view in
+            view.liveResizing = true
+            view.updateCursor()
+        }
+        observe(window, NSWindow.didEndLiveResizeNotification) { view in
+            view.liveResizing = false
+            view.updateCursor()
+            view.tellSize()
+        }
+        observe(window, NSWindow.didChangeScreenNotification) { view in
+            view.configureDisplayLink()
+            view.tellSizeAgain()
         }
         viewDidChangeBackingProperties()
-        if let settledObserver { NotificationCenter.default.removeObserver(settledObserver) }
-        settledObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tellSize() }
-        }
         DispatchQueue.main.async { [weak self] in self?.tellSize() }
+    }
+
+    private func observe(
+        _ window: NSWindow,
+        _ name: Notification.Name,
+        action: @escaping @MainActor @Sendable (ScreenView) -> Void
+    ) {
+        windowObservers.append(NotificationCenter.default.addObserver(
+            forName: name, object: window, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                action(self)
+            }
+        })
+    }
+
+    private func screenMaximumFramesPerSecond() -> Int {
+        WantedScreen.clampedRefreshHz(
+            window?.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? WantedScreen.defaultRefreshHz
+        )
+    }
+
+    private func configureDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+        guard window != nil else { return }
+        let link = displayLink(target: self, selector: #selector(refresh(_:)))
+        let maxHz = Float(screenMaximumFramesPerSecond())
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maxHz), maximum: maxHz, preferred: maxHz)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
     }
 
     /// Forgets what was told, so the next call tells it again.
     func tellSizeAgain() {
         told = .zero
+        toldRefreshHz = 0
+        toldScale = 0
         DispatchQueue.main.async { [weak self] in self?.tellSize() }
     }
 
     /// Tells the size if it is not the one last told. A drag is not followed step by step: the
     /// last picture is stretched while it goes, and the machine is told when it stops.
     func tellSize() {
-        guard bounds.width > 0, bounds.height > 0, bounds.size != told else { return }
+        let refreshHz = screenMaximumFramesPerSecond()
+        let scale = window?.backingScaleFactor ?? 2
+        guard bounds.width > 0, bounds.height > 0,
+              bounds.size != told || refreshHz != toldRefreshHz || scale != toldScale
+        else { return }
         told = bounds.size
-        onSizeSettled?(bounds.size)
+        toldRefreshHz = refreshHz
+        toldScale = scale
+        onSizeSettled?(bounds.size, refreshHz, scale)
     }
 
     override func viewDidChangeBackingProperties() {
@@ -104,12 +168,18 @@ final class ScreenView: NSView {
 
     @objc private func refresh(_ link: CADisplayLink) {
         session.refresh()
+        if session.state == .showing && pointerInside && !hostCursorHidden {
+            updateCursor()
+        }
     }
 
     /// Stops the display link; the session is stopped by the window.
     func dismantle() {
         displayLink?.invalidate()
         displayLink = nil
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
+        windowObservers = []
+        restoreHostCursorIfHidden()
         session.removePresenter(presenterID, isWindow: true)
     }
 
@@ -143,11 +213,66 @@ final class ScreenView: NSView {
         super.updateTrackingAreas()
         trackingAreas.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(
-            rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
+            owner: self))
+    }
+
+    private func shouldHideCursor(at windowPoint: CGPoint? = nil) -> Bool {
+        let localPoint = windowPoint.map { convert($0, from: nil) }
+            ?? window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }
+            ?? CGPoint(x: -1, y: -1)
+        return ScreenCursor.shouldHideHostCursor(
+            guestDrawsCursor: session.guestDrawsCursor,
+            showing: session.state == .showing,
+            keyWindow: window?.isKeyWindow == true,
+            liveResizing: liveResizing,
+            pointerInside: pointerInside,
+            fullScreen: window?.styleMask.contains(.fullScreen) == true,
+            point: localPoint,
+            viewSize: bounds.size,
+            pictureSize: session.pictureSize
+        )
+    }
+
+    private func updateCursor(at windowPoint: CGPoint? = nil) {
+        if shouldHideCursor(at: windowPoint) {
+            Self.hiddenCursor.set()
+            hostCursorHidden = true
+        } else {
+            restoreHostCursorIfHidden()
+        }
+    }
+
+    private func restoreHostCursorIfHidden() {
+        guard hostCursorHidden else { return }
+        NSCursor.arrow.set()
+        hostCursorHidden = false
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        pointerInside = true
+        updateCursor(at: event.locationInWindow)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        pointerInside = false
+        updateCursor()
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if shouldHideCursor(at: event.locationInWindow) {
+            Self.hiddenCursor.set()
+            hostCursorHidden = true
+        } else {
+            restoreHostCursorIfHidden()
+            super.cursorUpdate(with: event)
+        }
     }
 
     /// The tablet follows the Mac's pointer over the picture, captured or not.
     private func movePointer(_ event: NSEvent) {
+        updateCursor(at: event.locationInWindow)
         guard let input = session.input, let size = session.pictureSize else { return }
         let point = convert(event.locationInWindow, from: nil)
         input.pointer(x: point.x, y: point.y, viewSize: bounds.size, pictureWidth: size.width, pictureHeight: size.height)
@@ -241,7 +366,7 @@ final class ScreenView: NSView {
 /// The screen view in SwiftUI.
 struct ScreenViewRepresentable: NSViewRepresentable {
     let session: ScreenSession
-    var onSizeSettled: ((CGSize) -> Void)?
+    var onSizeSettled: ((CGSize, Int, CGFloat) -> Void)?
     /// Changes when the screen preferences do, so the size is told again with the new choice.
     var stamp = 0
 

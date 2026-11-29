@@ -170,6 +170,7 @@ static ULONG read_modes(RUXNWDDM_PVG *pvg)
 {
 	struct pvg_display *display = pvg->display;
 	volatile ULONG *state = state_words(display);
+	RUXNWDDM_MODE parsed[RUXNWDDM_MAX_MODES];
 	ULONG payload[2] = { DISPLAY_PORT, 0 };
 	ULONG count, i, taken = 0;
 
@@ -178,13 +179,34 @@ static ULONG read_modes(RUXNWDDM_PVG *pvg)
 		return 0;
 	display->sequence = state[STATE_SEQUENCE];
 	count = state[STATE_MODE_COUNT] & MODE_COUNT_MASK;
-	for (i = 0; i < count && taken < MAX_MODES; i++) {
+	for (i = 0; i < count && taken < RUXNWDDM_MAX_MODES; i++) {
 		ULONG size = state[STATE_MODES + i * STATE_MODE_WORDS];
+		ULONG raw_hz = state[STATE_MODES + i * STATE_MODE_WORDS + 1];
+		ULONG w = size & MODE_SIDE_MASK;
+		ULONG h = size >> 16;
+		ULONG hz = ruxnwddm_clamp_refresh((raw_hz + 0x8000U) >> 16);
+		ULONG j;
+		BOOLEAN dup = FALSE;
 
-		if (!(size & MODE_SIDE_MASK) || !(size >> 16))
+		if (!w || !h)
+			continue;
+		if ((ULONG64)RUXNWDDM_SURFACE_WIDTH(w) * RUXNWDDM_BYTES_PER_PIXEL * h >
+		    RUXNPVG_SURFACE_MAX_BYTES)
+			continue;
+		for (j = 0; j < taken; j++) {
+			if (parsed[j].width == w && parsed[j].height == h &&
+			    parsed[j].refresh_hz == hz) {
+				dup = TRUE;
+				break;
+			}
+		}
+		if (dup)
 			continue;
 		if (!taken)
 			display->first_mode = size;
+		parsed[taken].width = w;
+		parsed[taken].height = h;
+		parsed[taken].refresh_hz = hz;
 		taken++;
 	}
 	InterlockedIncrement64(&pvg->screen.mode_lists);
@@ -195,6 +217,10 @@ static ULONG read_modes(RUXNWDDM_PVG *pvg)
 	// Linux goes on if this fails; the failure is counted and spoils.
 	if (NT_SUCCESS(display_send(pvg, RUXNPVG_CMD_DISPLAY_ACK, payload, 2)))
 		InterlockedIncrement64(&pvg->screen.acknowledgements);
+	if (taken > 0) {
+		ruxnwddm_modes_update(pvg->adapter, parsed, taken);
+		ruxnwddm_record_ulong(L"FirstModeRefresh", parsed[0].refresh_hz);
+	}
 	return taken;
 }
 
@@ -235,8 +261,12 @@ void pvg_display_dpc(RUXNWDDM_PVG *pvg)
 
 	if (!InterlockedExchange(&display->events_pending, 0))
 		return;
-	if (InterlockedCompareExchange(&display->live, 0, 0))
+	if (InterlockedCompareExchange(&display->live, 0, 0)) {
 		take_events(pvg);
+		if (InterlockedCompareExchange(&display->modes_waiting, 0, 0) &&
+		    pvg->adapter->flip.running)
+			KeSetEvent(&pvg->adapter->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+	}
 }
 
 static void free_display_pages(struct pvg_display *display, BOOLEAN state_page)
@@ -529,6 +559,22 @@ NTSTATUS pvg_display_release(RUXNWDDM_CLIENT *client)
 		let_go(client->pvg);
 	ruxnwddm_unlock(&display->lock);
 	return status;
+}
+
+void pvg_display_poll_modes(RUXNWDDM_CLIENT *client)
+{
+	RUXNWDDM_PVG *pvg = client->pvg;
+	struct pvg_display *display = pvg->display;
+
+	ruxnwddm_lock(&client->lock);
+	ruxnwddm_lock(&display->lock);
+	if (display->owner == client && display->mode == SCREEN_DISPLAY && !display->spoiled) {
+		take_events(pvg);
+		if (InterlockedCompareExchange(&display->modes_waiting, 0, 0))
+			read_modes(pvg);
+	}
+	ruxnwddm_unlock(&display->lock);
+	ruxnwddm_unlock(&client->lock);
 }
 
 // The handle's end, in the closing process: the screen goes back if this

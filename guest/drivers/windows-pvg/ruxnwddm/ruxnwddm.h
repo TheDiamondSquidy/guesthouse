@@ -69,10 +69,24 @@
 
 #define RUXNWDDM_BYTES_PER_PIXEL	4
 
-// The one refresh rate the VidPN offers, and that a primary is described
-// with: the graphics kernel compares the two as fractions.
+// The default refresh rate when none is offered, and the dynamic cap.
 #define RUXNWDDM_REFRESH_HZ		60
+#define RUXNWDDM_MAX_REFRESH_HZ		240
+#define RUXNWDDM_MAX_MODES		16
 #define RUXNWDDM_BITS_PER_PIXEL		32
+
+typedef struct _RUXNWDDM_MODE {
+	ULONG width;
+	ULONG height;
+	ULONG refresh_hz;
+} RUXNWDDM_MODE;
+
+static __forceinline ULONG ruxnwddm_clamp_refresh(ULONG hz)
+{
+	if (!hz)
+		return RUXNWDDM_REFRESH_HZ;
+	return hz > RUXNWDDM_MAX_REFRESH_HZ ? RUXNWDDM_MAX_REFRESH_HZ : hz;
+}
 
 // The device asks for two MSI messages: 0 for the graphics device, 1 for
 // the mapper.
@@ -184,7 +198,15 @@ struct _RUXNWDDM_ADAPTER {
 	RUXNWDDM_SCANOUT scanout;
 	RUXNWDDM_PRESENT_COUNTS present;
 
-	// The VidPN's state, as committed.
+	// The VidPN's modes and active state, synchronized with mode_lock.
+	KSPIN_LOCK mode_lock;
+	RUXNWDDM_MODE modes[RUXNWDDM_MAX_MODES];
+	ULONG mode_count;
+	RUXNWDDM_MODE active_mode;
+	volatile LONG active_refresh_hz;
+	volatile LONG hotplug_connected;
+	volatile LONG modes_dirty;
+	volatile LONG adopt_preferred;
 	BOOLEAN source_visible;
 	BOOLEAN mode_set;
 	ULONG commits;
@@ -234,7 +256,8 @@ NTSTATUS ruxnwddm_release_post_display(RUXNWDDM_ADAPTER *a, D3DDDI_VIDEO_PRESENT
 NTSTATUS ruxnwddm_scanout_open(RUXNWDDM_ADAPTER *a);
 void ruxnwddm_scanout_close(RUXNWDDM_ADAPTER *a);
 
-// vidpn.c: the one source, target and mode.
+// vidpn.c: one source, one target, and the host-advertised mode list.
+void ruxnwddm_modes_update(RUXNWDDM_ADAPTER *a, const RUXNWDDM_MODE *modes, ULONG count);
 NTSTATUS ruxnwddm_is_supported_vidpn(RUXNWDDM_ADAPTER *a, DXGKARG_ISSUPPORTEDVIDPN *args);
 NTSTATUS ruxnwddm_enum_cofunc_modality(RUXNWDDM_ADAPTER *a,
 				       const DXGKARG_ENUMVIDPNCOFUNCMODALITY *args);

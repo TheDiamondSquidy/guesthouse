@@ -136,7 +136,11 @@ nonisolated extension Core {
     @discardableResult
     static func setWantedScreen(machine id: String, _ wanted: WantedScreen) -> String? {
         guard let text = guesthouse_machine_set_wanted_screen(
-            id, UInt32(wanted.pixelsWidth), UInt32(wanted.pixelsHeight), UInt32(wanted.scalingPercent))
+            id,
+            UInt32(wanted.pixelsWidth),
+            UInt32(wanted.pixelsHeight),
+            UInt32(wanted.scalingPercent),
+            UInt32(wanted.refreshHz))
         else { return "The core gave no answer." }
         defer { guesthouse_string_free(text) }
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error

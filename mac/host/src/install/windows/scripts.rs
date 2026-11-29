@@ -106,6 +106,10 @@ if (-not (Get-ChildItem "$env:windir\System32\DriverStore\FileRepository" -Direc
   Say $d '{failed} 0xnostore'
   exit 1
 }}
+$netInf = ('{{0}}:\{net_inf}' -f $d)
+if (Test-Path $netInf) {{
+  pnputil /add-driver $netInf /install | Out-Null
+}}
 Say $d '{ok}'
 Copy-Item -Force ("{{0}}:\{first_start}" -f $d) '{guest_path}'
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name GuesthouseFirstStart -Value 'powershell -NoProfile -ExecutionPolicy Bypass -File {guest_path}'
@@ -116,6 +120,7 @@ shutdown /r /t 5
         cer = driver::CERTIFICATE,
         script = driver::SCRIPT,
         inf = driver::INF,
+        net_inf = crate::install::net_driver::INF,
         installed = marker::SYSTEM_INSTALLED,
         ok = marker::DRIVER_INSTALLED,
         failed = marker::DRIVER_FAILED,

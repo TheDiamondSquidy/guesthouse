@@ -194,12 +194,11 @@ struct pvg_mapper {
 	LIST_ENTRY exported;
 };
 
-// A surface: one block of device pages, contiguous and aligned to 16 KiB,
-// mapped into the process that made it, with a page that lists its device
-// pages one by one for the mapper. Shared by token as in ruxnpvg's
-// surface.c; the display's client imports the ones Windows scans out.
+// A surface: device pages (16 KiB chunks, not necessarily contiguous), mapped into the
+// process that made it with an MDL and listed one device page at a time for the mapper.
+// Shared by token as in ruxnpvg's surface.c; the display's client imports the ones Windows
+// scans out.
 struct pvg_surface {
-	RUXNWDDM_PAGES memory;
 	RUXNWDDM_PAGES list;
 	PMDL mdl;
 	PVOID user;		// where it is mapped in the maker, or NULL
@@ -414,6 +413,7 @@ NTSTATUS pvg_display_take(RUXNWDDM_CLIENT *client);
 NTSTATUS pvg_display_swap(RUXNWDDM_CLIENT *client, struct pvg_surface *surface,
 			  ULONG *swap_done);
 NTSTATUS pvg_display_release(RUXNWDDM_CLIENT *client);
+void pvg_display_poll_modes(RUXNWDDM_CLIENT *client);
 void pvg_display_file_closing(RUXNWDDM_CLIENT *client);
 void pvg_display_power_down(RUXNWDDM_PVG *pvg);
 void pvg_display_irq(RUXNWDDM_PVG *pvg, ULONG events);

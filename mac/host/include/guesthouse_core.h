@@ -78,13 +78,14 @@ char *guesthouse_start_check(const char *request);
  * answer is {"step"}, {"yes"}, {"order"} or {"error"}. States are the shared names. */
 char *guesthouse_rule(const char *request);
 
-/* Records the pixels and scaling (100 or 200) machine `id`'s screen should have to fill its
- * window, and for a running machine on the guarded path sends it to the graphics process as its
- * display mode, at most one a second, the last one winning. May wait a second or more: call it
- * off the main thread. {"ok": true, "applied": true, "mode": "WxH@60"} when the graphics process
- * took it, {"ok": true, "applied": false, "why": "..."} when nothing was sent, {"error": "..."}. */
+/* Records the pixels, scaling (100 or 200) and refresh rate (`refresh_hz`, 0 for 60 Hz)
+ * machine `id`'s screen should have to fill its window, and for a running machine on the guarded
+ * path sends it to the graphics process as its display mode, at most one a second, the last one
+ * winning. May wait a second or more: call it off the main thread. {"ok": true, "applied": true,
+ * "mode": "WxH@R"} when the graphics process took it, {"ok": true, "applied": false, "why": "..."}
+ * when nothing was sent, {"error": "..."}. */
 char *guesthouse_machine_set_wanted_screen(const char *id, uint32_t width_px, uint32_t height_px,
-                                           uint32_t scaling_percent);
+                                           uint32_t scaling_percent, uint32_t refresh_hz);
 
 /* Asks machine `id`'s graphics process for its status over its control socket: the numbers of
  * its line as JSON ({"published", "refused", ...}) or {"error": "..."}. */

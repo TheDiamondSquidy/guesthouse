@@ -14,12 +14,20 @@ nonisolated struct WantedScreen: Equatable {
     var pixelsHeight: Int
     /// The scaling the machine is asked to set: 200 for Sharp, 100 for Standard.
     var scalingPercent: Int
+    /// The host display's maximum refresh rate in Hz (clamped to 1..=240, 0 defaults to 60).
+    var refreshHz: Int = 60
 
     /// The smallest and largest screens a machine is asked for, in pixels.
     static let leastPixels = CGSize(width: 640, height: 400)
     static let mostPixels = CGSize(width: 7680, height: 4320)
+    static let defaultRefreshHz = 60
+    static let maxRefreshHz = 240
 
-    static func wanted(points: CGSize, sharp: Bool) -> WantedScreen {
+    static func clampedRefreshHz(_ hz: Int) -> Int {
+        hz <= 0 ? defaultRefreshHz : min(max(hz, 1), maxRefreshHz)
+    }
+
+    static func wanted(points: CGSize, sharp: Bool, refreshHz: Int = defaultRefreshHz) -> WantedScreen {
         let factor = sharp ? 2 : 1
         // Even sizes only: guests' display modes and video encoders do not take odd ones.
         func even(_ value: CGFloat) -> Int { Int(value.rounded(.down)) & ~1 }
@@ -27,7 +35,9 @@ nonisolated struct WantedScreen: Equatable {
         let height = min(max(even(points.height) * factor, Int(leastPixels.height)), Int(mostPixels.height))
         return WantedScreen(
             pointsWidth: width / factor, pointsHeight: height / factor,
-            pixelsWidth: width, pixelsHeight: height, scalingPercent: sharp ? 200 : 100)
+            pixelsWidth: width, pixelsHeight: height,
+            scalingPercent: sharp ? 200 : 100,
+            refreshHz: clampedRefreshHz(refreshHz))
     }
 
     /// "1180 × 696 points, 2360 × 1392 pixels" for the window's subtitle and the note.

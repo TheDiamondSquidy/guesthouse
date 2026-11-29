@@ -140,7 +140,12 @@ final class Library {
         startedHere.insert(machine.agentID)
         let rmhost = self.rmhost.path
         let scale = Self.startScale(for: machine)
-        run { await self.agent.start(machine, qemu: plan.qemu, rmhost: rmhost, pvgHost: plan.pvgHost, scale: scale) }
+        let refreshHz = Self.startRefreshHz
+        run {
+            await self.agent.start(
+                machine, qemu: plan.qemu, rmhost: rmhost, pvgHost: plan.pvgHost,
+                scale: scale, refreshHz: refreshHz)
+        }
     }
 
     /// The scale a machine starts with: 2 when its screen is Sharp, 1 when Standard. As in the
@@ -148,6 +153,11 @@ final class Library {
     static func startScale(for machine: Machine) -> Int {
         let retina = (NSScreen.main?.backingScaleFactor ?? 2) >= 2
         return ScreenPrefs.sharp(machine.id) && retina ? 2 : 1
+    }
+
+    /// The host display's maximum refresh rate in Hz, clamped to what the guest device accepts.
+    static var startRefreshHz: Int {
+        WantedScreen.clampedRefreshHz(NSScreen.main?.maximumFramesPerSecond ?? WantedScreen.defaultRefreshHz)
     }
 
     /// The program that shares screens with other devices, if it can be found.

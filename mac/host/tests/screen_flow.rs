@@ -133,12 +133,15 @@ fn a_linux_machine_starts_with_a_network_and_the_scale_it_was_given() {
     let std = support.run_file("std", "fake-qemu.args");
     assert!(has_pair(&std, "-fw_cfg", "name=opt/com.ruxn.guesthouse/scale,string=1"));
     let win = support.run_file("win", "fake-qemu.args");
-    assert!(has_pair(&win, "-nic", "none"));
+    assert!(has_pair(&win, "-netdev", "user,id=net,host-loopback=off"));
+    assert!(has_pair(&win, "-device", "virtio-net-pci,netdev=net,romfile="));
     assert!(!win.contains("-fw_cfg"));
     // A scale no guest takes is refused before anything starts.
     support.machine("odd", "linux", "guarded");
     let odd = start("odd", r#","scale":3"#);
     assert!(!odd.ok && odd.error.unwrap().contains("not a scale"));
+    let bad_hz = start("odd", r#","refresh_hz":241"#);
+    assert!(!bad_hz.ok && bad_hz.error.unwrap().contains("refresh rate"));
     for id in ["deb", "std", "win"] {
         let off = format!(r#"{{"v":1,"id":2,"op":"force_off","machine":"{id}"}}"#);
         assert!(request(&agent, &off).ok);
@@ -146,19 +149,23 @@ fn a_linux_machine_starts_with_a_network_and_the_scale_it_was_given() {
     }
 }
 
-/// What the app's C function answers for machine `id` wanting `width` by `height`.
-fn want(id: &str, width: u32, height: u32) -> serde_json::Value {
+/// What the app's C function answers for machine `id` wanting `width` by `height` at `refresh_hz`.
+fn want_at(id: &str, width: u32, height: u32, refresh_hz: u32) -> serde_json::Value {
     let name = id.to_string();
     let id = CString::new(id).unwrap();
     within(&format!("the screen size wanted for {name}"), move || {
         // SAFETY: a nul-terminated string; the answer is the core's and is freed by it.
         unsafe {
-            let text = guesthouse_machine_set_wanted_screen(id.as_ptr(), width, height, 200);
+            let text = guesthouse_machine_set_wanted_screen(id.as_ptr(), width, height, 200, refresh_hz);
             let value = serde_json::from_str(CStr::from_ptr(text).to_str().unwrap()).unwrap();
             guesthouse_string_free(text);
             value
         }
     })
+}
+
+fn want(id: &str, width: u32, height: u32) -> serde_json::Value {
+    want_at(id, width, height, 60)
 }
 
 #[test]
@@ -176,14 +183,19 @@ fn the_wanted_size_reaches_a_running_guarded_machine_and_nothing_else() {
     assert!(stopped["why"].as_str().unwrap().contains("not running"));
 
     for id in ["deb", "q", "hostnomodes"] {
-        let start = format!(r#"{{"v":1,"id":1,"op":"start","machine":"{id}"}}"#);
+        let start = if id == "deb" {
+            format!(r#"{{"v":1,"id":1,"op":"start","machine":"{id}","refresh_hz":240}}"#)
+        } else {
+            format!(r#"{{"v":1,"id":1,"op":"start","machine":"{id}"}}"#)
+        };
         assert!(request(&agent, &start).ok);
         wait_state(&agent, id, "running");
     }
-    let applied = want("deb", 2560, 1440);
+    assert!(support.run_file("deb", "fake-pvg-host.args").contains("@240"));
+    let applied = want_at("deb", 2560, 1440, 240);
     assert_eq!(applied["applied"], true, "{applied}");
-    assert_eq!(applied["mode"], "2560x1440@60");
-    assert_eq!(support.run_file("deb", "fake-pvg-host.modes"), "2560x1440@60\n");
+    assert_eq!(applied["mode"], "2560x1440@240");
+    assert_eq!(support.run_file("deb", "fake-pvg-host.modes"), "2560x1440@240\n");
 
     let qemu = want("q", 2560, 1440);
     assert_eq!(qemu["applied"], false, "{qemu}");

@@ -3,7 +3,7 @@
 //! `machine.json` with the machine's settings. The store lists what is there and works out what
 //! starting a machine needs from it.
 
-use crate::launch::{DEFAULT_MODES, DEFAULT_SCALE, Graphics, InstallerBoot, LINUX, Launch};
+use crate::launch::{DEFAULT_MODES, DEFAULT_SCALE, Graphics, InstallerBoot, Launch};
 use guesthouse_state_core::common::State;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -224,25 +224,25 @@ fn installer_boot(folder: &Path, settings: &Settings) -> Option<InstallerBoot> {
     })
 }
 
-/// The file in a Linux machine's folder that keeps the last mode its screen window had, which the
+/// The file in a machine's folder that keeps the last mode its screen window had, which the
 /// graphics process took.
 pub const SCREEN_MODE_FILE: &str = "screen-mode";
 
-/// The modes of a machine whose file names none. Windows' are run.sh's, the smallest first, as
-/// they always were. A Linux guest's desktop comes up in the size its screen window last had,
-/// with only the modes no larger behind it: a guest's driver or compositor may take the largest
-/// whatever the order, as pvg-host's own window knows. With no size kept, run.sh's largest
-/// first, so it starts at a size worth showing before the window, if any, gives its own.
-fn default_modes(folder: &Path, kind: &str) -> Vec<String> {
+/// The modes of a machine whose file names none. Both Linux and Windows guests start at the
+/// size their screen window last had, with only the modes no larger behind it: a guest's driver
+/// or compositor may take the largest whatever the order, as pvg-host's own window knows. With
+/// no size kept, run.sh's largest comes first (`1920x1080@60`), so the guest starts at a size
+/// worth showing before the window, if any, gives its own.
+fn default_modes(folder: &Path) -> Vec<String> {
     let mut modes: Vec<String> = DEFAULT_MODES.iter().map(|mode| mode.to_string()).collect();
-    if kind != LINUX {
-        return modes;
-    }
     modes.reverse();
     let last = fs::read_to_string(folder.join(SCREEN_MODE_FILE)).unwrap_or_default();
     let last = last.trim();
     if let Some((width, height)) = mode_size(last) {
-        modes.retain(|mode| mode_size(mode).is_some_and(|(w, h)| w <= width && h <= height) && mode != last);
+        modes.retain(|mode| {
+            mode_size(mode).is_some_and(|(w, h)| w <= width && h <= height)
+                && mode_size(mode) != Some((width, height))
+        });
         modes.insert(0, last.to_string());
     }
     modes
@@ -280,11 +280,10 @@ fn is_mode(text: &str) -> bool {
     )
 }
 
-/// Keeps `mode`, which the graphics process of the Linux machine in `folder` took for its screen
-/// window, as the first mode of its next start. Nothing for other machines, or for a mode that
-/// is not one.
-pub fn remember_screen_mode(folder: &Path, kind: &str, mode: &str) -> io::Result<()> {
-    if kind != LINUX || !is_mode(mode) {
+/// Keeps `mode`, which the graphics process of the machine in `folder` took for its screen
+/// window, as the first mode of its next start. Nothing for a mode that is not one.
+pub fn remember_screen_mode(folder: &Path, _kind: &str, mode: &str) -> io::Result<()> {
+    if !is_mode(mode) {
         return Ok(());
     }
     fs::write(folder.join(SCREEN_MODE_FILE), format!("{mode}\n"))
@@ -295,7 +294,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
     let code = settings.firmware_code.as_deref()?;
     let vars = settings.firmware_vars.as_deref()?;
     let run_dir = run_folder(folder.parent()?, id);
-    let modes = settings.modes.clone().unwrap_or_else(|| default_modes(folder, &settings.kind));
+    let modes = settings.modes.clone().unwrap_or_else(|| default_modes(folder));
     Some(Launch {
         graphics: settings.graphics,
         kind: settings.kind.clone(),
@@ -570,7 +569,7 @@ mod tests {
         let machine = list(&machines).unwrap().machines.remove(0);
         assert_eq!(machine.frames.as_deref(), Some("mine.frames"));
         let modes = machine.launch.unwrap().modes;
-        assert_eq!(modes, ["640x480@60", "1024x768@60", "1280x800@60", "1920x1080@60"]);
+        assert_eq!(modes, ["1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]);
     }
 
     #[test]
@@ -604,13 +603,19 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_machine_keeps_run_sh_s_modes_and_no_screen_mode_file() {
+    fn a_windows_machine_starts_largest_first_and_remembers_screen_mode_without_duplicate_size() {
         let store = scratch();
         let folder = store.join("win");
         fs::create_dir_all(&folder).unwrap();
-        remember_screen_mode(&folder, "windows", "2560x1416@60").unwrap();
-        assert!(!folder.join(SCREEN_MODE_FILE).exists());
-        assert_eq!(default_modes(&folder, "windows"), DEFAULT_MODES);
+        assert_eq!(default_modes(&folder), ["1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]);
+        remember_screen_mode(&folder, "windows", "1920x1080@240").unwrap();
+        assert!(folder.join(SCREEN_MODE_FILE).exists());
+        assert_eq!(default_modes(&folder), ["1920x1080@240", "1280x800@60", "1024x768@60", "640x480@60"]);
+        remember_screen_mode(&folder, "windows", "2560x1416@240").unwrap();
+        assert_eq!(
+            default_modes(&folder),
+            ["2560x1416@240", "1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]
+        );
     }
 
     #[test]
