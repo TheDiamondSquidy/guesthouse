@@ -147,6 +147,7 @@ static NTSTATUS add_device(PDEVICE_OBJECT pdo, PVOID *context)
 	a->monitor_power = PowerDeviceD0;
 	a->source_visible = TRUE;
 	a->full = full_driver;
+	KeInitializeSpinLock(&a->mode_lock);
 	ruxnwddm_ring_init(a);
 	ruxnwddm_blt_init(a);
 	ruxnwddm_alloc_list_init(a);

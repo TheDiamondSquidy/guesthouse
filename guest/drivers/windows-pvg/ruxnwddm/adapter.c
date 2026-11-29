@@ -152,6 +152,15 @@ NTSTATUS ruxnwddm_start(RUXNWDDM_ADAPTER *a, DXGK_START_INFO *start_info,
 	status = ruxnwddm_scanout_open(a);
 	if (!NT_SUCCESS(status))
 		goto fail;
+	a->modes[0].width = a->scanout.width;
+	a->modes[0].height = a->scanout.height;
+	a->modes[0].refresh_hz = RUXNWDDM_REFRESH_HZ;
+	a->mode_count = 1;
+	a->active_mode = a->modes[0];
+	InterlockedExchange(&a->active_refresh_hz, RUXNWDDM_REFRESH_HZ);
+	InterlockedExchange(&a->hotplug_connected, 1);
+	InterlockedExchange(&a->modes_dirty, 0);
+	InterlockedExchange(&a->adopt_preferred, 0);
 	if (a->full) {
 		KeInitializeSpinLock(&a->va_map.lock);
 		ruxnwddm_fence_init(a);
@@ -177,6 +186,7 @@ fail:
 NTSTATUS ruxnwddm_stop(RUXNWDDM_ADAPTER *a)
 {
 	a->started = FALSE;
+	InterlockedExchange(&a->hotplug_connected, 0);
 	if (a->full) {
 		ruxnwddm_flip_stop(a);
 		// The screen and the tasks go while the ring still runs.
@@ -287,7 +297,8 @@ NTSTATUS ruxnwddm_query_child_status(RUXNWDDM_ADAPTER *a, DXGK_CHILD_STATUS *sta
 		return STATUS_INVALID_PARAMETER;
 	switch (status->Type) {
 	case StatusConnection:
-		status->HotPlug.Connected = a->started;
+		status->HotPlug.Connected =
+			(BOOLEAN)(a->started && InterlockedCompareExchange(&a->hotplug_connected, 0, 0) != 0);
 		return STATUS_SUCCESS;
 	case StatusRotation:
 		status->Rotation.Angle = 0;

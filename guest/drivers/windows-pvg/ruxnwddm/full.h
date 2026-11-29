@@ -81,6 +81,7 @@ typedef struct _RUXNWDDM_FLIP {
 	KDPC dpc;
 	PEX_TIMER high_res_timer;	// one-shot, re-armed against next_due (flip.c)
 	LONGLONG next_due;		// the next vertical blank, in interrupt time (100 ns)
+	volatile LONG rate_reset;	// refresh rate changed; re-seed next_due on next tick
 	ULONG64 vsyncs_late;		// callbacks a period or more late
 	ULONG64 vsyncs_resynced;	// times the schedule was moved on
 	KEVENT copy_wake;
@@ -207,6 +208,7 @@ NTSTATUS ruxnwddm_calibrate_clock(DXGKARG_CALIBRATEGPUCLOCK *args);
 
 // flip.c
 NTSTATUS ruxnwddm_flip_start(RUXNWDDM_ADAPTER *a);
+void ruxnwddm_flip_rate_changed(RUXNWDDM_ADAPTER *a);
 void ruxnwddm_flip_power(RUXNWDDM_ADAPTER *a, BOOLEAN on);
 void ruxnwddm_flip_stop(RUXNWDDM_ADAPTER *a);
 NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPNSOURCEADDRESS *args);
