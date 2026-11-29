@@ -171,6 +171,9 @@ stdenvNoCC.mkDerivation {
     makeWrapper ${home}/guesthouse $out/bin/guesthouse \
       "''${gappsWrapperArgs[@]}" \
       --prefix PATH : ${toolPath}
+    makeWrapper ${home}/guesthouse-vm $out/bin/guesthouse-vm \
+      "''${gappsWrapperArgs[@]}" \
+      --prefix PATH : ${toolPath}
   '';
 
   passthru = {

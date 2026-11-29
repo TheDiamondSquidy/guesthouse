@@ -38,3 +38,6 @@ __pycache__/
 .token
 token.txt
 site/node_modules/
+
+# Nix build output.
+result*
