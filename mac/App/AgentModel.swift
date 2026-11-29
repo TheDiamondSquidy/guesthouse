@@ -90,8 +90,9 @@ final class AgentModel {
     }
 
     /// `scale` is what a Linux guest draws its desktop at: 2 for Sharp, 1 for Standard.
-    func start(_ machine: Machine, qemu: String, rmhost: String?, pvgHost: String?, scale: Int) async -> String? {
-        var request: [String: Any] = ["op": "start", "machine": machine.agentID, "scale": scale]
+    /// `refreshHz` is the host display's maximum refresh rate in Hz.
+    func start(_ machine: Machine, qemu: String, rmhost: String?, pvgHost: String?, scale: Int, refreshHz: Int) async -> String? {
+        var request: [String: Any] = ["op": "start", "machine": machine.agentID, "scale": scale, "refresh_hz": refreshHz]
         if !qemu.isEmpty { request["qemu"] = qemu }
         if let rmhost { request["rmhost"] = rmhost }
         if let pvgHost { request["pvg_host"] = pvgHost }

@@ -374,6 +374,23 @@ struct ScreenSizingTests {
         let big = WantedScreen.wanted(points: CGSize(width: 9000, height: 5000), sharp: true)
         #expect(big.pixelsWidth == 7680 && big.pixelsHeight == 4320)
     }
+
+    @Test func clampsRefreshRatesIntoDeviceBounds() {
+        #expect(WantedScreen.clampedRefreshHz(0) == 60)
+        #expect(WantedScreen.clampedRefreshHz(-10) == 60)
+        #expect(WantedScreen.clampedRefreshHz(60) == 60)
+        #expect(WantedScreen.clampedRefreshHz(120) == 120)
+        #expect(WantedScreen.clampedRefreshHz(240) == 240)
+        #expect(WantedScreen.clampedRefreshHz(500) == 240)
+
+        let screen = WantedScreen.wanted(points: CGSize(width: 1280, height: 800), sharp: true, refreshHz: 240)
+        #expect(screen.pixelsWidth == 2560)
+        #expect(screen.pixelsHeight == 1600)
+        #expect(screen.refreshHz == 240)
+
+        let defaulted = WantedScreen.wanted(points: CGSize(width: 1280, height: 800), sharp: false)
+        #expect(defaulted.refreshHz == 60)
+    }
 }
 
 struct ProblemTextTests {

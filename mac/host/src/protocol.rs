@@ -50,6 +50,9 @@ pub enum Op {
         /// The scale a Linux guest is started with: 2 for Sharp, 1 for Standard. Left out, 2.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scale: Option<u32>,
+        /// The host screen's maximum refresh rate in Hz (1..=240). Left out, machine's default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_hz: Option<u16>,
     },
     /// Asks the guest to power off.
     Shutdown { machine: String },
@@ -278,12 +281,20 @@ mod tests {
                 rmhost: None,
                 pvg_host: None,
                 scale: None,
+                refresh_hz: None,
             }
         );
         let start = parse_request(r#"{"v":1,"op":"start","machine":"win"}"#).unwrap();
         assert_eq!(
             start.op,
-            Op::Start { machine: "win".into(), qemu: None, rmhost: None, pvg_host: None, scale: None }
+            Op::Start {
+                machine: "win".into(),
+                qemu: None,
+                rmhost: None,
+                pvg_host: None,
+                scale: None,
+                refresh_hz: None,
+            }
         );
         assert_eq!(
             parse_request(r#"{"v":1,"id":1,"op":"shutdown","machine":"w"}"#).unwrap().op,
@@ -296,16 +307,25 @@ mod tests {
     }
 
     #[test]
-    fn a_start_may_carry_the_scale() {
-        let start = parse_request(r#"{"v":1,"op":"start","machine":"deb","scale":1}"#).unwrap();
-        assert!(matches!(start.op, Op::Start { scale: Some(1), .. }));
+    fn a_start_may_carry_the_scale_and_refresh_rate() {
+        let start =
+            parse_request(r#"{"v":1,"op":"start","machine":"deb","scale":1,"refresh_hz":240}"#).unwrap();
+        assert!(matches!(start.op, Op::Start { scale: Some(1), refresh_hz: Some(240), .. }));
         let request = Request {
             v: VERSION,
             id: 8,
-            op: Op::Start { machine: "deb".into(), qemu: None, rmhost: None, pvg_host: None, scale: Some(2) },
+            op: Op::Start {
+                machine: "deb".into(),
+                qemu: None,
+                rmhost: None,
+                pvg_host: None,
+                scale: Some(2),
+                refresh_hz: Some(240),
+            },
         };
         let text = serde_json::to_string(&request).unwrap();
-        assert_eq!(text, r#"{"v":1,"id":8,"op":"start","machine":"deb","scale":2}"#);
+        assert_eq!(text, r#"{"v":1,"id":8,"op":"start","machine":"deb","scale":2,"refresh_hz":240}"#);
+        assert_eq!(parse_request(&text).unwrap(), request);
     }
 
     #[test]
@@ -325,7 +345,14 @@ mod tests {
         let request = Request {
             v: VERSION,
             id: 7,
-            op: Op::Start { machine: "w".into(), qemu: None, rmhost: None, pvg_host: None, scale: None },
+            op: Op::Start {
+                machine: "w".into(),
+                qemu: None,
+                rmhost: None,
+                pvg_host: None,
+                scale: None,
+                refresh_hz: None,
+            },
         };
         let text = serde_json::to_string(&request).unwrap();
         assert_eq!(text, r#"{"v":1,"id":7,"op":"start","machine":"w"}"#);

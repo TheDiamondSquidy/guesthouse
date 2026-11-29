@@ -207,12 +207,13 @@ impl Agent {
                 response.agent = self.shared.build.get().cloned();
                 return response.to_line();
             }
-            Op::Start { machine, qemu, rmhost, pvg_host, scale } => self.start(
+            Op::Start { machine, qemu, rmhost, pvg_host, scale, refresh_hz } => self.start(
                 &machine,
                 requested(signed, qemu.as_deref()),
                 requested(signed, rmhost.as_deref()),
                 requested(signed, pvg_host.as_deref()),
                 scale,
+                refresh_hz,
             ),
             Op::Share { machine, on, pairing, pairing_seconds, rmhost } => self.share(
                 &machine,
@@ -335,6 +336,7 @@ impl Agent {
         rmhost: Option<&str>,
         pvg_host: Option<&str>,
         scale: Option<u32>,
+        refresh_hz: Option<u16>,
     ) -> Result<(), String> {
         let machine = store::find(&self.shared.config.machines, id)?;
         let mut launch = machine
@@ -345,6 +347,15 @@ impl Agent {
                 return Err(format!("{scale} is not a scale a guest takes (1 or 2)."));
             }
             launch.scale = scale;
+        }
+        if let Some(hz) = refresh_hz {
+            if !(1..=crate::screen_size::MAX_REFRESH_HZ).contains(&hz) {
+                return Err(format!(
+                    "{hz} Hz is not a refresh rate a guest takes (1 to {}).",
+                    crate::screen_size::MAX_REFRESH_HZ
+                ));
+            }
+            launch.modes = launch::modes_at_refresh(&launch.modes, hz);
         }
         if launch.kind == launch::LINUX {
             launch.keyboard = crate::keyboard_layout::mac_layout().map(|xkb| xkb.text());

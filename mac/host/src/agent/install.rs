@@ -184,6 +184,7 @@ impl MachineControl for AgentControl {
             self.tools.pvg_host.as_deref(),
             // The installer is not told; the first start from the app is.
             None,
+            None,
         )
     }
 

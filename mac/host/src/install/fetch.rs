@@ -47,6 +47,17 @@ pub trait Transport {
     ) -> Result<(), FetchError>;
     /// A small text file, such as a list of checksums.
     fn text(&mut self, url: &str) -> Result<String, FetchError>;
+    /// Writes bytes `start..=end_inclusive` of `url` into `out`. Used to extract pinned driver
+    /// files from an archived ISO without downloading the full image.
+    fn get_range(
+        &mut self,
+        _url: &str,
+        _start: u64,
+        _end_inclusive: u64,
+        _out: &mut dyn Write,
+    ) -> Result<(), FetchError> {
+        Err(FetchError::new("this transport does not support byte ranges"))
+    }
     /// The keys (public halves, in hex) a driver package fetched through this has to be signed by: the
     /// release keys, or for a stand-in that never reaches the network, the key it signs with.
     fn release_keys(&self) -> Vec<&'static str> {
@@ -367,6 +378,27 @@ impl Transport for CurlTransport {
             )));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn get_range(
+        &mut self,
+        url: &str,
+        start: u64,
+        end_inclusive: u64,
+        out: &mut dyn Write,
+    ) -> Result<(), FetchError> {
+        require_https(url)?;
+        let output = Self::curl()
+            .args(["--range", &format!("{start}-{end_inclusive}"), url])
+            .output()
+            .map_err(|e| FetchError::new(format!("curl could not be started: {e}")))?;
+        if !output.status.success() {
+            return Err(FetchError::new(format!(
+                "{url} range {start}-{end_inclusive} could not be fetched: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        out.write_all(&output.stdout).map_err(|e| FetchError::new(format!("Cannot write the download: {e}")))
     }
 }
 

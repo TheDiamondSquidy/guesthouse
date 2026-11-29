@@ -11,7 +11,7 @@ use super::fetch::{self, FetchError, Outcome, Request, Transport};
 use super::plan::{Guest, Step, space_needed_after_installer_gb};
 use super::runner::{Ended, Progress, Report, StepError, Steps};
 use super::state::{InstallInfo, Source, StepStatus};
-use super::{debian, driver, fedora, password, ubuntu, windows};
+use super::{debian, driver, fedora, net_driver, password, ubuntu, windows};
 use crate::store::MACHINE_FILE;
 use guesthouse_basics::json_file::write_json;
 use std::fs::{self, File};
@@ -283,6 +283,12 @@ impl RealSteps<'_> {
         if self.setup.guest == Guest::Windows && self.lab_folder(driver::SCRIPT).is_none() {
             driver::fetch_package(self.transport, &self.setup.downloads).map_err(from_fetch)?;
         }
+        // Best-effort fetch of the WHQL-signed VirtIO network driver for Windows 11 ARM64.
+        if self.setup.guest == Guest::Windows
+            && let Err(err) = net_driver::fetch_netkvm(self.transport, &self.setup.downloads)
+        {
+            eprintln!("guesthouse-install: windows network driver skipped: {}", err.message);
+        }
         // A Linux guest can be opened without it, so a package that is not there is said at the
         // driver step, where that is offered.
         if let Some(package) = linux::package_of(self.setup.guest)
@@ -371,6 +377,9 @@ impl RealSteps<'_> {
                         )
                     })?;
                 let mut files = driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?;
+                if let Some(net_files) = net_driver::kept_files(&self.setup.downloads) {
+                    files.extend(net_files);
+                }
                 // The first logon's script, the first start's display/ready script, and the
                 // pre-allocated status file go on the stick beside the driver's files.
                 let first_logon = folder.join(windows::FIRST_LOGON_FILE);

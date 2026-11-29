@@ -35,8 +35,15 @@ private struct ScreenContent: View {
     @AppStorage(SettingsKey.showScreenStatistics) private var showStatistics = false
     @AppStorage private var follows: Bool
     @AppStorage private var sharp: Bool
+    /// The size, refresh rate, and scale the window's picture area last settled at.
+    private struct SettledScreen {
+        let points: CGSize
+        let refreshHz: Int
+        let backingScale: CGFloat
+    }
+
     /// The size the window's picture area last settled at, in points.
-    @State private var settled: CGSize?
+    @State private var settled: SettledScreen?
 
     init(machine: Machine) {
         self.machine = machine
@@ -72,7 +79,9 @@ private struct ScreenContent: View {
             // A window opened while the machine starts settles before its graphics process can
             // take a size, so the size is given again once the first picture comes.
             .onChange(of: session.state) { _, state in
-                if state == .showing, let settled { sizeSettled(settled) }
+                if state == .showing, let settled {
+                    sizeSettled(settled.points, refreshHz: settled.refreshHz, backingScale: settled.backingScale)
+                }
             }
             .navigationTitle(machine.name)
             .navigationSubtitle(subtitle)
@@ -82,16 +91,16 @@ private struct ScreenContent: View {
     /// "Running · 1180 × 696": the state, and the window's size when the screen follows it.
     private var subtitle: String {
         guard follows, let settled else { return status.title }
-        return status.title + " · " + "\(Int(settled.width)) × \(Int(settled.height))"
+        return status.title + " · " + "\(Int(settled.points.width)) × \(Int(settled.points.height))"
     }
 
     /// A resize ended: work out the screen that fills the window and give it to the core.
-    private func sizeSettled(_ points: CGSize) {
-        settled = points
+    private func sizeSettled(_ points: CGSize, refreshHz: Int, backingScale: CGFloat) {
+        settled = SettledScreen(points: points, refreshHz: refreshHz, backingScale: backingScale)
         guard follows else { return }
         // A display that is not Retina has no pixels to spare, so Sharp is Standard there.
-        let retina = (NSApp.keyWindow?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2) >= 2
-        let wanted = WantedScreen.wanted(points: points, sharp: sharp && retina)
+        let retina = backingScale >= 2
+        let wanted = WantedScreen.wanted(points: points, sharp: sharp && retina, refreshHz: refreshHz)
         let id = machine.agentID
         // The core waits its turn (one size a second) and for the graphics process's answer.
         Task.detached {
