@@ -312,10 +312,15 @@ impl RealSteps<'_> {
                             "The driver's files were not found. Download them again.",
                         )
                     })?;
-                let files = driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?;
-                self.control
-                    .make_stick(&folder.join("stick.img"), &files)
-                    .map_err(|m| StepError::coded("stick", m))?;
+                let mut files = driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?;
+                // The first logon's script goes on the stick too: too long for the answer file.
+                let first_logon = folder.join(windows::FIRST_LOGON_FILE);
+                fs::write(&first_logon, windows::first_logon_script())
+                    .map_err(|e| StepError::new(format!("Cannot write the first logon's script: {e}")))?;
+                files.push(first_logon.clone());
+                let made = self.control.make_stick(&folder.join("stick.img"), &files);
+                let _ = fs::remove_file(&first_logon);
+                made.map_err(|m| StepError::coded("stick", m))?;
                 set_keys(&folder, &[("stick", Some("stick.img"))])?;
                 "GPUPV_SETUP"
             }
@@ -402,6 +407,20 @@ impl RealSteps<'_> {
         ended
     }
 
+    /// An empty disk and firmware variables, each time the system is installed: after an install
+    /// that stopped, Windows Setup found its own half-done copy on the disk and asked whether this
+    /// was an upgrade, and the variables still named the old boot manager. Nothing on a disk being
+    /// installed is worth keeping.
+    fn fresh_disk(&mut self) -> Result<(), StepError> {
+        let folder = self.folder();
+        File::create(folder.join("disk.img"))
+            .and_then(|file| file.set_len(self.setup.disk_gb * 1024 * 1024 * 1024))
+            .map_err(|e| StepError::new(format!("Cannot make the disk: {e}")))?;
+        let (_, vars) = find_firmware(&self.setup.firmware_dirs)?;
+        fs::write(folder.join("vars.fd"), vars)
+            .map_err(|e| StepError::new(format!("Cannot write the firmware: {e}")))
+    }
+
     /// Takes the answers disc out of the machine's file, and its file off the Mac.
     fn forget_answers(&self) -> Result<(), StepError> {
         let folder = self.folder();
@@ -411,6 +430,7 @@ impl RealSteps<'_> {
     }
 
     fn install_system_from_answers(&mut self, progress: Progress) -> Result<Ended, StepError> {
+        self.fresh_disk()?;
         self.start_installer()?;
         let guest = self.setup.guest;
         let id = self.setup.id.clone();

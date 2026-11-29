@@ -175,13 +175,15 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     assert_eq!(info.state, Phase::Done, "{:?}", info.failure);
     let (label, text) = &control.discs[0];
     assert_eq!(label, "GPUPV_SETUP");
-    assert!(text.contains("<Name>nick</Name>") && text.contains("bcdedit /set testsigning on"));
+    assert!(text.contains("<Name>nick</Name>") && text.contains(windows::FIRST_LOGON_FILE));
     assert!(text.contains(PASSWORD), "the answers have the password");
     let mut files = control.stick_files.clone();
     files.sort();
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
+    wanted.push(windows::FIRST_LOGON_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
+    assert!(!world.machines.join("m").join(windows::FIRST_LOGON_FILE).exists(), "only on the stick");
     // Nothing of the answers, and so no password, stays on the Mac once the disc is out.
     assert!(!world.machines.join("m").join("answers.iso").exists());
     assert!(!world.machines.join("m").join("answers").exists());
@@ -191,6 +193,30 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     assert_eq!(control.started, ["m"], "Windows installs and restarts itself in one run");
     // A disc that says nothing of its languages: Setup is left to ask, not stopped.
     assert!(!text.contains("SetupUILanguage"));
+    let _ = fs::remove_dir_all(world.root);
+}
+
+#[test]
+fn a_system_install_starts_from_an_empty_disk_and_fresh_firmware_variables() {
+    // As Try Again found them after a Windows install that stopped: Setup's half-done copy on
+    // the disk, and the old boot manager in the variables.
+    let world = World::new("fresh");
+    let iso = world.big_iso();
+    let folder = world.machines.join("m");
+    fs::write(folder.join("disk.img"), b"$WINDOWS.~BT from the last try").unwrap();
+    fs::write(folder.join("vars.fd"), b"Windows Boot Manager").unwrap();
+    let mut control = Control::default();
+    control.says = vec![
+        (120_000, windows::marker::SYSTEM_INSTALLED.into()),
+        (180_000, windows::marker::DRIVER_INSTALLED.into()),
+        (400_000, windows::marker::FIRST_START.into()),
+    ];
+    let info = run(&world, Guest::Windows, Source::File { path: iso }, &mut control, true, None);
+    assert_eq!(info.state, Phase::Done, "{:?}", info.failure);
+    let disk = fs::read(folder.join("disk.img")).unwrap();
+    assert_eq!(disk.len() as u64, 1024 * 1024 * 1024);
+    assert!(disk.iter().all(|byte| *byte == 0), "nothing of the last try is left");
+    assert_eq!(fs::read(folder.join("vars.fd")).unwrap(), b"vars");
     let _ = fs::remove_dir_all(world.root);
 }
 
@@ -377,8 +403,10 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
     let mut files = control.stick_files.clone();
     files.sort();
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
+    wanted.push(windows::FIRST_LOGON_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
+    assert!(!world.machines.join("m").join(windows::FIRST_LOGON_FILE).exists(), "only on the stick");
     let _ = fs::remove_dir_all(world.root);
 }
 
