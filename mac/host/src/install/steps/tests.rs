@@ -182,12 +182,21 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
     wanted.push(windows::FIRST_LOGON_FILE);
     wanted.push(windows::FIRST_START_FILE);
+    wanted.push(crate::driver_update::windows_task::START_TASK_FILE);
     wanted.push(windows::STATUS_FILE);
+    wanted.push(windows::CLIPBOARD_SOURCE_FILE);
+    wanted.push(windows::CLIPBOARD_INSTALL_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
-    assert!(!world.machines.join("m").join(windows::FIRST_LOGON_FILE).exists(), "only on the stick");
-    assert!(!world.machines.join("m").join(windows::FIRST_START_FILE).exists(), "only on the stick");
-    assert!(!world.machines.join("m").join(windows::STATUS_FILE).exists(), "only on the stick");
+    for name in [
+        windows::FIRST_LOGON_FILE,
+        windows::FIRST_START_FILE,
+        windows::STATUS_FILE,
+        windows::CLIPBOARD_SOURCE_FILE,
+        windows::CLIPBOARD_INSTALL_FILE,
+    ] {
+        assert!(!world.machines.join("m").join(name).exists(), "{name} only on the stick");
+    }
     // Nothing of the answers, and so no password, stays on the Mac once the disc is out.
     assert!(!world.machines.join("m").join("answers.iso").exists());
     assert!(!world.machines.join("m").join("answers").exists());
@@ -416,12 +425,21 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
     wanted.push(windows::FIRST_LOGON_FILE);
     wanted.push(windows::FIRST_START_FILE);
+    wanted.push(crate::driver_update::windows_task::START_TASK_FILE);
     wanted.push(windows::STATUS_FILE);
+    wanted.push(windows::CLIPBOARD_SOURCE_FILE);
+    wanted.push(windows::CLIPBOARD_INSTALL_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
-    assert!(!world.machines.join("m").join(windows::FIRST_LOGON_FILE).exists(), "only on the stick");
-    assert!(!world.machines.join("m").join(windows::FIRST_START_FILE).exists(), "only on the stick");
-    assert!(!world.machines.join("m").join(windows::STATUS_FILE).exists(), "only on the stick");
+    for name in [
+        windows::FIRST_LOGON_FILE,
+        windows::FIRST_START_FILE,
+        windows::STATUS_FILE,
+        windows::CLIPBOARD_SOURCE_FILE,
+        windows::CLIPBOARD_INSTALL_FILE,
+    ] {
+        assert!(!world.machines.join("m").join(name).exists(), "{name} only on the stick");
+    }
     let _ = fs::remove_dir_all(world.root);
 }
 

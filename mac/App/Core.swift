@@ -15,6 +15,8 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     let frames: String?
     /// The QMP socket that takes the machine's input, if any.
     let qmp: String?
+    /// The socket of a Linux or Windows machine's clipboard port, if the agent starts it.
+    let clipboard: String?
     let state: String
     let folder: String
     /// Whether the agent can start it: its machine.json names the firmware files.
@@ -24,6 +26,10 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     let modes: [String]
     /// Whether the person allowed other devices to view this machine's screen.
     let remoteView: Bool
+    /// Whether the person turned on sharing copied text with this machine (off unless they did).
+    let clipboardShared: Bool
+    /// Whether the machine's sound plays on the Mac (on unless the person turned it off).
+    let sound: Bool
     /// Where the graphics device lives: `guarded` (its own process) or `qemu` (QEMU's own).
     let graphics: String
     /// The port the screen is shared on, once one has been chosen.
@@ -32,8 +38,10 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     var id: String { folder }
 
     enum CodingKeys: String, CodingKey {
-        case name, kind, cores, disk, frames, qmp, state, folder, startable, modes
+        case name, kind, cores, disk, frames, qmp, clipboard, state, folder, startable, modes
         case remoteView = "remote_view"
+        case clipboardShared = "clipboard_shared"
+        case sound
         case graphics
         case remotePort = "remote_port"
         case agentID = "id"

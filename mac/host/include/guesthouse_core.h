@@ -45,6 +45,21 @@ char *guesthouse_machine_set_graphics(const char *id, const char *graphics);
  * Answers {"ok": true, "size_bytes": N} or {"error": "..."}. */
 char *guesthouse_machine_grow_disk(const char *id, uint64_t size_gb);
 
+/* Machine `id`'s snapshots, oldest first: {"snapshots": [{"id", "name", "taken", "own_bytes"}],
+ * "most": N, "longest_name": N}, `taken` in seconds since 1970 and `own_bytes` what deleting one
+ * frees (null where the volume doesn't say), or {"error": "..."}. */
+char *guesthouse_snapshot_list(const char *id);
+
+/* Takes a snapshot of stopped machine `id` called `name`, as APFS clones of its disk and firmware
+ * settings. {"ok": true, "id": N} or {"error": "..."}. */
+char *guesthouse_snapshot_take(const char *id, const char *name);
+
+/* Puts stopped machine `id` back as its snapshot `snapshot` has it. {"ok": true} or {"error"}. */
+char *guesthouse_snapshot_go_back(const char *id, uint64_t snapshot);
+
+/* Deletes machine `id`'s snapshot `snapshot`. {"ok": true} or {"error": "..."}. */
+char *guesthouse_snapshot_delete(const char *id, uint64_t snapshot);
+
 /* Makes a bug report and writes it in the Reports folder, without sending it. `request` is JSON
  * ({"machine", "kind", "description", "contact", "include_serial", "machine_running",
  * "app_version", "driver_version"}, each optional). Answers {"archive", "folder", "files",
@@ -70,6 +85,25 @@ char *guesthouse_driver_state(const char *id);
 
 /* Keeps the driver version machine `id` reported: {"ok": true} or {"error"}. */
 char *guesthouse_driver_record(const char *id, const char *version);
+
+/* What machine `id`'s page shows about its graphics driver after the install: {"installed",
+ * "published" (each a version or null), "offers": [{"action", "title", "enabled", "reason"}],
+ * "pending": null | {"action", "version", "stage": "waiting"|"restart"}, "message", "command"}.
+ * `running` is whether its process is or may be there; when it is not, a request whose result is
+ * in is ended and its stick taken off. */
+char *guesthouse_driver_update_status(const char *id, bool running);
+
+/* Asks for `action` ("install", "update" or "reinstall") on machine `id`: downloads and checks the
+ * newest package and attaches it on a stick to the next start. {"ok": true, "version"} or
+ * {"error"}. Downloads, so not on the main thread. */
+char *guesthouse_driver_update_ask(const char *id, const char *action, bool running);
+
+/* Takes machine `id`'s waiting request back: {"ok": true} or {"error"}. */
+char *guesthouse_driver_update_cancel(const char *id, bool running);
+
+/* Looks at the file site for the newest driver for machine `id`'s guest and keeps its version:
+ * {"version"} or {"error"}. Waits for the network, so not on the main thread. */
+char *guesthouse_driver_update_look(const char *id);
 
 /* Judges one check before a start or a new machine from facts the app read (memory against other
  * machines and what is free now, disk against what it can grow by, advice for a new machine).
@@ -103,6 +137,20 @@ char *guesthouse_machine_rename(const char *id, const char *name);
  * because of this alone: the agent shares the screen of a running machine. */
 char *guesthouse_machine_set_remote_view(const char *id, bool on);
 
+/* Turns sharing copied text with machine `id` on or off (its `clipboard`, off unless turned on).
+ * Answers {"ok": true} or {"error": "..."}. The core passes no text while it is off. */
+char *guesthouse_machine_set_clipboard(const char *id, bool on);
+
+/* Whether sharing copied text with machine `id` is on. */
+bool guesthouse_machine_clipboard_shared(const char *id);
+
+/* Turns the sound of machine `id` on or off (its `sound`, on unless turned off). Answers
+ * {"ok": true} or {"error": "..."}. A running machine keeps its sound as it started. */
+char *guesthouse_machine_set_sound(const char *id, bool on);
+
+/* Whether the sound of machine `id` is on. */
+bool guesthouse_machine_sound(const char *id);
+
 /* Frees a string the core returned. NULL is allowed. */
 void guesthouse_string_free(char *text);
 
@@ -123,8 +171,9 @@ void guesthouse_input_pointer(GuesthouseInput *input, double x, double y,
 /* Button `number` (0 left, 1 right, 2 middle) went down or up. */
 void guesthouse_input_button(GuesthouseInput *input, uint32_t number, bool down);
 
-/* A scroll, in points when `precise` (a trackpad) and in lines when not (a mouse wheel). */
-void guesthouse_input_scroll(GuesthouseInput *input, double dx, double dy, bool precise);
+/* A scroll, in points when `precise` (a trackpad) and in lines when not (a mouse wheel).
+   `gesture` is 1 when a gesture begins, 2 when it (or its momentum) ends, 0 otherwise. */
+void guesthouse_input_scroll(GuesthouseInput *input, double dx, double dy, bool precise, uint32_t gesture);
 
 /* The key with macOS key code `code` (NSEvent.keyCode) went down or up. */
 void guesthouse_input_key(GuesthouseInput *input, uint16_t code, bool down);
@@ -132,11 +181,44 @@ void guesthouse_input_key(GuesthouseInput *input, uint16_t code, bool down);
 /* The modifier key `code` changed (flagsChanged), and its kind of modifier is now on or off. */
 void guesthouse_input_modifier(GuesthouseInput *input, uint16_t code, bool flag_on);
 
+/* Whether the machine has the mouse the pointer is taken with (a machine's second pointer,
+ * for games): false until QEMU has said which pointers it has, and for a machine started without
+ * one. */
+bool guesthouse_input_has_mouse(const GuesthouseInput *input);
+
+/* The window took the pointer for the guest (`taken`), or gave it back. While it is taken, motion
+ * goes to the machine's mouse as how far it moved (guesthouse_input_motion), buttons and the wheel
+ * go with it, and guesthouse_input_pointer is dropped. Returns whether the pointer is taken
+ * afterwards: never for a machine with no mouse. */
+bool guesthouse_input_take_pointer(GuesthouseInput *input, bool taken);
+
+/* The pointer moved by (dx, dy) points, right and down being positive. Dropped unless taken. */
+void guesthouse_input_motion(GuesthouseInput *input, double dx, double dy);
+
 /* Lets go of every key and button the guest was told is held. */
 void guesthouse_input_release_all(GuesthouseInput *input);
 
-/* Lets go of everything held and closes the socket. NULL is allowed. */
+/* Lets go of everything held, gives the pointer back and closes the socket. NULL is allowed. */
 void guesthouse_input_close(GuesthouseInput *input);
+
+/* A Linux or Windows machine's clipboard port: text shared between the Mac's clipboard and the
+ * guest's while a window shows the machine. Opaque. No call waits on QEMU or on the guest. */
+typedef struct GuesthouseClipboard GuesthouseClipboard;
+
+/* Starts sharing with machine `id` through the socket at `path` (its `clipboard`), which need
+ * not exist yet: it is tried every second. While the machine's `clipboard` setting is off the
+ * core passes nothing either way. NULL when an argument is NULL, not UTF-8 or not known. */
+GuesthouseClipboard *guesthouse_clipboard_open(const char *path, const char *id);
+
+/* The Mac's clipboard holds `text` (UTF-8). It goes to the guest unless both ends have it
+ * already, or it is empty or longer than 1 MiB. */
+void guesthouse_clipboard_offer(const GuesthouseClipboard *clipboard, const char *text);
+
+/* What the guest copied since the last call, or NULL. Free it with guesthouse_string_free. */
+char *guesthouse_clipboard_take(const GuesthouseClipboard *clipboard);
+
+/* Closes the socket. NULL is allowed. */
+void guesthouse_clipboard_close(GuesthouseClipboard *clipboard);
 
 /* The agent and its socket. A request or an answer or an event is one line of JSON, as in
  * core/src/protocol.rs. Strings returned are freed with guesthouse_string_free. */

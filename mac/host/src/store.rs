@@ -95,6 +95,14 @@ struct Settings {
     /// Off unless the person turned it on: nothing listens for other devices by default.
     #[serde(default)]
     allow_remote_view: bool,
+    /// A privacy choice, so off unless the person turned it on, as on the Linux host: no text
+    /// crosses between the Mac's clipboard and a machine's.
+    #[serde(default)]
+    clipboard: bool,
+    /// Sound for a Linux machine, on unless the person turned it off, as on the Linux host. Off,
+    /// the guest's sound card plays into nothing.
+    #[serde(default = "default_on")]
+    sound: bool,
     /// Where the graphics device lives. A file without the key means the guarded path, which is
     /// what every machine is meant to use; `qemu` is chosen on purpose.
     #[serde(default)]
@@ -116,6 +124,8 @@ pub struct Machine {
     pub frames: Option<String>,
     /// The QMP socket that takes the machine's input, if it has one.
     pub qmp: Option<String>,
+    /// The socket of a Linux or Windows machine's clipboard port, if the agent starts it.
+    pub clipboard: Option<String>,
     /// Where it stands as the store knows it (always off); the agent knows better once it runs.
     pub state: State,
     /// The machine's own folder.
@@ -127,6 +137,10 @@ pub struct Machine {
     pub modes: Vec<String>,
     /// Whether the person allowed other devices to view this machine's screen.
     pub remote_view: bool,
+    /// Whether the person turned on sharing copied text with this machine (`clipboard`).
+    pub clipboard_shared: bool,
+    /// Whether the machine's sound plays on the Mac (`sound`, on unless turned off).
+    pub sound: bool,
     /// `guarded` (the graphics process behind QEMU's pvg-fwd) or `qemu` (QEMU's own device).
     pub graphics: String,
     /// The port the screen is shared on, once one has been chosen for this machine.
@@ -199,15 +213,35 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         disk: resolve(folder, &settings.disk).display().to_string(),
         frames,
         qmp,
+        clipboard: launch
+            .as_ref()
+            .filter(|launch| crate::launch::has_clipboard_port(&launch.kind))
+            .map(|launch| launch.clipboard_socket.display().to_string()),
         state: State::Off,
         folder: folder.display().to_string(),
         startable: launch.is_some(),
         modes: launch.as_ref().map(|l| l.modes.clone()).unwrap_or_default(),
         remote_view: settings.allow_remote_view,
+        clipboard_shared: settings.clipboard,
+        sound: settings.sound,
         graphics: settings.graphics.name().to_string(),
         remote_port: settings.remote_port,
         launch,
     })
+}
+
+/// Whether the `machine.json` at `file` has the clipboard on. Off when the key is absent, or the
+/// file is missing or not valid.
+pub fn clipboard_enabled(file: &Path) -> bool {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|settings| settings["clipboard"].as_bool())
+        .unwrap_or(false)
+}
+
+fn default_on() -> bool {
+    true
 }
 
 /// A path from `machine.json`: as it is when absolute, else inside the machine's own folder.
@@ -302,6 +336,9 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         scale: DEFAULT_SCALE,
         // The Mac's, when the machine starts (agent).
         keyboard: None,
+        // The QEMU's, when the machine starts (agent).
+        sound: false,
+        sound_on: settings.sound,
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,
@@ -319,6 +356,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         control_socket: run_dir.join("qmp.sock"),
         input_socket: run_dir.join("input.sock"),
         remote_socket: run_dir.join("remote.sock"),
+        clipboard_socket: run_dir.join("clip.sock"),
         run_dir,
     })
 }
@@ -422,6 +460,7 @@ mod tests {
         assert_eq!(machine.state, State::Off);
         assert_eq!(machine.frames, None);
         assert_eq!(machine.qmp, None);
+        assert_eq!(machine.clipboard, None, "a machine the agent does not start has no port");
         assert_eq!(machine.folder, store.join("win").display().to_string());
     }
 
@@ -544,6 +583,8 @@ mod tests {
         assert_eq!(machine.frames.as_deref(), Some("guesthouse.win"));
         assert_eq!(machine.qmp, Some(run.join("input.sock").display().to_string()));
         assert_eq!(machine.modes, ["1024x768@60"]);
+        // The app gives a Windows machine the clipboard's port, as it does a Linux one.
+        assert_eq!(machine.clipboard, Some(run.join("clip.sock").display().to_string()));
         let launch = machine.launch.unwrap();
         // Relative names are inside the machine's folder, absolute ones stay as they are.
         assert_eq!(launch.disk, machines.join("win/win.img"));

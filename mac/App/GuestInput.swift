@@ -23,8 +23,9 @@ final class GuestInput {
         guesthouse_input_button(handle, UInt32(number), down)
     }
 
-    func scroll(dx: Double, dy: Double, precise: Bool) {
-        guesthouse_input_scroll(handle, dx, dy, precise)
+    /// `gesture` is 1 when a gesture begins, 2 when it or its momentum ends, 0 otherwise.
+    func scroll(dx: Double, dy: Double, precise: Bool, gesture: UInt32) {
+        guesthouse_input_scroll(handle, dx, dy, precise, gesture)
     }
 
     func key(_ code: UInt16, down: Bool) {
@@ -33,6 +34,22 @@ final class GuestInput {
 
     func modifier(_ code: UInt16, flagOn: Bool) {
         guesthouse_input_modifier(handle, code, flagOn)
+    }
+
+    /// Whether the machine has the mouse the pointer is taken with. False until QEMU has said
+    /// which pointers it has, and for a machine started without one.
+    var hasMouse: Bool {
+        guesthouse_input_has_mouse(handle)
+    }
+
+    /// Takes the pointer for the guest, or gives it back. Says whether it is taken afterwards.
+    func takePointer(_ taken: Bool) -> Bool {
+        guesthouse_input_take_pointer(handle, taken)
+    }
+
+    /// How far the pointer moved while taken, in points, right and down being positive.
+    func motion(dx: Double, dy: Double) {
+        guesthouse_input_motion(handle, dx, dy)
     }
 
     func releaseAll() {

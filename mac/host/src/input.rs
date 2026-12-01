@@ -3,18 +3,44 @@
 //! and a USB keyboard; this keeps track of what is held so it can all be let go at once, and
 //! turns the window's points into the tablet's range.
 //!
+//! A machine has a USB mouse as well (`launch::RELATIVE_MOUSE`), for a game that holds the
+//! pointer and reads how far it moved. While the window has taken the pointer its motion goes out
+//! as relative events, which QEMU gives the mouse, and where the Mac's pointer is says nothing;
+//! the rest of the time positions go to the tablet as before. Buttons and the wheel go to the
+//! device QEMU has first, which `link` sets to the one the motion goes to (`Pointer`).
+//!
 //! Nothing here touches a socket: each call returns the events for one command, or none, and
 //! `link` sends them.
 
 use crate::keys;
+use crate::scroll::{Gesture, ScrollAccumulator};
 use serde_json::{Value, json};
 
 /// The tablet's range on each axis, 0 to this (`INPUT_EVENT_ABS_MAX` in QEMU).
 pub const ABS_MAX: f64 = 32767.0;
-/// How many points of a trackpad's scroll make one wheel step. A guess, to tune by hand.
-const POINTS_PER_WHEEL_STEP: f64 = 40.0;
-/// A mouse wheel reports lines; one line is one step.
-const LINES_PER_WHEEL_STEP: f64 = 1.0;
+
+/// How far the pointer may move in one event, in the mouse's counts. A hand does not move it a
+/// tenth of this between two events; it only keeps a wild number out of the guest.
+const MOST_MOTION: f64 = 10_000.0;
+
+/// The machine's two pointers, by the names QEMU lists them under (`query-mice`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pointer {
+    /// The tablet, which is told where the pointer is. What every machine has.
+    #[default]
+    Tablet,
+    /// The mouse, which is told how far the pointer moved.
+    Mouse,
+}
+
+impl Pointer {
+    pub fn name(self) -> &'static str {
+        match self {
+            Pointer::Tablet => "QEMU HID Tablet",
+            Pointer::Mouse => "QEMU HID Mouse",
+        }
+    }
+}
 
 /// A mouse button, as the window numbers them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,14 +106,21 @@ pub struct Input {
     buttons: Vec<Button>,
     /// The tablet position last sent, so a move that lands on the same spot sends nothing.
     position: Option<(u32, u32)>,
-    scroll_x: f64,
-    scroll_y: f64,
-    /// Whether the scroll gathered so far is in points (true) or lines.
-    scroll_precise: bool,
+    scroll: ScrollAccumulator,
+    /// Whether the window has taken the pointer, so that motion goes to the mouse.
+    taken: bool,
+    /// Motion not yet sent: the part of a count left over.
+    motion_x: f64,
+    motion_y: f64,
 }
 
 impl Input {
+    /// Where the pointer is. Nothing while the window has taken it: the Mac's pointer stands
+    /// still then, and a position would throw the guest's pointer back to it.
     pub fn pointer(&mut self, fit: Fit, x: f64, y: f64) -> Vec<Value> {
+        if self.taken {
+            return Vec::new();
+        }
         let Some(position) = fit.tablet(x, y) else {
             return Vec::new();
         };
@@ -96,6 +129,43 @@ impl Input {
         }
         self.position = Some(position);
         vec![abs_event("x", position.0), abs_event("y", position.1)]
+    }
+
+    /// The window took the pointer, or gave it back. The buttons held went down on the device
+    /// that had the pointer until now, so they are let go there first: send these events before
+    /// the buttons are pointed at the other device.
+    pub fn take_pointer(&mut self, taken: bool) -> Vec<Value> {
+        if taken == self.taken {
+            return Vec::new();
+        }
+        self.taken = taken;
+        self.motion_x = 0.0;
+        self.motion_y = 0.0;
+        // The guest's pointer moves while it is taken, so the next position counts.
+        self.position = None;
+        self.buttons.drain(..).rev().map(|b| button_event(b.name(), false)).collect()
+    }
+
+    pub fn taken(&self) -> bool {
+        self.taken
+    }
+
+    /// The pointer moved by (`dx`, `dy`) while the window has it, in the window's points, down
+    /// and right being positive. One point is one count of the mouse; the part of a count left
+    /// over is kept for the next move, so a slow hand still moves it.
+    pub fn motion(&mut self, dx: f64, dy: f64) -> Vec<Value> {
+        if !self.taken || !dx.is_finite() || !dy.is_finite() {
+            return Vec::new();
+        }
+        self.motion_x = (self.motion_x + dx).clamp(-MOST_MOTION, MOST_MOTION);
+        self.motion_y = (self.motion_y + dy).clamp(-MOST_MOTION, MOST_MOTION);
+        let (x, y) = (self.motion_x.trunc(), self.motion_y.trunc());
+        if x == 0.0 && y == 0.0 {
+            return Vec::new();
+        }
+        self.motion_x -= x;
+        self.motion_y -= y;
+        vec![rel_event("x", x as i64), rel_event("y", y as i64)]
     }
 
     pub fn button(&mut self, button: Button, down: bool) -> Vec<Value> {
@@ -111,28 +181,17 @@ impl Input {
         vec![button_event(button.name(), down)]
     }
 
-    /// A scroll of (`dx`, `dy`), in points when `precise` (a trackpad) and in lines when not
-    /// (a mouse wheel). Positive `dy` moves the page down to show what is above, which is the
-    /// wheel turned up; positive `dx` is the wheel tilted left. Each whole step gathered is
-    /// one press and release of a wheel button, as the tablet counts them.
-    pub fn scroll(&mut self, dx: f64, dy: f64, precise: bool) -> Vec<Value> {
-        if precise != self.scroll_precise {
-            // Points and lines don't add up: start again in the new unit.
-            self.scroll_precise = precise;
-            self.scroll_x = 0.0;
-            self.scroll_y = 0.0;
-        }
-        let step = if precise { POINTS_PER_WHEEL_STEP } else { LINES_PER_WHEEL_STEP };
-        self.scroll_x += dx;
-        self.scroll_y += dy;
+    /// A scroll of (`dx`, `dy`), in points when `precise` (a trackpad) and in lines when not (a
+    /// mouse wheel); see `ScrollAccumulator`. Each whole notch is one press and release of a
+    /// wheel button, as the tablet counts them.
+    pub fn scroll(&mut self, dx: f64, dy: f64, precise: bool, gesture: Gesture) -> Vec<Value> {
+        let notches = self.scroll.add(dx, dy, precise, gesture);
         let mut events = Vec::new();
-        for (gathered, positive, negative) in [
-            (&mut self.scroll_y, "wheel-up", "wheel-down"),
-            (&mut self.scroll_x, "wheel-left", "wheel-right"),
-        ] {
-            while gathered.abs() >= step {
-                let name = if *gathered > 0.0 { positive } else { negative };
-                *gathered -= step.copysign(*gathered);
+        for (count, positive, negative) in
+            [(notches.up, "wheel-up", "wheel-down"), (notches.left, "wheel-left", "wheel-right")]
+        {
+            let name = if count > 0 { positive } else { negative };
+            for _ in 0..count.unsigned_abs() {
                 events.push(button_event(name, true));
                 events.push(button_event(name, false));
             }
@@ -181,8 +240,7 @@ impl Input {
     pub fn release_all(&mut self) -> Vec<Value> {
         let mut events: Vec<Value> = self.keys.drain(..).rev().map(|k| key_event(k, false)).collect();
         events.extend(self.buttons.drain(..).rev().map(|b| button_event(b.name(), false)));
-        self.scroll_x = 0.0;
-        self.scroll_y = 0.0;
+        self.scroll.clear();
         events
     }
 }
@@ -197,6 +255,10 @@ fn abs_event(axis: &str, value: u32) -> Value {
     json!({ "type": "abs", "data": { "axis": axis, "value": value } })
 }
 
+fn rel_event(axis: &str, value: i64) -> Value {
+    json!({ "type": "rel", "data": { "axis": axis, "value": value } })
+}
+
 fn button_event(name: &str, down: bool) -> Value {
     json!({ "type": "btn", "data": { "down": down, "button": name } })
 }
@@ -208,6 +270,7 @@ fn key_event(name: &str, down: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scroll::POINTS_PER_NOTCH;
 
     /// A 1080p picture in a square view: bars above and below.
     const SQUARE: Fit =
@@ -248,6 +311,51 @@ mod tests {
     }
 
     #[test]
+    fn motion_goes_out_only_while_the_pointer_is_taken_and_positions_only_while_it_is_not() {
+        let mut input = Input::default();
+        assert!(input.motion(5.0, 5.0).is_empty());
+        assert!(input.take_pointer(true).is_empty());
+        assert!(input.taken());
+        assert_eq!(input.motion(3.0, -2.0), [rel_event("x", 3), rel_event("y", -2)]);
+        assert!(input.pointer(SQUARE, 500.0, 500.0).is_empty());
+        assert!(input.take_pointer(false).is_empty());
+        assert!(input.motion(3.0, -2.0).is_empty());
+        assert_eq!(input.pointer(SQUARE, 500.0, 500.0).len(), 2);
+    }
+
+    #[test]
+    fn parts_of_a_count_gather_until_they_make_one() {
+        let mut input = Input::default();
+        input.take_pointer(true);
+        assert!(input.motion(0.4, -0.4).is_empty());
+        assert!(input.motion(0.4, -0.4).is_empty());
+        assert_eq!(input.motion(0.4, -0.4), [rel_event("x", 1), rel_event("y", -1)]);
+        assert_eq!(input.motion(2.5, 0.0), [rel_event("x", 2), rel_event("y", 0)]);
+        // What was left over is dropped with the pointer, and a number that is none sends nothing.
+        input.take_pointer(false);
+        input.take_pointer(true);
+        assert!(input.motion(0.4, 0.0).is_empty());
+        assert!(input.motion(f64::NAN, 1.0).is_empty());
+        assert_eq!(input.motion(1e12, 0.0), [rel_event("x", 10_000), rel_event("y", 0)]);
+    }
+
+    #[test]
+    fn taking_the_pointer_lets_go_of_the_buttons_and_makes_the_next_position_count() {
+        let mut input = Input::default();
+        input.pointer(SQUARE, 500.0, 500.0);
+        input.button(Button::Left, true);
+        input.key(0x00, true);
+        // The button went down on the tablet; the key stays held.
+        assert_eq!(input.take_pointer(true), [button_event("left", false)]);
+        assert!(input.take_pointer(true).is_empty());
+        input.button(Button::Right, true);
+        assert_eq!(input.take_pointer(false), [button_event("right", false)]);
+        // The same spot as before the pointer was taken, and the guest's pointer is elsewhere.
+        assert_eq!(input.pointer(SQUARE, 500.0, 500.0).len(), 2);
+        assert_eq!(input.release_all(), [key_event("a", false)]);
+    }
+
+    #[test]
     fn repeats_and_unheld_releases_send_nothing() {
         let mut input = Input::default();
         assert_eq!(input.key(0x00, true), [key_event("a", true)]);
@@ -282,15 +390,15 @@ mod tests {
     fn wheel_steps_gather() {
         let mut input = Input::default();
         assert_eq!(
-            input.scroll(0.0, 1.0, false),
+            input.scroll(0.0, 1.0, false, Gesture::During),
             [button_event("wheel-up", true), button_event("wheel-up", false)]
         );
-        assert!(input.scroll(0.0, -30.0, true).is_empty());
+        assert!(input.scroll(0.0, -POINTS_PER_NOTCH / 2.0, true, Gesture::During).is_empty());
         assert_eq!(
-            input.scroll(0.0, -30.0, true),
+            input.scroll(0.0, -POINTS_PER_NOTCH / 2.0, true, Gesture::During),
             [button_event("wheel-down", true), button_event("wheel-down", false)]
         );
-        assert_eq!(input.scroll(-2.0, 0.0, false).len(), 4);
+        assert_eq!(input.scroll(-2.0, 0.0, false, Gesture::During).len(), 4);
     }
 
     #[test]
