@@ -232,6 +232,7 @@ fn install(task: &Task, package: &DriverPackage, state: &mut DisplayState, found
     state.shown_frames = false;
     state.blank_boots = 0;
     state.restart_owed = said.contains(RESTART_MARK);
+    state.swapped_in = found == Device::Working;
     // The install put the shipped settings back in Windows.
     state.offered_hz = 0;
     Ok(())
@@ -243,21 +244,18 @@ fn mark_failed(state: &mut DisplayState, package: String) {
     state.failed_on = VERSION.to_owned();
 }
 
-/// An Intel machine's display driver that failed under an older app failed on a desktop the card
-/// couldn't draw, as no older app ran the guest's work on the card, so its failure says nothing of
-/// the driver. A start on the hardware desktop gives it its try again. One that fails on this
-/// version stays out until the next, as for any card.
+/// A driver that failed under an older app gets one try under this one, as the newer app may be what
+/// it needed: an Intel machine's failed on a desktop the card couldn't draw, and any card's could be
+/// taken out for a picture lost while it took a running driver's place. One that fails on this
+/// version stays out until the next.
 fn forgive_older_apps_failure(task: &Task, state: &mut DisplayState) -> Result<()> {
-    let intel = task.machine.windows_maker() == Some(GpuMaker::Intel);
-    if !intel || state.failed_package.is_empty() || state.failed_on == VERSION {
+    if state.failed_package.is_empty() || state.failed_on == VERSION {
         return Ok(());
     }
     let on = if state.failed_on.is_empty() { "an older version" } else { state.failed_on.as_str() };
     write_log(
         task.context,
-        &format!(
-            "display driver: it failed under {on} of the app, on a desktop the card couldn't draw; tried again on the hardware desktop"
-        ),
+        &format!("display driver: it failed under {on} of the app, so this one tries it again"),
     )?;
     state.failed_package.clear();
     state.failed_on.clear();
@@ -446,7 +444,10 @@ fn no_picture(
         return Ok(());
     }
     state.blank_boots += 1;
-    if !state.shown_frames || state.blank_boots >= BLANK_BOOTS_ALLOWED {
+    // A picture lost while one driver took over from another says nothing of the new one. Its next
+    // boot is its first clean start, and that one decides.
+    let never_worked = !state.shown_frames && !state.swapped_in;
+    if never_worked || state.blank_boots >= BLANK_BOOTS_ALLOWED {
         return give_up(task, state, wanted, if screen.on_driver { NO_FRAMES } else { NOT_UP });
     }
     if !screen.on_driver {
@@ -548,6 +549,7 @@ pub(super) fn set_up_display(task: &mut Task) {
         let mut state = read_state(task.context, &task.machine);
         state.running = None;
         state.restart_owed = false;
+        state.swapped_in = false;
         save(task, &state)?;
         make_sure_of_driver(task, &mut state, false)?;
         save(task, &state)?;
