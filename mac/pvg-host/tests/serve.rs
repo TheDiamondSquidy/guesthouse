@@ -64,8 +64,43 @@ fn a_guest_reaches_its_device_through_the_socket_and_shows_a_picture() {
     assert_eq!(ask(&control, "modes"), "error '' is no list of modes like 1920x1080@60,1280x800@60");
     assert_eq!(
         ask(&control, "bogus"),
-        "error the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status"
+        "error the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status, trace [SECONDS]"
     );
+
+    let trace = control.with_file_name("trace.txt");
+    let idle = ask(&control, "trace");
+    assert!(idle.starts_with("ok pvg-host trace 1 now_ns ") && idle.contains(" until_ns 0 "), "{idle}");
+    assert_eq!(ask(&control, "trace soon"), "error trace takes a count of seconds, 0 to end one");
+    assert!(!trace.exists(), "a query must not create trace.txt");
+    let armed = ask(&control, "trace 1");
+    assert!(armed.starts_with("ok pvg-host trace 1 now_ns ") && !armed.contains(" until_ns 0 "), "{armed}");
+    let text = fs::read_to_string(&trace).expect("trace.txt beside the control socket");
+    assert_eq!(
+        Some(format!("{} seconds 1", text.lines().next().unwrap())).as_deref(),
+        armed.strip_prefix("ok ")
+    );
+    assert_eq!(fs::metadata(&trace).unwrap().permissions().mode() & 0o777, 0o600);
+    let since = Instant::now();
+    loop {
+        let text = fs::read_to_string(&trace).expect("trace.txt");
+        if text.lines().last().is_some_and(|head| head.contains(" until_ns 0 ")) {
+            break;
+        }
+        assert!(since.elapsed() < PATIENCE, "the trace did not expire and flush");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ask(&control, "trace").contains(" until_ns 0 "));
+    let long = ask(&control, "trace 1000");
+    assert!(!long.contains(" until_ns 0 ") && long.ends_with(" seconds 60"), "{long}");
+    // A second capture is refused, and the first one's file stays.
+    let second = ask(&control, "trace 5");
+    assert!(second.starts_with("error a trace is running, trace 0 ends it: pvg-host trace 1 "), "{second}");
+    assert!(
+        fs::read_to_string(&trace)
+            .unwrap()
+            .starts_with(long.strip_prefix("ok ").unwrap().trim_end_matches(" seconds 60"))
+    );
+    assert!(ask(&control, "trace 0").contains(" until_ns 0 "));
 
     // QEMU goes, and the program with it.
     drop(guest.qemu);

@@ -12,6 +12,7 @@ pub(super) const WORD_BYTES: u32 = 4;
 /// Where a command's number, its length and its payload lie, in words from its start.
 pub(super) const NUMBER: u32 = 0;
 pub(super) const LENGTH: u32 = 1;
+pub(super) const STAMP: u32 = 2;
 const PAYLOAD: u32 = 3;
 /// A table of one level names this many pages, and the guard takes no deeper table.
 const MOST_TASK_PAGES: u64 = 4096;
@@ -97,6 +98,7 @@ impl Guard {
     ) -> Step {
         let header = self.profile.ring.header_bytes;
         let start = self.ring.passed;
+        let mut trace = self.trace.wake();
         // The device reads the copy from its read position up to what it was told. The copy
         // only goes into the room after that, so what was judged is what the device reads.
         if !Self::fits_after_read(read, start, target, self.ring.room()) {
@@ -153,7 +155,11 @@ impl Guard {
                 refused.push(Refusal { what, why });
             };
             match self.judge(&words, number, length - header) {
-                Judged::Plain => {}
+                Judged::Plain => {
+                    if let Some(trace) = &mut trace {
+                        trace.commands.push(self.trace_command(&words, number, length));
+                    }
+                }
                 Judged::No(why) => refuse(why),
                 // What came before goes to the device first, so that this one is judged, and then
                 // settled, against what the device has become.
@@ -164,11 +170,18 @@ impl Guard {
                     refuse(Why::BehindARefusedCommand);
                 }
                 Judged::Alone(effect) => {
+                    if let Some(trace) = &mut trace {
+                        trace.commands.push(self.trace_command(&words, number, length));
+                    }
                     break Step { upto: position.wrapping_add(length), effect: Some(effect), stopped: None };
                 }
             }
             words.position = position.wrapping_add(length);
         };
+        if let Some(trace) = &mut trace {
+            trace.judged = self.trace.now();
+            self.trace.passed(0, 0, None, trace);
+        }
         self.ring.passed = step.upto;
         step
     }
@@ -266,10 +279,10 @@ impl Guard {
         };
         match effect {
             Effect::DefineRing { .. } | Effect::DeleteRing { .. } if failed => {}
-            Effect::DefineRing { id, pages, .. } => {
+            Effect::DefineRing { id, pages, stamp_cell } => {
                 let theirs = root + self.child_descriptor(id) - self.shadow.root();
                 self.mirror_now().set_child(id, Some(theirs));
-                self.children.insert(id, Child { pages, passed: 0 });
+                self.children.insert(id, Child { pages, passed: 0, stamp_cell });
             }
             Effect::DeleteRing { id } => {
                 self.mirror_now().set_child(id, None);
