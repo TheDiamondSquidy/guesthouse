@@ -25,7 +25,10 @@
 #include <linux/file.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
+#include <linux/sched/clock.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
@@ -37,7 +40,7 @@
 #include <drm/drm_syncobj.h>
 #include <drm/drm_utils.h>
 
-#include "pvg.h"
+#include "pvg_task.h"
 
 /*
  * For asking the device: 55 has a submit go out as the older command for
@@ -69,23 +72,6 @@ module_param_named(test_no_retry, pvg_test_no_retry, bool, 0644);
 MODULE_PARM_DESC(test_no_retry, "For tests: do not delete and define again a task the device refuses to define");
 
 /*
- * How long a command that hands the GPU work is waited for: its stamp comes
- * when the work is done.
- */
-#define PVG_TASK_TIMEOUT	msecs_to_jiffies(RUXNPVG_TASK_TIMEOUT_MS)
-
-/*
- * A task is PVG_TASK_BYTES, 4 GiB, with a table of two levels, its layout
- * otherwise that of ruxnpvg_proto.h. That header has 1 GiB,
- * RUXNPVG_TASK_BYTES; the length is the drivers' choice, and Guesthouse's
- * guard takes a task of up to 4 GiB. A page of the table holds 4096 entries, so the top page
- * names tables of 64 MiB each, 64 of them.
- */
-#define PVG_TASK_BYTES		(4ull << 30)
-#define PVG_TASK_PAGES		(PVG_TASK_BYTES >> RUXNPVG_PAGE_SHIFT)
-#define PVG_TASK_TABLES		(PVG_TASK_PAGES >> RUXNPVG_TABLE_SHIFT)
-
-/*
  * For tests: test_task_room=MIB gives a file's buffer objects only that
  * many MiB of the task, from page RUXNPVG_TASK_FIRST_BO_PAGE on, and
  * PVG_PARAM_TASK_BYTES says so. A guest with less memory than a task can
@@ -96,35 +82,44 @@ static unsigned int pvg_test_task_room;
 module_param_named(test_task_room, pvg_test_task_room, uint, 0444);
 MODULE_PARM_DESC(test_task_room, "For tests: the MiB of a task that buffer objects may take (0: all)");
 
-/* The task's pages that buffer objects may take. */
-static u64 pvg_task_room_pages(void)
+/*
+ * objects=N: the object numbers a file opened from now on has, 0 with them:
+ * 16384, as the shared header lays a task out, or two or four times that.
+ * The lists, the descriptions' room and the page where buffer objects begin
+ * are all that many times the header's (a task's `scale`), so a task of
+ * 16384 is laid out as it always was. It may be written while the driver
+ * runs: a file has what the number was when it was opened, and says so by
+ * PVG_PARAM_MAX_OBJECTS.
+ *
+ * The device takes the longer lists: on 2026-11-30 a task had 31,920 and
+ * then 64,921 objects at once and drew reading the one with the highest
+ * number, the Mac's kernel and helper silent. A game came to the end of
+ * 16383, so the default is 32768. A task's two lists are then 384 KiB and
+ * 512 KiB of the guest's memory, each in one piece, and its table of
+ * objects here twice what it was; four times at 65536, which is why that
+ * is not the default. Nothing above 65536 was tried.
+ */
+static unsigned int pvg_objects = 2 * RUXNPVG_MAX_OBJECTS;
+module_param_named(objects, pvg_objects, uint, 0644);
+MODULE_PARM_DESC(objects, "The object numbers of a file opened from now on: 16384, 32768 (the default) or 65536");
+
+#define PVG_MAX_SCALE		4
+
+static unsigned int pvg_objects_scale(void)
 {
-	u64 room = PVG_TASK_PAGES - RUXNPVG_TASK_FIRST_BO_PAGE;
+	unsigned int asked = READ_ONCE(pvg_objects);
+
+	return asked >= 4 * RUXNPVG_MAX_OBJECTS ? 4 : asked >= 2 * RUXNPVG_MAX_OBJECTS ? 2 : 1;
+}
+
+/* The task's pages that buffer objects may take. */
+static u64 pvg_task_room_pages(unsigned int scale)
+{
+	u64 room = PVG_TASK_PAGES - scale * RUXNPVG_TASK_FIRST_BO_PAGE;
 	u64 asked = (u64)pvg_test_task_room << (20 - RUXNPVG_PAGE_SHIFT);
 
 	return asked && asked < room ? asked : room;
 }
-
-/*
- * The object list's and the placement list's room, for RUXNPVG_MAX_OBJECTS:
- * the device takes the pair only if both have room for the same count. An
- * object's entry is three 32-bit words, a placement's two of 64 bits.
- */
-#define PVG_OBJECT_WORDS	(RUXNPVG_OBJECT_ENTRY_BYTES / 4)
-#define PVG_PLACEMENT_WORDS	(RUXNPVG_PLACEMENT_ENTRY_BYTES / 8)
-#define PVG_OBJECTS_BYTES	(RUXNPVG_MAX_OBJECTS * RUXNPVG_OBJECT_ENTRY_BYTES)
-#define PVG_PLACEMENTS_BYTES	(RUXNPVG_MAX_OBJECTS * RUXNPVG_PLACEMENT_ENTRY_BYTES)
-
-/* Descriptions are given room in pieces of RUXNPVG_DESCRIPTION_SLOT bytes. */
-#define PVG_DESCRIPTION_SLOTS	\
-	(RUXNPVG_TASK_DESCRIPTION_PAGES * PVG_PAGE_SIZE / RUXNPVG_DESCRIPTION_SLOT)
-
-/*
- * The most queued submits of a file in flight, and for how many of the last
- * numbers a refusal is remembered.
- */
-#define PVG_MAX_QUEUED		256
-#define PVG_TASK_WINDOW		4096
 
 /*
  * Version 3: the most sync objects one QUEUE waits for and signals, each,
@@ -135,129 +130,26 @@ static u64 pvg_task_room_pages(void)
 #define PVG_MAX_INS		1024
 
 /*
- * Operation 9 of the serializer, a texture over a buffer: 64 bytes, the
- * buffer's object number at byte 12, the offset in it at 16 and a row's
- * length at 24, 64 bits each, the texture's descriptor from 32. Not in
- * ruxnpvg_proto.h, so it is the driver's own name.
+ * Takes the task's ring away from it, so that debugfs' tasks no longer
+ * looks at the ring, and returns it for its end. Under the task's lock.
  */
-#define PVG_OP_TEXTURE_BUFFER		9
-#define PVG_OP_TEXTURE_BUFFER_BYTES	64u
-#define PVG_OP_TEXTURE_BUFFER_OFFSET	16
-#define PVG_OP_TEXTURE_BUFFER_ROW	24
-/* The descriptor's words, from its start at byte 32. */
-#define PVG_TEXTURE_DESC		32
-#define PVG_TEXTURE_DESC_FORMAT		(PVG_TEXTURE_DESC + 2)
-#define PVG_TEXTURE_DESC_WIDTH		(PVG_TEXTURE_DESC + 4)
-#define PVG_TEXTURE_DESC_HEIGHT		(PVG_TEXTURE_DESC + 8)
-#define PVG_TEXTURE_DESC_DEPTH		(PVG_TEXTURE_DESC + 12)
-#define PVG_TEXTURE_DESC_LEVELS		(PVG_TEXTURE_DESC + 16)
-#define PVG_TEXTURE_DESC_SAMPLES	(PVG_TEXTURE_DESC + 18)
-#define PVG_TEXTURE_DESC_ARRAY		(PVG_TEXTURE_DESC + 20)
-/* Metal's MTLTextureType, and its alignment for textures over buffers here. */
-#define PVG_TEXTURE_TYPE_2D		2
-#define PVG_TEXTURE_TYPE_BUFFER		9
-#define PVG_TEXTURE_LINEAR_ALIGN	16
-#define PVG_TEXTURE_MAX_SIDE		16384
+static struct pvg_child *pvg_task_take_child(struct pvg_task *task)
+{
+	struct pvg_child *child;
 
-
-struct pvg_object {
-	u8 kind;			/* 0 while the number is free */
-	bool retired;			/* destroyed by its program, kept by the host */
-	u16 delete_op;			/* what deletes it, if it is no resource */
-	u16 slots;			/* the description's room */
-	u32 slot;
-	struct pvg_placement *placement;	/* the memory it names, if it names some */
-	struct drm_gem_object *surface;	/* the surface it names, if it names one */
-	u32 base;			/* a view's texture, or the buffer under it */
-	u32 views;			/* a texture's views, a buffer's textures */
-	u64 size;			/* a buffer's bytes */
-};
-
-struct pvg_submit;
-
-/* Version 3: a fence a held-back submit waits for, with its callback. */
-struct pvg_in {
-	struct dma_fence_cb cb;
-	struct dma_fence *fence;
-	struct pvg_submit *submit;
-};
-
-/*
- * A queued submit. Its fence is its life: the fence's last reference frees
- * it, which is why the fence comes first. The task's lists hold one
- * reference until the submit is reaped, and with it the holds on the places
- * of the command buffers' memory.
- *
- * Since version 3 a submit can be held back: it has its number and its
- * fence, and keeps its command's words until every fence going in has
- * signalled and the submits before it have gone into the ring.
- */
-struct pvg_submit {
-	struct dma_fence fence;
-	spinlock_t lock;		/* the fence's */
-	struct pvg_job job;
-	struct list_head link;		/* among the task's queued or held back, oldest first */
-	struct pvg_device *pvg;
-	struct pvg_task *task;
-	u64 stamp;
-	bool sent;			/* in the ring: the job is the ring's */
-	unsigned int held_count;
-	struct pvg_placement *held[RUXNPVG_MAX_BUFFERS];
-
-	/* Held back: the command, and the fences going in. */
-	u32 number;
-	u32 *payload;
-	unsigned int words;
-	struct pvg_in *ins;
-	unsigned int in_count;
-	unsigned int in_room;
-	/* Fences going in not yet signalled, and one while QUEUE sets them up. */
-	atomic_t pending;
-};
-
-struct pvg_task {
-	struct pvg_device *pvg;
-	struct mutex lock;
-	u32 id;
-	bool defined;			/* the device knows the task */
-	bool lost;			/* the device would not let it go: its pages stay */
-	bool given_up;			/* work in flight did not end: nothing is sent */
-	struct pvg_child *child;	/* its own ring, or NULL for the first ring */
-
-	/* Version 2's submits: in flight or not yet reaped, oldest first. */
-	struct list_head queued;
-	unsigned int queued_count;
-	/*
-	 * Version 3's held-back submits, oldest first; all their numbers are
-	 * above the queued ones'. The work sends what is due.
-	 */
-	struct list_head held_back;
-	unsigned int held_back_count;
-	struct work_struct send_work;
-	u64 last_stamp;			/* the last number handed out */
-	u64 reaped;			/* every number up to this one is reaped */
-	u64 fence_context;
-	DECLARE_BITMAP(refused, PVG_TASK_WINDOW);	/* by number, of the reaped */
-
-	struct page *root_page;
-	struct page *top_page;
-	struct page *tables[PVG_TASK_TABLES];
-	struct page *objects_page;
-	struct page *placements_page;
-	struct page *description_pages[RUXNPVG_TASK_DESCRIPTION_PAGES];
-	DECLARE_BITMAP(description_slots, PVG_DESCRIPTION_SLOTS);
-
-	struct drm_mm mm;		/* buffer objects' places, in device pages */
-	struct list_head stale;		/* places the device may still have mapped */
-	struct pvg_object objects[RUXNPVG_MAX_OBJECTS];
-};
+	spin_lock(&task->pvg->task_list_lock);
+	child = task->child;
+	task->child = NULL;
+	spin_unlock(&task->pvg->task_list_lock);
+	return child;
+}
 
 /*
  * Sends a command that names the task: through the task's own ring if it has
  * one, else through the first.
  */
-static int pvg_task_send(struct pvg_task *task, u32 number, const u32 *payload,
-			 unsigned int words)
+int pvg_task_send(struct pvg_task *task, u32 number, const u32 *payload,
+		  unsigned int words)
 {
 	if (task->child)
 		return pvg_child_send(task->pvg, task->child, number, payload, words,
@@ -283,8 +175,8 @@ static __le32 *pvg_task_entry(struct pvg_task *task, u32 page)
 	       (page & (RUXNPVG_TABLE_ENTRIES - 1));
 }
 
-static int pvg_task_enter(struct pvg_task *task, u32 page, struct page *memory,
-			  bool writable)
+int pvg_task_enter(struct pvg_task *task, u32 page, struct page *memory,
+		   bool writable)
 {
 	__le32 *entry = pvg_task_entry(task, page);
 
@@ -295,21 +187,39 @@ static int pvg_task_enter(struct pvg_task *task, u32 page, struct page *memory,
 	return 0;
 }
 
+/* Enters pages of the device's size that lie in one piece of the guest's memory. */
+static int pvg_task_enter_pages(struct pvg_task *task, u32 page, struct page *memory,
+				unsigned int count, bool writable)
+{
+	u32 first = pvg_page_number(memory);
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		__le32 *entry = pvg_task_entry(task, page + i);
+
+		if (!entry)
+			return -ENOMEM;
+		WRITE_ONCE(*entry, cpu_to_le32((first + i) |
+					       (writable ? RUXNPVG_ENTRY_WRITABLE : 0)));
+	}
+	return 0;
+}
+
 static void pvg_task_write_root(struct pvg_task *task)
 {
 	__le32 *root = page_address(task->root_page);
 	u64 objects = (u64)RUXNPVG_TASK_OBJECTS_PAGE << RUXNPVG_PAGE_SHIFT;
-	u64 placements = (u64)RUXNPVG_TASK_PLACEMENTS_PAGE << RUXNPVG_PAGE_SHIFT;
+	u64 placements = (u64)task->scale * RUXNPVG_TASK_PLACEMENTS_PAGE << RUXNPVG_PAGE_SHIFT;
 
 	memset(root, 0, PVG_PAGE_SIZE);
 	root[RUXNPVG_TASK_ROOT_TABLE] = cpu_to_le32(pvg_page_number(task->top_page));
 	root[RUXNPVG_TASK_ROOT_DEPTH] = cpu_to_le32(RUXNPVG_TASK_DEPTH);
 	root[RUXNPVG_TASK_ROOT_OBJECTS] = cpu_to_le32(lower_32_bits(objects));
 	root[RUXNPVG_TASK_ROOT_OBJECTS + 1] = cpu_to_le32(upper_32_bits(objects));
-	root[RUXNPVG_TASK_ROOT_OBJECTS_BYTES] = cpu_to_le32(PVG_OBJECTS_BYTES);
+	root[RUXNPVG_TASK_ROOT_OBJECTS_BYTES] = cpu_to_le32(task->scale * PVG_OBJECTS_BYTES);
 	root[RUXNPVG_TASK_ROOT_PLACEMENTS] = cpu_to_le32(lower_32_bits(placements));
 	root[RUXNPVG_TASK_ROOT_PLACEMENTS + 1] = cpu_to_le32(upper_32_bits(placements));
-	root[RUXNPVG_TASK_ROOT_PLACEMENTS_BYTES] = cpu_to_le32(PVG_PLACEMENTS_BYTES);
+	root[RUXNPVG_TASK_ROOT_PLACEMENTS_BYTES] = cpu_to_le32(task->scale * PVG_PLACEMENTS_BYTES);
 }
 
 /*
@@ -351,8 +261,8 @@ static int pvg_task_define(struct pvg_task *task)
 
 	/* The device zeroes the lists' words if it does not take the lists. */
 	if (!root[RUXNPVG_TASK_ROOT_OBJECTS_BYTES] || !root[RUXNPVG_TASK_ROOT_PLACEMENTS_BYTES]) {
-		dev_err(&pvg->pdev->dev, "task %u: the device did not take the lists\n",
-			task->id);
+		pvg_task_report(task, PVG_TASK_LISTS, 0, 0, 0,
+				"the device did not take the lists\n");
 		return -ENODEV;
 	}
 	return 0;
@@ -362,6 +272,7 @@ static int pvg_task_define(struct pvg_task *task)
 static void pvg_task_delete(struct pvg_task *task)
 {
 	struct pvg_device *pvg = task->pvg;
+	struct pvg_child *child;
 	int idx, ret;
 
 	lockdep_assert_held(&task->lock);
@@ -371,17 +282,17 @@ static void pvg_task_delete(struct pvg_task *task)
 	atomic_dec(&pvg->tasks);
 	/* Work that did not end may still read and write all of it. */
 	if (task->given_up) {
-		if (task->child)
-			pvg_child_destroy(pvg, task->child, false, true);
-		task->child = NULL;
+		child = pvg_task_take_child(task);
+		if (child)
+			pvg_child_destroy(pvg, child, false, true);
 		task->lost = true;
 		return;
 	}
 	/* A device that is gone reads nothing. */
 	if (!drm_dev_enter(&pvg->drm, &idx)) {
-		if (task->child)
-			pvg_child_destroy(pvg, task->child, false, false);
-		task->child = NULL;
+		child = pvg_task_take_child(task);
+		if (child)
+			pvg_child_destroy(pvg, child, false, false);
 		return;
 	}
 	if (READ_ONCE(pvg_test_leave)) {
@@ -389,9 +300,9 @@ static void pvg_task_delete(struct pvg_task *task)
 		 * The ring goes, so that no descriptor of it is left in a root
 		 * page the next driver does not have; the task stays.
 		 */
-		if (task->child)
-			pvg_child_destroy(pvg, task->child, true, false);
-		task->child = NULL;
+		child = pvg_task_take_child(task);
+		if (child)
+			pvg_child_destroy(pvg, child, true, false);
 		drm_dev_exit(idx);
 		dev_info(&pvg->pdev->dev, "task %u left defined on the device (test_leave=%u)\n",
 			 task->id, READ_ONCE(pvg_test_leave));
@@ -402,14 +313,13 @@ static void pvg_task_delete(struct pvg_task *task)
 	}
 	ret = pvg_ring_send(pvg, RUXNPVG_CMD_TASK_DELETE, &task->id, 1);
 	/* The task's ring goes after the task, whose commands it carried. */
-	if (task->child)
-		pvg_child_destroy(pvg, task->child, true, false);
-	task->child = NULL;
+	child = pvg_task_take_child(task);
+	if (child)
+		pvg_child_destroy(pvg, child, true, false);
 	drm_dev_exit(idx);
 	if (ret) {
-		dev_err(&pvg->pdev->dev,
-			"task %u not deleted: %d. Its memory is left to the device\n",
-			task->id, ret);
+		pvg_task_report(task, PVG_TASK_NOT_DELETED, ret, 0, 0,
+				"not deleted: %d. Its memory is left to the device\n", ret);
 		task->lost = true;
 	}
 }
@@ -426,18 +336,26 @@ static void pvg_task_free(struct pvg_task *task)
 	if (task->lost)
 		return;
 
+	spin_lock(&task->pvg->task_list_lock);
+	list_del_init(&task->link);
+	spin_unlock(&task->pvg->task_list_lock);
 	list_for_each_entry_safe(placement, next, &task->stale, stale) {
 		drm_mm_remove_node(&placement->node);
 		drm_gem_object_put(&placement->bo->base);
 		kfree(placement);
 	}
 	drm_mm_takedown(&task->mm);
-	for (i = 0; i < RUXNPVG_TASK_DESCRIPTION_PAGES; i++)
+	for (i = 0; task->description_pages &&
+		    i < task->scale * RUXNPVG_TASK_DESCRIPTION_PAGES; i++)
 		pvg_free_pages(task->description_pages[i], PVG_PAGE_SIZE);
 	for (i = 0; i < PVG_TASK_TABLES; i++)
 		pvg_free_pages(task->tables[i], PVG_PAGE_SIZE);
-	pvg_free_pages(task->placements_page, PVG_PAGE_SIZE);
-	pvg_free_pages(task->objects_page, PVG_PAGE_SIZE);
+	pvg_free_pages(task->placements_pages,
+		       task->scale * PVG_PLACEMENTS_PAGES * PVG_PAGE_SIZE);
+	pvg_free_pages(task->objects_pages, task->scale * PVG_OBJECTS_PAGES * PVG_PAGE_SIZE);
+	kvfree(task->description_pages);
+	bitmap_free(task->description_slots);
+	kvfree(task->objects);
 	pvg_free_pages(task->top_page, PVG_PAGE_SIZE);
 	pvg_free_pages(task->root_page, PVG_PAGE_SIZE);
 	if (task->id)
@@ -453,36 +371,60 @@ static struct pvg_task *pvg_task_create(struct pvg_device *pvg)
 	struct pvg_task *task;
 	int ret;
 
-	BUILD_BUG_ON(PVG_OBJECTS_BYTES > PVG_PAGE_SIZE);
-	BUILD_BUG_ON(PVG_PLACEMENTS_BYTES > PVG_PAGE_SIZE);
+	BUILD_BUG_ON(RUXNPVG_TASK_OBJECTS_PAGE + PVG_OBJECTS_PAGES >
+		     RUXNPVG_TASK_PLACEMENTS_PAGE);
+	BUILD_BUG_ON(RUXNPVG_TASK_PLACEMENTS_PAGE + PVG_PLACEMENTS_PAGES >
+		     RUXNPVG_TASK_DESCRIPTIONS_PAGE);
+	BUILD_BUG_ON(RUXNPVG_TASK_DESCRIPTIONS_PAGE + RUXNPVG_TASK_DESCRIPTION_PAGES >
+		     RUXNPVG_TASK_FIRST_BO_PAGE);
 	BUILD_BUG_ON(PVG_TASK_TABLES > RUXNPVG_TABLE_ENTRIES);
+	/* The lists' lengths are words of 32 bits in the root page. */
+	BUILD_BUG_ON((u64)PVG_MAX_SCALE * PVG_PLACEMENTS_BYTES > U32_MAX);
+	BUILD_BUG_ON((u64)PVG_MAX_SCALE * RUXNPVG_TASK_FIRST_BO_PAGE >= PVG_TASK_PAGES);
 
 	task = kvzalloc(sizeof(*task), GFP_KERNEL);
 	if (!task)
 		return ERR_PTR(-ENOMEM);
 	task->pvg = pvg;
+	task->scale = pvg_objects_scale();
 	mutex_init(&task->lock);
+	INIT_LIST_HEAD(&task->link);
+	task->pid = task_tgid_nr(current);
+	pvg_current_comm(task->comm);
+	task->made = local_clock();
 	INIT_LIST_HEAD(&task->stale);
 	INIT_LIST_HEAD(&task->queued);
 	INIT_LIST_HEAD(&task->held_back);
 	INIT_WORK(&task->send_work, pvg_task_send_work);
 	task->fence_context = dma_fence_context_alloc(1);
-	drm_mm_init(&task->mm, RUXNPVG_TASK_FIRST_BO_PAGE, pvg_task_room_pages());
+	drm_mm_init(&task->mm, task->scale * RUXNPVG_TASK_FIRST_BO_PAGE,
+		    pvg_task_room_pages(task->scale));
 
+	task->objects = kvcalloc(pvg_task_max_objects(task), sizeof(*task->objects),
+				 GFP_KERNEL);
+	task->description_pages = kvcalloc(task->scale * RUXNPVG_TASK_DESCRIPTION_PAGES,
+					   sizeof(*task->description_pages), GFP_KERNEL);
+	task->description_slots = bitmap_zalloc(task->scale * PVG_DESCRIPTION_SLOTS,
+						GFP_KERNEL);
 	task->root_page = pvg_alloc_pages(pvg, PVG_PAGE_SIZE);
 	task->top_page = pvg_alloc_pages(pvg, PVG_PAGE_SIZE);
-	task->objects_page = pvg_alloc_pages(pvg, PVG_PAGE_SIZE);
-	task->placements_page = pvg_alloc_pages(pvg, PVG_PAGE_SIZE);
-	if (!task->root_page || !task->top_page || !task->objects_page ||
-	    !task->placements_page) {
+	task->objects_pages = pvg_alloc_pages(pvg,
+					      task->scale * PVG_OBJECTS_PAGES * PVG_PAGE_SIZE);
+	task->placements_pages = pvg_alloc_pages(pvg, task->scale * PVG_PLACEMENTS_PAGES *
+						      PVG_PAGE_SIZE);
+	if (!task->objects || !task->description_pages || !task->description_slots ||
+	    !task->root_page || !task->top_page || !task->objects_pages ||
+	    !task->placements_pages) {
 		ret = -ENOMEM;
 		goto err;
 	}
 	/* The host reads the object list and writes the placement list. */
-	ret = pvg_task_enter(task, RUXNPVG_TASK_OBJECTS_PAGE, task->objects_page, false);
+	ret = pvg_task_enter_pages(task, RUXNPVG_TASK_OBJECTS_PAGE, task->objects_pages,
+				   task->scale * PVG_OBJECTS_PAGES, false);
 	if (!ret)
-		ret = pvg_task_enter(task, RUXNPVG_TASK_PLACEMENTS_PAGE,
-				     task->placements_page, true);
+		ret = pvg_task_enter_pages(task, task->scale * RUXNPVG_TASK_PLACEMENTS_PAGE,
+					   task->placements_pages,
+					   task->scale * PVG_PLACEMENTS_PAGES, true);
 	if (ret)
 		goto err;
 
@@ -499,6 +441,11 @@ static struct pvg_task *pvg_task_create(struct pvg_device *pvg)
 	mutex_unlock(&task->lock);
 	if (ret)
 		goto err;
+	spin_lock(&pvg->task_list_lock);
+	list_add_tail(&task->link, &pvg->task_list);
+	spin_unlock(&pvg->task_list_lock);
+	pvg_event(pvg, task->id, PVG_TASK_MADE, task->child ? pvg_child_id(task->child) : 0,
+		  atomic_read(&pvg->tasks), 0);
 	return task;
 
 err:
@@ -535,6 +482,10 @@ struct pvg_task *pvg_file_task(struct drm_file *file)
 		}
 		task = pvg_task_create(pvg);
 		drm_dev_exit(idx);
+		if (IS_ERR(task))
+			pvg_report(pvg, 0, PVG_TASK_NOT_MADE, PTR_ERR(task), 0, 0,
+				   "no task for %s %d: %ld\n", current->comm,
+				   task_tgid_nr(current), PTR_ERR(task));
 		if (!IS_ERR(task)) {
 			priv->task = task;
 			dev_dbg(&pvg->pdev->dev, "task %u for %s\n", task->id,
@@ -585,7 +536,7 @@ static struct pvg_placement *pvg_placement_find(struct pvg_task *task,
  * its entries are cleared, and the device is told to drop what it has mapped
  * of it. If the device does not say it did, the place and its pages are kept.
  */
-static void pvg_placement_put(struct pvg_placement *placement)
+void pvg_placement_put(struct pvg_placement *placement)
 {
 	struct pvg_task *task = placement->task;
 	struct pvg_device *pvg = task->pvg;
@@ -612,18 +563,19 @@ static void pvg_placement_put(struct pvg_placement *placement)
 	mutex_lock(&bo->lock);
 	list_del(&placement->link);
 	mutex_unlock(&bo->lock);
+	task->bos--;
+	task->bo_bytes -= bo->base.size;
 	if (ret) {
-		dev_warn_ratelimited(&pvg->pdev->dev, "task %u: %#llx bytes at %#llx not unmapped: %d\n",
-				     task->id, bytes, address, ret);
+		pvg_task_report(task, PVG_UNMAP_FAILED, address, bytes, ret,
+				"%#llx bytes at %#llx not unmapped: %d\n", bytes, address, ret);
 		list_add(&placement->stale, &task->stale);
+		task->stale_count++;
 		return;
 	}
 	drm_mm_remove_node(&placement->node);
 	kfree(placement);
 	drm_gem_object_put(&bo->base);
 }
-
-static struct pvg_object *pvg_task_object(struct pvg_task *task, u32 id);
 
 static const char *pvg_fence_driver_name(struct dma_fence *fence)
 {
@@ -750,8 +702,19 @@ static void pvg_task_reap(struct pvg_task *task)
 		if (submit->job.result) {
 			__set_bit(submit->stamp % PVG_TASK_WINDOW, task->refused);
 			/* One that never went out was refused by no device. */
-			if (submit->sent)
+			if (submit->sent) {
 				atomic64_inc(&task->pvg->submits_refused);
+				task->refusals++;
+			}
+			if (submit->sent && submit->job.result == -EIO)
+				pvg_task_report(task, PVG_SUBMIT_REFUSED, submit->stamp,
+						task->child ? pvg_child_id(task->child) : 0, 0,
+						"submit %llu refused by the device\n",
+						submit->stamp);
+			else if (submit->sent && !task->given_up)
+				pvg_task_report(task, PVG_SUBMIT_FAILED, submit->stamp,
+						submit->job.result, 0, "submit %llu: %d\n",
+						submit->stamp, submit->job.result);
 		}
 		else
 			__clear_bit(submit->stamp % PVG_TASK_WINDOW, task->refused);
@@ -801,15 +764,15 @@ static void pvg_task_send_held(struct pvg_task *task)
 			}
 			drm_dev_exit(idx);
 		}
-		kfree(submit->payload);
+		kvfree(submit->payload);
 		submit->payload = NULL;
 		list_move_tail(&submit->link, &task->queued);
 		task->held_back_count--;
 		task->queued_count++;
 		if (ret) {
-			dev_warn_ratelimited(&pvg->pdev->dev,
-					     "task %u: held-back submit %llu not sent: %d\n",
-					     task->id, submit->stamp, ret);
+			pvg_task_report(task, PVG_SUBMIT_FAILED, submit->stamp, ret, 0,
+					"held-back submit %llu not sent: %d\n",
+					submit->stamp, ret);
 			pvg_submit_end_unsent(submit, ret);
 		} else {
 			smp_store_release(&submit->sent, true);
@@ -842,7 +805,7 @@ static void pvg_task_cancel_held(struct pvg_task *task)
 	lockdep_assert_held(&task->lock);
 	list_for_each_entry_safe(submit, next, &task->held_back, link) {
 		pvg_submit_drop_ins(submit);
-		kfree(submit->payload);
+		kvfree(submit->payload);
 		submit->payload = NULL;
 		list_move_tail(&submit->link, &task->queued);
 		task->held_back_count--;
@@ -861,8 +824,8 @@ static void pvg_task_cancel_held(struct pvg_task *task)
  * lock: while one is waited for the lock is let go, so the caller looks at
  * what it holds again after this.
  */
-static int pvg_task_drain(struct pvg_task *task, unsigned long timeout,
-			  bool interruptible)
+int pvg_task_drain(struct pvg_task *task, unsigned long timeout,
+		   bool interruptible)
 {
 	unsigned long deadline = jiffies + timeout;
 
@@ -927,9 +890,9 @@ static int pvg_task_drain(struct pvg_task *task, unsigned long timeout,
 static void pvg_task_give_up(struct pvg_task *task)
 {
 	lockdep_assert_held(&task->lock);
-	dev_err(&task->pvg->pdev->dev,
-		"task %u: %u submits did not end. The task is left to the device\n",
-		task->id, task->queued_count);
+	pvg_task_report(task, PVG_TASK_GIVEN_UP, task->queued_count, 0, 0,
+			"%u submits did not end. The task is left to the device\n",
+			task->queued_count);
 	task->given_up = true;
 	if (task->child)
 		pvg_child_abandon_jobs(task->child);
@@ -975,6 +938,8 @@ int pvg_task_place(struct pvg_task *task, struct pvg_bo *bo)
 	}
 	placement->handle = true;
 	placement->refs = 1;
+	task->bos++;
+	task->bo_bytes += bo->base.size;
 	drm_gem_object_get(&bo->base);
 	mutex_lock(&bo->lock);
 	list_add(&placement->link, &bo->placements);
@@ -1017,10 +982,10 @@ int pvg_task_address(struct pvg_task *task, struct pvg_bo *bo, u64 *address)
  * offset and size checked against it. The caller holds the task's lock, so
  * the place stays while it looks; *held is the buffer object to put after.
  */
-static struct pvg_placement *pvg_task_memory(struct pvg_task *task,
-					     struct drm_file *file, u32 handle,
-					     u64 offset, u64 size,
-					     struct drm_gem_object **held)
+struct pvg_placement *pvg_task_memory(struct pvg_task *task,
+				      struct drm_file *file, u32 handle,
+				      u64 offset, u64 size,
+				      struct drm_gem_object **held)
 {
 	struct drm_gem_object *obj = drm_gem_object_lookup(file, handle);
 	struct pvg_placement *placement;
@@ -1041,543 +1006,16 @@ static struct pvg_placement *pvg_task_memory(struct pvg_task *task,
 	return placement;
 }
 
-/* Room for a description, as its first piece; the pages come as needed. */
-static int pvg_description_alloc(struct pvg_task *task, u32 bytes, u32 *slots)
-{
-	unsigned long slot;
-	u32 page, last;
-
-	*slots = DIV_ROUND_UP(bytes, RUXNPVG_DESCRIPTION_SLOT);
-	slot = bitmap_find_next_zero_area(task->description_slots,
-					  PVG_DESCRIPTION_SLOTS, 0, *slots, 0);
-	if (slot >= PVG_DESCRIPTION_SLOTS)
-		return -ENOSPC;
-
-	last = ((slot + *slots) * RUXNPVG_DESCRIPTION_SLOT - 1) >> RUXNPVG_PAGE_SHIFT;
-	for (page = slot * RUXNPVG_DESCRIPTION_SLOT >> RUXNPVG_PAGE_SHIFT; page <= last; page++) {
-		struct page *memory = task->description_pages[page];
-
-		if (memory)
-			continue;
-		memory = pvg_alloc_pages(task->pvg, PVG_PAGE_SIZE);
-		if (!memory)
-			return -ENOMEM;
-		if (pvg_task_enter(task, RUXNPVG_TASK_DESCRIPTIONS_PAGE + page, memory,
-				   false)) {
-			pvg_free_pages(memory, PVG_PAGE_SIZE);
-			return -ENOMEM;
-		}
-		task->description_pages[page] = memory;
-	}
-	bitmap_set(task->description_slots, slot, *slots);
-	return slot;
-}
-
-static void pvg_description_write(struct pvg_task *task, u32 slot,
-				  const void *data, u32 bytes)
-{
-	u32 at = slot * RUXNPVG_DESCRIPTION_SLOT;
-
-	while (bytes) {
-		u32 in_page = at & (PVG_PAGE_SIZE - 1);
-		u32 chunk = min_t(u32, bytes, PVG_PAGE_SIZE - in_page);
-
-		memcpy(page_address(task->description_pages[at >> RUXNPVG_PAGE_SHIFT]) + in_page,
-		       data, chunk);
-		data += chunk;
-		at += chunk;
-		bytes -= chunk;
-	}
-}
-
-static __le32 *pvg_object_entry(struct pvg_task *task, u32 id)
-{
-	return (__le32 *)page_address(task->objects_page) + id * PVG_OBJECT_WORDS;
-}
-
-/* Gives up what the object holds. The number is free after. */
-static void pvg_object_release(struct pvg_task *task, struct pvg_object *object)
-{
-	lockdep_assert_held(&task->lock);
-	if (object->placement)
-		pvg_placement_put(object->placement);
-	/* The last hold on a surface unmaps it, which the task had to let first. */
-	if (object->surface)
-		drm_gem_object_put(object->surface);
-	if (object->slots)
-		bitmap_clear(task->description_slots, object->slot, object->slots);
-	/* A view lets go of its texture; at the file's end that may be gone already. */
-	if (object->base && task->objects[object->base].kind)
-		task->objects[object->base].views--;
-	memset(object, 0, sizeof(*object));
-}
-
-/* An operation of the serializer's starts with its number, its length and the object's number. */
-static bool pvg_tail_is_operation(const u8 *tail, u32 bytes, u32 id)
-{
-	return bytes >= 12 && !(bytes % 4) &&
-	       get_unaligned_le32(tail + 4) == bytes &&
-	       get_unaligned_le32(tail + 8) == id;
-}
-
-/*
- * The bytes of a pixel of Metal's MTLPixelFormat, for the ordinary formats a
- * texture over a buffer may have; 0 for any other (compressed, packed 24- and
- * 48-bit, depth and stencil, YUV, extended range). The numbers are those of
- * Metal's public header MTLPixelFormat.h.
- */
-static u32 pvg_pixel_bytes(u32 format)
-{
-	switch (format) {
-	case 1:					/* A8Unorm */
-	case 10 ... 14:				/* R8 */
-		return 1;
-	case 20: case 22 ... 25:		/* R16 */
-	case 30 ... 34:				/* RG8 */
-	case 40 ... 43:				/* B5G6R5, A1BGR5, ABGR4, BGR5A1 */
-		return 2;
-	case 53 ... 55:				/* R32 */
-	case 60: case 62 ... 65:		/* RG16 */
-	case 70 ... 74:				/* RGBA8 */
-	case 80: case 81:			/* BGRA8 */
-	case 90 ... 94:				/* RGB10A2, RG11B10F, RGB9E5, BGR10A2 */
-		return 4;
-	case 103 ... 105:			/* RG32 */
-	case 110: case 112 ... 115:		/* RGBA16 */
-		return 8;
-	case 123 ... 125:			/* RGBA32 */
-		return 16;
-	default:
-		return 0;
-	}
-}
-
-/*
- * Operation 9: whether the texture it describes lies inside the buffer it
- * names, the object at byte 12, which has to be of kind 1. A 2D texture or
- * a texture buffer of one level, one sample, one slice, of a format whose
- * pixel the kernel knows, its rows at least as long as its width and the
- * last of them ending inside the buffer.
- */
-static bool pvg_texture_buffer_fits(struct pvg_task *task, const u8 *tail, u32 id,
-				    u32 *buffer_id)
-{
-	struct pvg_object *buffer;
-	u32 type = tail[PVG_TEXTURE_DESC] & 15;
-	u32 pixel = pvg_pixel_bytes(get_unaligned_le16(tail + PVG_TEXTURE_DESC_FORMAT));
-	u32 width = get_unaligned_le32(tail + PVG_TEXTURE_DESC_WIDTH);
-	u32 height = get_unaligned_le32(tail + PVG_TEXTURE_DESC_HEIGHT);
-	u64 offset = get_unaligned_le64(tail + PVG_OP_TEXTURE_BUFFER_OFFSET);
-	u64 row = get_unaligned_le64(tail + PVG_OP_TEXTURE_BUFFER_ROW);
-	u64 end;
-
-	*buffer_id = get_unaligned_le32(tail + RUXNPVG_OP_VIEW_BASE);
-	buffer = *buffer_id != id ? pvg_task_object(task, *buffer_id) : NULL;
-	if (!buffer || buffer->kind != PVG_OBJECT_BUFFER)
-		return false;
-	if (!pixel || !width || !height ||
-	    get_unaligned_le32(tail + PVG_TEXTURE_DESC_DEPTH) != 1 ||
-	    get_unaligned_le16(tail + PVG_TEXTURE_DESC_LEVELS) != 1 ||
-	    get_unaligned_le16(tail + PVG_TEXTURE_DESC_SAMPLES) != 1 ||
-	    get_unaligned_le16(tail + PVG_TEXTURE_DESC_ARRAY) != 1 ||
-	    offset % PVG_TEXTURE_LINEAR_ALIGN)
-		return false;
-	switch (type) {
-	case PVG_TEXTURE_TYPE_2D:
-		if (width > PVG_TEXTURE_MAX_SIDE || height > PVG_TEXTURE_MAX_SIDE ||
-		    row % PVG_TEXTURE_LINEAR_ALIGN)
-			return false;
-		break;
-	case PVG_TEXTURE_TYPE_BUFFER:
-		if (height != 1)
-			return false;
-		break;
-	default:
-		return false;
-	}
-	/* The last row starts height - 1 rows on and is width pixels long. */
-	if (row < (u64)width * pixel ||
-	    check_mul_overflow(row, (u64)(height - 1), &end) ||
-	    check_add_overflow(end, (u64)width * pixel, &end) ||
-	    check_add_overflow(end, offset, &end))
-		return false;
-	return end <= buffer->size;
-}
-
-static int pvg_object_create_ioctl(struct drm_device *drm, void *data,
-				   struct drm_file *file)
-{
-	struct pvg_device *pvg = to_pvg(drm);
-	struct drm_pvg_object_create *args = data;
-	struct drm_gem_object *held = NULL, *surface_obj = NULL;
-	struct pvg_placement *placement = NULL;
-	struct pvg_surface *surface;
-	struct pvg_object *object;
-	struct pvg_task *task;
-	u8 head[RUXNPVG_MAX_HEAD] = {};
-	u32 head_bytes = 0, bytes, slots, page;
-	u16 delete_op = 0;
-	u32 view_base = 0;
-	u64 buffer_bytes = 0;
-	u8 *tail = NULL, *description = NULL;
-	u64 address;
-	__le32 *entry;
-	int slot, idx, ret;
-
-	if (args->pad || !args->id || args->id >= RUXNPVG_MAX_OBJECTS ||
-	    args->data_size > RUXNPVG_MAX_DESCRIPTION - RUXNPVG_MAX_HEAD)
-		return -EINVAL;
-	if (args->data_size) {
-		tail = memdup_user(u64_to_user_ptr(args->data), args->data_size);
-		if (IS_ERR(tail))
-			return PTR_ERR(tail);
-	}
-
-	task = pvg_file_task(file);
-	if (IS_ERR(task)) {
-		kfree(tail);
-		return PTR_ERR(task);
-	}
-
-	mutex_lock(&task->lock);
-	object = &task->objects[args->id];
-	if (object->kind) {
-		ret = -EEXIST;
-		goto out;
-	}
-
-	ret = -EINVAL;
-	switch (args->kind) {
-	case PVG_OBJECT_BUFFER:
-		/* The length, the task's page the memory starts at, a byte of flags. */
-		if (args->data_size || (args->flags & ~PVG_BUFFER_PRIVATE) ||
-		    (args->offset & (PVG_PAGE_SIZE - 1)))
-			goto out;
-		placement = pvg_task_memory(task, file, args->handle, args->offset,
-					    args->size, &held);
-		if (IS_ERR(placement))
-			break;
-		page = placement->node.start + (args->offset >> RUXNPVG_PAGE_SHIFT);
-		put_unaligned_le64(args->size, head);
-		put_unaligned_le32(page, head + 8);
-		head[12] = args->flags;
-		head_bytes = 16;
-		buffer_bytes = args->size;
-		break;
-	case PVG_OBJECT_TEXTURE:
-		/* The length and the task's page of the memory it is loaded from. */
-		if (!args->data_size || args->flags ||
-		    (args->offset & (PVG_PAGE_SIZE - 1)) ||
-		    (args->size & (PVG_PAGE_SIZE - 1)))
-			goto out;
-		placement = pvg_task_memory(task, file, args->handle, args->offset,
-					    args->size, &held);
-		if (IS_ERR(placement))
-			break;
-		page = placement->node.start + (args->offset >> RUXNPVG_PAGE_SHIFT);
-		put_unaligned_le64(args->size, head);
-		put_unaligned_le32(page, head + 8);
-		head_bytes = 12;
-		break;
-	case PVG_OBJECT_FUNCTION:
-		/* Where its library lies in the task, and the library's length. */
-		if (args->flags || args->size > U32_MAX ||
-		    !pvg_tail_is_operation(tail, args->data_size, args->id) ||
-		    get_unaligned_le32(tail) != RUXNPVG_OP_FUNCTION)
-			goto out;
-		delete_op = RUXNPVG_OP_DELETE_FUNCTION;
-		placement = pvg_task_memory(task, file, args->handle, args->offset,
-					    args->size, &held);
-		if (IS_ERR(placement))
-			break;
-		address = ((u64)placement->node.start << RUXNPVG_PAGE_SHIFT) + args->offset;
-		put_unaligned_le64(address, head);
-		put_unaligned_le32(args->size, head + 8);
-		head_bytes = 12;
-		break;
-	case PVG_OBJECT_STATE:
-		if (args->handle || args->flags || args->offset || args->size ||
-		    !pvg_tail_is_operation(tail, args->data_size, args->id))
-			goto out;
-		/* What it is decides what deletes it. */
-		switch (get_unaligned_le32(tail)) {
-		case RUXNPVG_OP_SAMPLER:
-			delete_op = RUXNPVG_OP_DELETE_SAMPLER;
-			break;
-		case RUXNPVG_OP_DEPTH_STENCIL:
-			delete_op = RUXNPVG_OP_DELETE_DEPTH_STENCIL;
-			break;
-		case RUXNPVG_OP_COMPUTE_PIPELINE:
-			delete_op = RUXNPVG_OP_DELETE_COMPUTE_PIPELINE;
-			break;
-		case RUXNPVG_OP_RENDER_PIPELINE:
-			delete_op = RUXNPVG_OP_DELETE_RENDER_PIPELINE;
-			break;
-		default:
-			goto out;
-		}
-		break;
-	case PVG_OBJECT_TEXTURE_VIEW: {
-		struct pvg_object *base;
-		u32 op, op_bytes;
-
-		/* No head: one operation that names the view and its texture. */
-		if (args->handle || args->flags || args->offset || args->size ||
-		    !pvg_tail_is_operation(tail, args->data_size, args->id))
-			goto out;
-		op = get_unaligned_le32(tail);
-		op_bytes = op == RUXNPVG_OP_TEXTURE_VIEW ? 20 :
-			   op == RUXNPVG_OP_TEXTURE_VIEW_RANGE ? 52 :
-			   op == RUXNPVG_OP_TEXTURE_VIEW_SWIZZLE ? 56 :
-			   op == PVG_OP_TEXTURE_BUFFER ? PVG_OP_TEXTURE_BUFFER_BYTES : 0;
-		if (!op_bytes || args->data_size != op_bytes)
-			goto out;
-		/* A texture over a buffer: it holds the buffer as a view its texture. */
-		if (op == PVG_OP_TEXTURE_BUFFER) {
-			if (!pvg_texture_buffer_fits(task, tail, args->id, &view_base))
-				goto out;
-			break;
-		}
-		view_base = get_unaligned_le32(tail + RUXNPVG_OP_VIEW_BASE);
-		base = view_base != args->id ? pvg_task_object(task, view_base) : NULL;
-		if (!base || (base->kind != PVG_OBJECT_TEXTURE &&
-			      base->kind != PVG_OBJECT_SURFACE_TEXTURE))
-			goto out;
-		break;
-	}
-	case PVG_OBJECT_SURFACE_TEXTURE:
-		/* The mapping's id, which the surface gets here if it has none. */
-		if (args->flags || args->offset || args->size ||
-		    args->data_size != RUXNPVG_OP_SURFACE_TEXTURE_BYTES ||
-		    !pvg_tail_is_operation(tail, args->data_size, args->id) ||
-		    get_unaligned_le32(tail) != RUXNPVG_OP_SURFACE_TEXTURE)
-			goto out;
-		surface_obj = drm_gem_object_lookup(file, args->handle);
-		if (!surface_obj) {
-			ret = -ENOENT;
-			goto out;
-		}
-		surface = pvg_gem_surface(surface_obj);
-		if (!surface ||
-		    get_unaligned_le32(tail + RUXNPVG_OP_SURFACE_TEXTURE_WIDTH) != surface->width ||
-		    get_unaligned_le32(tail + RUXNPVG_OP_SURFACE_TEXTURE_HEIGHT) != surface->height)
-			goto out;
-		if (!drm_dev_enter(drm, &idx)) {
-			ret = -ENODEV;
-			goto out;
-		}
-		ret = pvg_surface_map(pvg, surface);
-		drm_dev_exit(idx);
-		if (ret)
-			goto out;
-		put_unaligned_le64(surface->id, head);
-		head_bytes = 8;
-		break;
-	default:
-		goto out;
-	}
-	if (IS_ERR(placement)) {
-		ret = PTR_ERR(placement);
-		placement = NULL;
-		goto out;
-	}
-
-	bytes = head_bytes + args->data_size;
-	description = kmalloc(bytes, GFP_KERNEL);
-	if (!description) {
-		ret = -ENOMEM;
-		goto out;
-	}
-	memcpy(description, head, head_bytes);
-	if (args->data_size)
-		memcpy(description + head_bytes, tail, args->data_size);
-
-	slot = pvg_description_alloc(task, bytes, &slots);
-	if (slot < 0) {
-		ret = slot;
-		goto out;
-	}
-	pvg_description_write(task, slot, description, bytes);
-
-	object->kind = args->kind;
-	object->delete_op = delete_op;
-	object->slot = slot;
-	object->slots = slots;
-	if (placement) {
-		placement->refs++;
-		object->placement = placement;
-	}
-	object->surface = surface_obj;
-	surface_obj = NULL;
-	object->base = view_base;
-	object->views = 0;
-	object->size = buffer_bytes;
-	if (view_base)
-		task->objects[view_base].views++;
-
-	/* The kind is written last: an entry without one is no object. */
-	address = ((u64)RUXNPVG_TASK_DESCRIPTIONS_PAGE << RUXNPVG_PAGE_SHIFT) +
-		  (u64)slot * RUXNPVG_DESCRIPTION_SLOT;
-	entry = pvg_object_entry(task, args->id);
-	WRITE_ONCE(entry[1], cpu_to_le32(lower_32_bits(address)));
-	WRITE_ONCE(entry[2], cpu_to_le32(upper_32_bits(address)));
-	WRITE_ONCE(entry[0], cpu_to_le32(args->kind | bytes << 8));
-	ret = 0;
-out:
-	mutex_unlock(&task->lock);
-	if (held)
-		drm_gem_object_put(held);
-	if (surface_obj)
-		drm_gem_object_put(surface_obj);
-	kfree(description);
-	kfree(tail);
-	return ret;
-}
-
-static struct pvg_object *pvg_task_object(struct pvg_task *task, u32 id)
-{
-	struct pvg_object *object;
-
-	if (!id || id >= RUXNPVG_MAX_OBJECTS)
-		return NULL;
-	object = &task->objects[id];
-	return object->kind && !object->retired ? object : NULL;
-}
-
-static struct pvg_task *pvg_file_task_if_any(struct drm_file *file)
-{
-	struct pvg_file *priv = file->driver_priv;
-	struct pvg_task *task;
-
-	mutex_lock(&priv->lock);
-	task = priv->task;
-	mutex_unlock(&priv->lock);
-	return task;
-}
-
-/* Whether a command's resource list may name an object of this kind. */
-static bool pvg_kind_is_resource(u8 kind)
-{
-	return kind == PVG_OBJECT_BUFFER || kind == PVG_OBJECT_TEXTURE ||
-	       kind == PVG_OBJECT_SURFACE_TEXTURE;
-}
-
-/*
- * Takes an object out of the task. The host keeps what it made for a number
- * and does not look at the list again, so the entry is cleared and the host
- * is told: a buffer or a texture by the command that deletes a resource, a
- * function or a state by the command that carries one of the serializer's
- * delete operations. Only then is the memory or the surface the object named
- * let go, and the number free.
- */
-static int pvg_object_destroy_ioctl(struct drm_device *drm, void *data,
-				    struct drm_file *file)
-{
-	struct pvg_device *pvg = to_pvg(drm);
-	struct drm_pvg_object_destroy *args = data;
-	struct pvg_task *task = pvg_file_task_if_any(file);
-	struct pvg_object *object;
-	u32 payload[4];
-	__le32 *entry;
-	int idx, ret;
-
-	if (args->pad)
-		return -EINVAL;
-	if (!task)
-		return -ENOENT;
-
-	mutex_lock(&task->lock);
-	object = pvg_task_object(task, args->id);
-	if (!object) {
-		ret = -ENOENT;
-		goto out;
-	}
-	/* The host's view needs its texture. */
-	if (object->views) {
-		ret = -EBUSY;
-		goto out;
-	}
-	/* Queued submits may use it, held-back ones too. */
-	ret = pvg_task_drain(task, PVG_TASK_TIMEOUT, true);
-	if (ret)
-		goto out;
-	/* The lock may have been let go while held-back ones were waited for. */
-	object = pvg_task_object(task, args->id);
-	if (!object) {
-		ret = -ENOENT;
-		goto out;
-	}
-	if (object->views) {
-		ret = -EBUSY;
-		goto out;
-	}
-	entry = pvg_object_entry(task, args->id);
-	WRITE_ONCE(entry[0], 0);
-	WRITE_ONCE(entry[1], 0);
-	WRITE_ONCE(entry[2], 0);
-
-	if (!task->defined || !drm_dev_enter(drm, &idx)) {
-		ret = -ENODEV;
-	} else {
-		payload[0] = task->id;
-		/*
-		 * A view is deleted as a texture is. 40 with 1001, the
-		 * serializer's delete for a texture, was seen to do it too.
-		 */
-		if (pvg_kind_is_resource(object->kind) ||
-		    object->kind == PVG_OBJECT_TEXTURE_VIEW) {
-			payload[1] = args->id;
-			ret = pvg_task_send(task, RUXNPVG_CMD_DELETE_RESOURCE, payload, 2);
-		} else {
-			payload[1] = object->delete_op;
-			payload[2] = RUXNPVG_OP_DELETE_BYTES;
-			payload[3] = args->id;
-			ret = pvg_task_send(task, RUXNPVG_CMD_DELETE_OBJECT, payload, 4);
-		}
-		drm_dev_exit(idx);
-	}
-	if (ret) {
-		/* The host may still have it: what it names stays until the task ends. */
-		dev_warn_ratelimited(&pvg->pdev->dev,
-				     "task %u: object %u not deleted: %d\n",
-				     task->id, args->id, ret);
-		object->retired = true;
-	} else {
-		pvg_object_release(task, object);
-	}
-out:
-	mutex_unlock(&task->lock);
-	return ret;
-}
-
-static int pvg_object_placement_ioctl(struct drm_device *drm, void *data,
-				      struct drm_file *file)
-{
-	struct drm_pvg_object_placement *args = data;
-	struct pvg_task *task = pvg_file_task_if_any(file);
-	const __le64 *words;
-	int ret = -ENOENT;
-
-	if (args->pad)
-		return -EINVAL;
-	if (!task)
-		return -ENOENT;
-
-	mutex_lock(&task->lock);
-	if (pvg_task_object(task, args->id)) {
-		words = (const __le64 *)page_address(task->placements_page) +
-			args->id * PVG_PLACEMENT_WORDS;
-		args->words[0] = le64_to_cpu(READ_ONCE(words[0]));
-		args->words[1] = le64_to_cpu(READ_ONCE(words[1]));
-		ret = 0;
-	}
-	mutex_unlock(&task->lock);
-	return ret;
-}
-
 /*
  * What a submit hands over, copied in: its resources, its command buffers,
  * and room for command 67's payload, or 55's.
+ *
+ * The list and the payload grow with the resources: at 4141 some 33 KiB
+ * each, at 8000 some 64 KiB, an order the page allocator gives up on early
+ * when memory is short and broken up. Both are only read word by word, into
+ * a ring and from a lookup, in process context, so they are kvmalloc'ed and
+ * need not be one piece; they are freed with kvfree, the payload of a
+ * held-back submit too. The command buffers are 90 at most, 2160 bytes.
  */
 struct pvg_submit_args {
 	struct drm_pvg_resource *resources;
@@ -1591,17 +1029,115 @@ struct pvg_submit_args {
 
 static void pvg_submit_args_free(struct pvg_submit_args *in)
 {
-	kfree(in->payload);
-	kfree(in->resources);
+	kvfree(in->payload);
+	kvfree(in->resources);
 	kfree(in->buffers);
 }
 
-static int pvg_submit_args_copy(struct pvg_submit_args *in, u64 resources,
-				u32 resource_count, u64 buffers, u32 buffer_count)
+/*
+ * The most resources a submit names: what its command takes in a ring, by
+ * the form it is sent in.
+ */
+static u32 pvg_max_resources(bool older)
+{
+	BUILD_BUG_ON(3 + 2 * PVG_MAX_RESOURCES + 4 * PVG_MAX_BUFFERS >
+		     PVG_RING_MAX_WORDS);
+	BUILD_BUG_ON(3 + 6 * PVG_MAX_RESOURCES_OLDER + 4 * PVG_MAX_BUFFERS_OLDER >
+		     PVG_RING_MAX_WORDS);
+	return older ? PVG_MAX_RESOURCES_OLDER : PVG_MAX_RESOURCES;
+}
+
+/* The most command buffers a submit has, by the form it is sent in. */
+static u32 pvg_max_buffers(bool older)
+{
+	BUILD_BUG_ON(PVG_MAX_BUFFERS_OLDER > PVG_MAX_BUFFERS);
+	return older ? PVG_MAX_BUFFERS_OLDER : PVG_MAX_BUFFERS;
+}
+
+/*
+ * Counts a submit that goes to the device by the length of its list, and
+ * by its command buffers.
+ */
+static void pvg_submit_count_list(struct pvg_device *pvg, u32 resources, u32 buffers)
+{
+	int most = atomic_read(&pvg->resources_most);
+	int most_buffers = atomic_read(&pvg->buffers_most);
+
+	if (buffers > RUXNPVG_MAX_BUFFERS)
+		atomic64_inc(&pvg->submits_many);
+	while (buffers > most_buffers &&
+	       !atomic_try_cmpxchg(&pvg->buffers_most, &most_buffers, buffers))
+		;
+
+	if (resources > RUXNPVG_MAX_RESOURCES)
+		atomic64_inc(&pvg->submits_long);
+	while (resources > most &&
+	       !atomic_try_cmpxchg(&pvg->resources_most, &most, resources))
+		;
+}
+
+/*
+ * The places between a submit's entry and the ring where it can get no
+ * memory, for E24's a. Stable: the scope's reader and a look at the log
+ * name them by these numbers.
+ */
+enum pvg_mem_place {
+	PVG_MEM_BUFFERS = 1,		/* the command buffers copied in */
+	PVG_MEM_RESOURCES = 2,		/* the resource list copied in */
+	PVG_MEM_PAYLOAD = 3,		/* the command's words */
+	PVG_MEM_SUBMIT = 4,		/* QUEUE's submit itself */
+	PVG_MEM_SYNCS = 5,		/* QUEUE's arrays of fences and sync objects */
+	PVG_MEM_CHAIN = 6,		/* a timeline's link, for a sync object to signal */
+	PVG_MEM_INS = 7,		/* the fences going in, taken apart */
+	PVG_MEM_SYNC_FILE = 8,		/* the sync_file handed out */
+	PVG_MEM_RESERVATION = 9,	/* room for the fence in a resource's reservation */
+};
+
+static const char *const pvg_mem_place_names[] = {
+	[PVG_MEM_BUFFERS] = "the command buffers",
+	[PVG_MEM_RESOURCES] = "the resource list",
+	[PVG_MEM_PAYLOAD] = "the command's words",
+	[PVG_MEM_SUBMIT] = "the submit",
+	[PVG_MEM_SYNCS] = "the fences and sync objects",
+	[PVG_MEM_CHAIN] = "a timeline's link",
+	[PVG_MEM_INS] = "the fences going in",
+	[PVG_MEM_SYNC_FILE] = "the sync_file",
+	[PVG_MEM_RESERVATION] = "a resource's reservation",
+};
+
+/*
+ * A submit got no memory at PLACE: an event E24 with the place, the bytes
+ * asked and the resources it named, in the task if the file has one, and a
+ * line in the kernel's log. The allocations that fail without a word of
+ * their own (memdup's, kvmalloc's first try) are named this way, and the
+ * Vulkan driver's refusal finds its cause beside it.
+ */
+static void pvg_submit_no_memory(struct drm_file *file, struct pvg_task *task,
+				 enum pvg_mem_place place, size_t bytes, u32 resources)
+{
+	const char *name = pvg_mem_place_names[place];
+
+	if (!task)
+		task = pvg_file_task_if_any(file);
+	if (task)
+		pvg_task_report(task, PVG_SUBMIT_MEMORY, place, bytes, resources,
+				"a submit of %u resources: no memory for %s, %zu bytes\n",
+				resources, name, bytes);
+	else
+		pvg_report(to_pvg(file->minor->dev), 0, PVG_SUBMIT_MEMORY, place, bytes,
+			   resources,
+			   "%s %d: a submit of %u resources: no memory for %s, %zu bytes\n",
+			   current->comm, task_tgid_nr(current), resources, name, bytes);
+}
+
+static int pvg_submit_args_copy(struct drm_file *file, struct pvg_submit_args *in,
+				u64 resources, u32 resource_count, u64 buffers,
+				u32 buffer_count)
 {
 	memset(in, 0, sizeof(*in));
-	if (!buffer_count || buffer_count > RUXNPVG_MAX_BUFFERS ||
-	    resource_count > RUXNPVG_MAX_RESOURCES)
+	in->older = READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER;
+	if (!buffer_count || buffer_count > pvg_max_buffers(in->older) ||
+	    resource_count > pvg_max_resources(in->older))
 		return -EINVAL;
 	in->resource_count = resource_count;
 	in->buffer_count = buffer_count;
@@ -1611,24 +1147,33 @@ static int pvg_submit_args_copy(struct pvg_submit_args *in, u64 resources,
 		int ret = PTR_ERR(in->buffers);
 
 		in->buffers = NULL;
+		if (ret == -ENOMEM)
+			pvg_submit_no_memory(file, NULL, PVG_MEM_BUFFERS,
+					     (size_t)buffer_count * sizeof(*in->buffers),
+					     resource_count);
 		return ret;
 	}
 	if (resource_count) {
-		in->resources = memdup_array_user(u64_to_user_ptr(resources),
-						  resource_count, sizeof(*in->resources));
+		in->resources = vmemdup_array_user(u64_to_user_ptr(resources),
+						   resource_count, sizeof(*in->resources));
 		if (IS_ERR(in->resources)) {
 			int ret = PTR_ERR(in->resources);
 
 			in->resources = NULL;
 			pvg_submit_args_free(in);
+			if (ret == -ENOMEM)
+				pvg_submit_no_memory(file, NULL, PVG_MEM_RESOURCES,
+						     (size_t)resource_count * sizeof(*in->resources),
+						     resource_count);
 			return ret;
 		}
 	}
-	in->older = READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER;
 	in->words = 3 + (in->older ? 6 : 2) * resource_count + 4 * buffer_count;
-	in->payload = kmalloc_array(in->words, sizeof(*in->payload), GFP_KERNEL);
+	in->payload = kvmalloc_array(in->words, sizeof(*in->payload), GFP_KERNEL);
 	if (!in->payload) {
 		pvg_submit_args_free(in);
+		pvg_submit_no_memory(file, NULL, PVG_MEM_PAYLOAD,
+				     (size_t)in->words * sizeof(*in->payload), resource_count);
 		return -ENOMEM;
 	}
 	return 0;
@@ -1656,8 +1201,13 @@ static int pvg_submit_payload(struct pvg_task *task, struct drm_file *file,
 		struct pvg_object *object = pvg_task_object(task, in->resources[i].id);
 
 		if (!object || !pvg_kind_is_resource(object->kind) ||
-		    (in->resources[i].flags & ~PVG_RESOURCE_WRITTEN))
+		    (in->resources[i].flags & ~PVG_RESOURCE_WRITTEN)) {
+			pvg_task_report(task, PVG_SUBMIT_BAD_OBJECT, in->resources[i].id, i,
+					object ? object->kind : 0,
+					"resource %u of a submit, number %u, is none of its resources\n",
+					i, in->resources[i].id);
 			goto err;
+		}
 		*word++ = in->resources[i].id;
 		if (in->older) {
 			/* Its byte 5 says the resource is written; the rest is zero. */
@@ -1680,6 +1230,9 @@ static int pvg_submit_payload(struct pvg_task *task, struct drm_file *file,
 					    buffer->size, &obj);
 		if (IS_ERR(placement)) {
 			ret = PTR_ERR(placement);
+			pvg_task_report(task, PVG_SUBMIT_BAD_BUFFER, buffer->handle, ret, 0,
+					"command buffer %u of a submit, handle %u: %d\n",
+					i, buffer->handle, ret);
 			goto err;
 		}
 		address = ((u64)placement->node.start << RUXNPVG_PAGE_SHIFT) + buffer->offset;
@@ -1696,11 +1249,39 @@ static int pvg_submit_payload(struct pvg_task *task, struct drm_file *file,
 	return 0;
 
 err:
+	task->refusals++;
 	if (held) {
 		while (*held_count)
 			pvg_placement_put(held[--(*held_count)]);
 	}
 	return ret;
+}
+
+/*
+ * A submit whose counts the device does not take is refused before it is
+ * copied in; it is noted here, in the task if the file has one.
+ */
+static void pvg_submit_counts_refused(struct drm_file *file, u32 resources, u32 buffers)
+{
+	struct pvg_device *pvg = to_pvg(file->minor->dev);
+	struct pvg_task *task = pvg_file_task_if_any(file);
+	bool older = READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER;
+	u32 most = pvg_max_resources(older);
+	u32 most_buffers = pvg_max_buffers(older);
+
+	if (buffers && buffers <= most_buffers && resources <= most)
+		return;
+	if (task) {
+		task->refusals++;
+		pvg_task_report(task, PVG_SUBMIT_TOO_BIG, resources, buffers, most,
+				"a submit of %u resources and %u command buffers, the most are %u and %u\n",
+				resources, buffers, most, most_buffers);
+	} else {
+		pvg_report(pvg, 0, PVG_SUBMIT_TOO_BIG, resources, buffers, most,
+			   "%s %d: a submit of %u resources and %u command buffers, the most are %u and %u\n",
+			   current->comm, task_tgid_nr(current), resources, buffers,
+			   most, most_buffers);
+	}
 }
 
 /*
@@ -1720,10 +1301,12 @@ static int pvg_submit_ioctl(struct drm_device *drm, void *data,
 
 	if (args->flags || args->pad)
 		return -EINVAL;
-	ret = pvg_submit_args_copy(&in, args->resources, args->resource_count,
+	ret = pvg_submit_args_copy(file, &in, args->resources, args->resource_count,
 				   args->buffers, args->buffer_count);
-	if (ret)
+	if (ret) {
+		pvg_submit_counts_refused(file, args->resource_count, args->buffer_count);
 		return ret;
+	}
 
 	task = pvg_file_task(file);
 	if (IS_ERR(task)) {
@@ -1744,8 +1327,18 @@ static int pvg_submit_ioctl(struct drm_device *drm, void *data,
 			    in.payload, in.words);
 	drm_dev_exit(idx);
 	atomic64_inc(&pvg->submits);
-	if (ret == -EIO)
+	pvg_submit_count_list(pvg, in.resource_count, in.buffer_count);
+	task->submits++;
+	if (ret)
+		task->refusals++;
+	if (ret == -EIO) {
 		atomic64_inc(&pvg->submits_refused);
+		pvg_task_report(task, PVG_SUBMIT_REFUSED, 0,
+				task->child ? pvg_child_id(task->child) : 0, 0,
+				"a submit refused by the device\n");
+	} else if (ret) {
+		pvg_task_report(task, PVG_SUBMIT_FAILED, 0, ret, 0, "a submit: %d\n", ret);
+	}
 unlock:
 	mutex_unlock(&task->lock);
 out:
@@ -1788,8 +1381,12 @@ static int pvg_submit_fence_resources(struct pvg_task *task,
 			dma_resv_add_fence(resv, &submit->fence,
 					   written ? DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ);
 		dma_resv_unlock(resv);
-		if (ret)
+		if (ret) {
+			if (ret == -ENOMEM)
+				pvg_submit_no_memory(NULL, task, PVG_MEM_RESERVATION, 0,
+						     in->resource_count);
 			return ret;
+		}
 	}
 	return 0;
 }
@@ -1840,8 +1437,12 @@ static int pvg_queue_syncs_get(struct pvg_queue_syncs *syncs, struct drm_file *f
 
 	memset(syncs, 0, sizeof(*syncs));
 	syncs->fences = kcalloc(1 + args->wait_count, sizeof(*syncs->fences), GFP_KERNEL);
-	if (!syncs->fences)
+	if (!syncs->fences) {
+		pvg_submit_no_memory(file, NULL, PVG_MEM_SYNCS,
+				     (1 + args->wait_count) * sizeof(*syncs->fences),
+				     args->resource_count);
 		return -ENOMEM;
+	}
 	if (args->flags & PVG_QUEUE_FENCE_IN) {
 		struct dma_fence *fence = sync_file_get_fence(args->fence_fd);
 
@@ -1852,8 +1453,13 @@ static int pvg_queue_syncs_get(struct pvg_queue_syncs *syncs, struct drm_file *f
 	if (args->wait_count) {
 		ops = memdup_array_user(u64_to_user_ptr(args->waits), args->wait_count,
 					sizeof(*ops));
-		if (IS_ERR(ops))
+		if (IS_ERR(ops)) {
+			if (PTR_ERR(ops) == -ENOMEM)
+				pvg_submit_no_memory(file, NULL, PVG_MEM_SYNCS,
+						     args->wait_count * sizeof(*ops),
+						     args->resource_count);
 			return PTR_ERR(ops);
+		}
 		for (i = 0; i < args->wait_count; i++) {
 			struct dma_fence *fence;
 
@@ -1876,13 +1482,23 @@ static int pvg_queue_syncs_get(struct pvg_queue_syncs *syncs, struct drm_file *f
 
 	ops = memdup_array_user(u64_to_user_ptr(args->signals), args->signal_count,
 				sizeof(*ops));
-	if (IS_ERR(ops))
+	if (IS_ERR(ops)) {
+		if (PTR_ERR(ops) == -ENOMEM)
+			pvg_submit_no_memory(file, NULL, PVG_MEM_SYNCS,
+					     args->signal_count * sizeof(*ops),
+					     args->resource_count);
 		return PTR_ERR(ops);
+	}
 	syncs->signals = kcalloc(args->signal_count, sizeof(*syncs->signals), GFP_KERNEL);
 	syncs->chains = kcalloc(args->signal_count, sizeof(*syncs->chains), GFP_KERNEL);
 	syncs->points = kcalloc(args->signal_count, sizeof(*syncs->points), GFP_KERNEL);
 	if (!syncs->signals || !syncs->chains || !syncs->points) {
 		kfree(ops);
+		pvg_submit_no_memory(file, NULL, PVG_MEM_SYNCS,
+				     args->signal_count * (sizeof(*syncs->signals) +
+							   sizeof(*syncs->chains) +
+							   sizeof(*syncs->points)),
+				     args->resource_count);
 		return -ENOMEM;
 	}
 	for (i = 0; i < args->signal_count; i++) {
@@ -1912,6 +1528,9 @@ static int pvg_queue_syncs_get(struct pvg_queue_syncs *syncs, struct drm_file *f
 			break;
 		syncs->chains[i] = dma_fence_chain_alloc();
 		if (!syncs->chains[i]) {
+			pvg_submit_no_memory(file, NULL, PVG_MEM_CHAIN,
+					     sizeof(struct dma_fence_chain),
+					     args->resource_count);
 			ret = -ENOMEM;
 			break;
 		}
@@ -1943,7 +1562,7 @@ static void pvg_queue_syncs_signal(struct pvg_queue_syncs *syncs,
  * own submits, is left out: the ring runs the file's commands in order.
  */
 static int pvg_submit_take_ins(struct pvg_submit *submit, struct pvg_task *task,
-			       const struct pvg_queue_syncs *syncs)
+			       const struct pvg_queue_syncs *syncs, u32 resources)
 {
 	unsigned int i;
 
@@ -1964,8 +1583,11 @@ static int pvg_submit_take_ins(struct pvg_submit *submit, struct pvg_task *task,
 				if (room > PVG_MAX_INS)
 					return -EINVAL;
 				ins = krealloc_array(submit->ins, room, sizeof(*ins), GFP_KERNEL);
-				if (!ins)
+				if (!ins) {
+					pvg_submit_no_memory(NULL, task, PVG_MEM_INS,
+							     room * sizeof(*ins), resources);
 					return -ENOMEM;
+				}
 				submit->ins = ins;
 				submit->in_room = room;
 			}
@@ -2031,13 +1653,17 @@ static int pvg_queue_ioctl(struct drm_device *drm, void *data,
 		return -EINVAL;
 	if (args->wait_count > PVG_MAX_SYNCS || args->signal_count > PVG_MAX_SYNCS)
 		return -EINVAL;
-	ret = pvg_submit_args_copy(&in, args->resources, args->resource_count,
+	ret = pvg_submit_args_copy(file, &in, args->resources, args->resource_count,
 				   args->buffers, args->buffer_count);
-	if (ret)
+	if (ret) {
+		pvg_submit_counts_refused(file, args->resource_count, args->buffer_count);
 		return ret;
+	}
 	number = in.older ? RUXNPVG_CMD_EXEC_OLDER : RUXNPVG_CMD_EXEC;
 	submit = kzalloc(sizeof(*submit), GFP_KERNEL);
 	if (!submit) {
+		pvg_submit_no_memory(file, NULL, PVG_MEM_SUBMIT, sizeof(*submit),
+				     in.resource_count);
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -2066,7 +1692,7 @@ static int pvg_queue_ioctl(struct drm_device *drm, void *data,
 		goto free_submit;
 	}
 	submit->task = task;
-	ret = pvg_submit_take_ins(submit, task, &syncs);
+	ret = pvg_submit_take_ins(submit, task, &syncs, in.resource_count);
 	if (ret)
 		goto free_submit;
 	/* A ring is the task's from its making to the file's end. */
@@ -2112,9 +1738,16 @@ static int pvg_queue_ioctl(struct drm_device *drm, void *data,
 	dma_fence_init64(&submit->fence, &pvg_fence_ops, &submit->lock,
 			 task->fence_context, task->last_stamp + 1);
 	submit->stamp = task->last_stamp + 1;
+	/* For the line of a refused command: the thread that asked. */
+	submit->job.submit = submit->stamp;
+	submit->job.task = task->id;
+	submit->job.pid = task_pid_nr(current);
+	pvg_current_comm(submit->job.comm);
 	if (fd >= 0) {
 		sync = sync_file_create(&submit->fence);
 		if (!sync) {
+			pvg_submit_no_memory(file, task, PVG_MEM_SYNC_FILE,
+					     sizeof(struct sync_file), in.resource_count);
 			ret = -ENOMEM;
 			goto unqueued;
 		}
@@ -2188,6 +1821,8 @@ static int pvg_queue_ioctl(struct drm_device *drm, void *data,
 	}
 	atomic64_inc(&pvg->submits);
 	atomic64_inc(&pvg->queued);
+	pvg_submit_count_list(pvg, in.resource_count, in.buffer_count);
+	task->submits++;
 	/* The sync objects take references of their own. */
 	pvg_queue_syncs_signal(&syncs, &submit->fence);
 	args->stamp = submit->stamp;
@@ -2207,7 +1842,7 @@ unqueued:
 	while (submit->held_count)
 		pvg_placement_put(submit->held[--submit->held_count]);
 	pvg_submit_drop_ins(submit);
-	kfree(submit->payload);
+	kvfree(submit->payload);
 	submit->payload = NULL;
 	pvg_submit_signal(submit, ret);
 	if (sync)
@@ -2215,6 +1850,11 @@ unqueued:
 	dma_fence_put(&submit->fence);
 	submit = NULL;
 unlock:
+	if (ret == -ETIMEDOUT)
+		pvg_task_report(task, PVG_QUEUE_TIMEOUT, task->queued_count,
+				task->held_back_count, ret,
+				"no room for a submit in time: %u queued, %u held back\n",
+				task->queued_count, task->held_back_count);
 	mutex_unlock(&task->lock);
 free_submit:
 	if (submit) {
@@ -2403,18 +2043,28 @@ static int pvg_get_param_ioctl(struct drm_device *drm, void *data,
 	case PVG_PARAM_PROTOCOL_VERSION:
 		args->value = RUXNPVG_VERSION;
 		break;
-	case PVG_PARAM_MAX_OBJECTS:
-		args->value = RUXNPVG_MAX_OBJECTS;
+	case PVG_PARAM_MAX_OBJECTS: {
+		/* The file's own number: its task is made here if it was not. */
+		struct pvg_task *task = pvg_file_task(file);
+
+		if (IS_ERR(task))
+			return PTR_ERR(task);
+		args->value = pvg_task_max_objects(task);
 		break;
+	}
 	case PVG_PARAM_MAX_RESOURCES:
-		args->value = RUXNPVG_MAX_RESOURCES;
+		args->value = pvg_max_resources(READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER);
 		break;
 	case PVG_PARAM_MAX_BUFFERS:
-		args->value = RUXNPVG_MAX_BUFFERS;
+		args->value = pvg_max_buffers(READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER);
 		break;
-	case PVG_PARAM_TASK_BYTES:
-		args->value = pvg_task_room_pages() << RUXNPVG_PAGE_SHIFT;
+	case PVG_PARAM_TASK_BYTES: {
+		struct pvg_task *task = pvg_file_task_if_any(file);
+
+		args->value = pvg_task_room_pages(task ? task->scale : pvg_objects_scale())
+			      << RUXNPVG_PAGE_SHIFT;
 		break;
+	}
 	case PVG_PARAM_MAX_DESCRIPTION:
 		args->value = RUXNPVG_MAX_DESCRIPTION;
 		break;
@@ -2482,9 +2132,13 @@ void pvg_file_release(struct drm_file *file)
 	/* Work in flight may use all of it. */
 	if (pvg_task_drain(task, PVG_TASK_TIMEOUT, false))
 		pvg_task_give_up(task);
+	/* This runs a second time from postclose: the task is gone once. */
+	if (task->defined)
+		pvg_event(task->pvg, task->id, PVG_TASK_GONE, task->submits, task->refusals,
+			  task->objects_most);
 	pvg_task_delete(task);
 	if (!task->lost) {
-		for (i = 1; i < RUXNPVG_MAX_OBJECTS; i++) {
+		for (i = 1; i < pvg_task_max_objects(task); i++) {
 			if (task->objects[i].kind)
 				pvg_object_release(task, &task->objects[i]);
 		}
@@ -2518,3 +2172,27 @@ const struct drm_ioctl_desc pvg_ioctls[PVG_IOCTL_COUNT] = {
 	DRM_IOCTL_DEF_DRV(PVG_WAIT, pvg_wait_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(PVG_BO_INFO, pvg_bo_info_ioctl, DRM_RENDER_ALLOW),
 };
+
+/* debugfs' info: what is fixed for a task. */
+void pvg_tasks_info(struct seq_file *m, struct pvg_device *pvg)
+{
+	/* For a file opened now; each task's own is in its line of `tasks`. */
+	seq_printf(m, "objects_per_task: %u\n",
+		   pvg_objects_scale() * RUXNPVG_MAX_OBJECTS - 1);
+	seq_printf(m, "resources_per_submit: %u\n",
+		   pvg_max_resources(READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER));
+	seq_printf(m, "buffers_per_submit: %u\n",
+		   pvg_max_buffers(READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER));
+	seq_printf(m, "queued_per_task: %u\n", PVG_MAX_QUEUED);
+	seq_printf(m, "syncs_per_queue: %u\n", PVG_MAX_SYNCS);
+	seq_printf(m, "fences_per_submit: %u\n", PVG_MAX_INS);
+	seq_printf(m, "description_bytes: %u\n", RUXNPVG_MAX_DESCRIPTION);
+	seq_printf(m, "bo_bytes: %llu\n", 256ULL << 20);
+	seq_printf(m, "task_bytes: %llu\n", PVG_TASK_BYTES);
+	seq_printf(m, "task_room_bytes: %llu\n",
+		   pvg_task_room_pages(pvg_objects_scale()) << RUXNPVG_PAGE_SHIFT);
+	seq_printf(m, "task_ids: %u\n", RUXNPVG_TASK_LAST_ID - RUXNPVG_TASK_FIRST_ID + 1);
+	seq_printf(m, "child_rings: %u\n", READ_ONCE(child_rings));
+	seq_printf(m, "exec: %u\n", READ_ONCE(exec));
+	seq_printf(m, "test_leave: %u\n", READ_ONCE(pvg_test_leave));
+}
