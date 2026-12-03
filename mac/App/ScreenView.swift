@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import AppKit
-import IOSurface
+@preconcurrency import IOSurface
+@preconcurrency import Metal
+@preconcurrency import QuartzCore
 import SwiftUI
 
 /// The guest's screen: a layer whose contents is the frame's IOSurface, so the window server
@@ -16,9 +18,9 @@ import SwiftUI
 /// go.
 final class ScreenView: NSView {
     private let session: ScreenSession
+    private let pictureLayer = CALayer()
+    private let metalLayer: CAMetalLayer?
     private var displayLink: CADisplayLink?
-    /// Whether the display link was set up for frames shown as they arrive.
-    private var linkForArrival = false
     private var windowObservers: [NSObjectProtocol] = []
     /// Logs a window size change that nobody dragged (see ScreenWindowWatch).
     private var watch: ScreenWindowWatch?
@@ -27,7 +29,10 @@ final class ScreenView: NSView {
 
     private var pointerInside = false
     private var liveResizing = false
-    private var hostCursorHidden = false
+    private var activeCursorAppearance: ScreenCursor.CursorAppearance = .systemDefault
+    private var cachedGuestCursorGlyph: GuestCursorGlyph?
+    private var cachedGuestCursorScale: CGFloat = 0
+    private var cachedGuestCursor: NSCursor?
 
     private static let hiddenCursor: NSCursor = {
         let image = NSImage(size: NSSize(width: 1, height: 1))
@@ -60,19 +65,37 @@ final class ScreenView: NSView {
 
     init(session: ScreenSession) {
         self.session = session
+        let device = MTLCreateSystemDefaultDevice()
+        self.metalLayer = device.map { _ in CAMetalLayer() }
         super.init(frame: .zero)
-        let picture = CALayer()
-        picture.backgroundColor = NSColor.black.cgColor
-        picture.contentsGravity = .resizeAspect
-        // No fades or slides between frames or on resize.
-        picture.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
-        layer = picture
+        let root = CALayer()
+        root.backgroundColor = NSColor.black.cgColor
+        root.isOpaque = true
+        if let metalLayer, let device {
+            MetalScreenPresenter.configure(layer: metalLayer, device: device)
+            metalLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            root.addSublayer(metalLayer)
+        } else {
+            pictureLayer.backgroundColor = NSColor.black.cgColor
+            pictureLayer.contentsGravity = .resizeAspect
+            pictureLayer.isOpaque = true
+            pictureLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            // No fades or slides between frames or on resize.
+            pictureLayer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+            root.addSublayer(pictureLayer)
+        }
+        layer = root
         wantsLayer = true
+        layerContentsRedrawPolicy = .never
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel(String(localized: "Screen of \(session.machineName)"))
-        session.addPresenter(presenterID, interval: 0, isWindow: true) { [weak self] surface in
-            self?.layer?.contents = surface
+        if let metalLayer {
+            session.addMetalWindowTarget(presenterID, layer: metalLayer, drawableSize: currentDrawableSize())
+        } else {
+            session.addWindowTarget(presenterID, layer: pictureLayer) { [weak self] in
+                DispatchQueue.main.async { self?.wakeDisplayLink() }
+            }
         }
         session.togglePointer = { [weak self] in self?.togglePointer() }
     }
@@ -143,6 +166,12 @@ final class ScreenView: NSView {
             view.configureDisplayLink()
             view.tellSizeAgain()
         }
+        observe(window, NSWindow.didEnterFullScreenNotification) { view in
+            view.tellSize()
+        }
+        observe(window, NSWindow.didExitFullScreenNotification) { view in
+            view.tellSize()
+        }
         viewDidChangeBackingProperties()
         DispatchQueue.main.async { [weak self] in self?.tellSize() }
     }
@@ -171,20 +200,26 @@ final class ScreenView: NSView {
     private func configureDisplayLink() {
         displayLink?.invalidate()
         displayLink = nil
-        guard window != nil else { return }
+        guard window != nil, metalLayer == nil else { return }
         let link = displayLink(target: self, selector: #selector(refresh(_:)))
         let maxHz = Float(screenMaximumFramesPerSecond())
-        linkForArrival = ScreenSession.presentOnArrival
-        if linkForArrival {
-            // Frames go on screen as they arrive; the link only moves the cursor and catches
-            // up, and does not hold the display at its top rate.
-            let low = min(30, maxHz)
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: low, maximum: maxHz, preferred: low)
-        } else {
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maxHz), maximum: maxHz, preferred: maxHz)
-        }
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: maxHz, maximum: maxHz, preferred: maxHz)
+        link.isPaused = false
         link.add(to: .main, forMode: .common)
         displayLink = link
+    }
+
+    private func wakeDisplayLink() {
+        displayLink?.isPaused = false
+    }
+
+    private func currentDrawableSize() -> CGSize {
+        guard bounds.width > 0, bounds.height > 0 else { return .zero }
+        let scale = window?.backingScaleFactor ?? 2
+        return CGSize(
+            width: max(1, (bounds.width * scale).rounded()),
+            height: max(1, (bounds.height * scale).rounded())
+        )
     }
 
     /// Forgets what was told, so the next call tells it again.
@@ -211,17 +246,48 @@ final class ScreenView: NSView {
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        layer?.contentsScale = window?.backingScaleFactor ?? 2
+        updateLayerGeometry()
+    }
+
+    override func layout() {
+        super.layout()
+        updateLayerGeometry()
+    }
+
+    private func updateLayerGeometry() {
+        let scale = window?.backingScaleFactor ?? 2
+        let drawableSize = currentDrawableSize()
+        layer?.contentsScale = scale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let metalLayer {
+            metalLayer.frame = bounds
+            metalLayer.contentsScale = scale
+            if drawableSize.width >= 1, drawableSize.height >= 1 {
+                metalLayer.drawableSize = drawableSize
+            }
+        } else {
+            pictureLayer.frame = bounds
+            pictureLayer.contentsScale = scale
+        }
+        CATransaction.commit()
+        if metalLayer != nil, drawableSize.width >= 1, drawableSize.height >= 1 {
+            session.updateMetalDrawableSize(presenterID, drawableSize: drawableSize)
+        }
     }
 
     @objc private func refresh(_ link: CADisplayLink) {
-        if linkForArrival != ScreenSession.presentOnArrival { configureDisplayLink() }
-        session.refresh()
+        session.releaseLeaving()
+        link.isPaused = true
+        syncWithSession()
+    }
+
+    func syncWithSession() {
         if session.pictureSize?.width != lastPictureSize?.width || session.pictureSize?.height != lastPictureSize?.height {
             lastPictureSize = session.pictureSize
             watch?.note("picture size \(lastPictureSize.map { "\($0.width)x\($0.height)" } ?? "none")")
         }
-        if session.state == .showing && pointerInside && !hostCursorHidden {
+        if session.state == .showing && pointerInside {
             updateCursor()
         }
         // A machine that went away has no mouse any more, and nobody is left to hold a pointer for.
@@ -239,7 +305,7 @@ final class ScreenView: NSView {
         watch?.stop()
         watch = nil
         restoreHostCursorIfHidden()
-        session.removePresenter(presenterID, isWindow: true)
+        session.removeWindowTarget(presenterID)
     }
 
     // MARK: Capture
@@ -340,11 +406,13 @@ final class ScreenView: NSView {
             owner: self))
     }
 
-    private func shouldHideCursor(at windowPoint: CGPoint? = nil) -> Bool {
+    private func cursorAppearance(at windowPoint: CGPoint? = nil) -> ScreenCursor.CursorAppearance {
         let localPoint = windowPoint.map { convert($0, from: nil) }
             ?? window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }
             ?? CGPoint(x: -1, y: -1)
-        return ScreenCursor.shouldHideHostCursor(
+        return ScreenCursor.appearance(
+            hasHardwareCursor: session.hasHardwareCursor,
+            hardwareCursorShown: session.hardwareCursorShown,
             guestDrawsCursor: session.guestDrawsCursor,
             showing: session.state == .showing,
             keyWindow: window?.isKeyWindow == true,
@@ -357,19 +425,41 @@ final class ScreenView: NSView {
         )
     }
 
+    private func resolvedGuestCursor() -> NSCursor {
+        guard let glyph = session.hardwareCursorGlyph, let pictureSize = session.pictureSize else {
+            return .arrow
+        }
+        let rect = ScreenCursor.pictureRect(in: bounds.size, pictureSize: pictureSize)
+        let scale = pictureSize.width > 0 && rect.width > 0 ? rect.width / CGFloat(pictureSize.width) : 1
+        if cachedGuestCursorGlyph != glyph || abs(cachedGuestCursorScale - scale) > 0.001 || cachedGuestCursor == nil {
+            cachedGuestCursorGlyph = glyph
+            cachedGuestCursorScale = scale
+            cachedGuestCursor = ScreenCursor.makeCursor(from: glyph, pointScale: scale)
+        }
+        return cachedGuestCursor ?? .arrow
+    }
+
     private func updateCursor(at windowPoint: CGPoint? = nil) {
-        if shouldHideCursor(at: windowPoint) {
-            Self.hiddenCursor.set()
-            hostCursorHidden = true
-        } else {
+        let desired = cursorAppearance(at: windowPoint)
+        switch desired {
+        case .hidden:
+            if activeCursorAppearance != .hidden {
+                Self.hiddenCursor.set()
+                activeCursorAppearance = .hidden
+            }
+        case .guestHardware:
+            let cursor = resolvedGuestCursor()
+            cursor.set()
+            activeCursorAppearance = .guestHardware
+        case .systemDefault:
             restoreHostCursorIfHidden()
         }
     }
 
     private func restoreHostCursorIfHidden() {
-        guard hostCursorHidden else { return }
+        guard activeCursorAppearance != .systemDefault else { return }
         NSCursor.arrow.set()
-        hostCursorHidden = false
+        activeCursorAppearance = .systemDefault
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -383,10 +473,15 @@ final class ScreenView: NSView {
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        if shouldHideCursor(at: event.locationInWindow) {
+        let desired = cursorAppearance(at: event.locationInWindow)
+        switch desired {
+        case .hidden:
             Self.hiddenCursor.set()
-            hostCursorHidden = true
-        } else {
+            activeCursorAppearance = .hidden
+        case .guestHardware:
+            resolvedGuestCursor().set()
+            activeCursorAppearance = .guestHardware
+        case .systemDefault:
             restoreHostCursorIfHidden()
             super.cursorUpdate(with: event)
         }
@@ -515,7 +610,9 @@ struct ScreenViewRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ view: ScreenView, context: Context) {
+        _ = (session.state, session.pictureSize, session.hardwareCursorGlyph, session.hardwareCursorShown)
         view.onSizeSettled = onSizeSettled
+        view.syncWithSession()
         if view.stamp != stamp {
             view.stamp = stamp
             view.tellSizeAgain()

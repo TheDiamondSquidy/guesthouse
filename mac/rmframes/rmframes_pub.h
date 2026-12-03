@@ -19,6 +19,7 @@
 #ifndef RMFRAMES_PUB_H
 #define RMFRAMES_PUB_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <IOSurface/IOSurfaceRef.h>
@@ -35,6 +36,11 @@ rmf_pub *rmf_pub_open(const char *service, char *err, size_t err_len);
 uint32_t rmf_pub_set_slots(rmf_pub *pub, IOSurfaceRef const *surfaces,
                            uint32_t count, uint32_t width, uint32_t height);
 
+/* Same as rmf_pub_set_slots, specifying an RMF_FORMAT_* pixel format. */
+uint32_t rmf_pub_set_slots_format(rmf_pub *pub, IOSurfaceRef const *surfaces,
+                                  uint32_t count, uint32_t width,
+                                  uint32_t height, uint32_t format);
+
 /* A slot that no reader holds, now marked busy, and its generation; -1 when
  * there are no slots or readers hold them all. A slot is handed out with no
  * reader there too: the newest frame is then kept in it for a reader that
@@ -47,8 +53,30 @@ int rmf_pub_acquire(rmf_pub *pub, uint32_t *generation);
 void rmf_pub_publish(rmf_pub *pub, uint32_t generation, int slot,
                      uint64_t host_time);
 
+/* Two-phase GPU-synchronized publish: send immediately to readers capable of
+ * waiting on `signal_value` while leaving the slot marked busy, and return the
+ * allocated frame sequence number. */
+uint64_t rmf_pub_publish_gpu(rmf_pub *pub, uint32_t generation, int slot,
+                             uint64_t host_time, uint64_t signal_value);
+
+/* Second phase of a GPU-synchronized publish after GPU completion: if
+ * `completed`, send to CPU-waiting readers (`signal_value` = 0) and record as
+ * the newest frame for late joiners; always clear RMF_DRAWING. */
+void rmf_pub_complete_gpu(rmf_pub *pub, uint32_t generation, int slot,
+                          uint64_t host_time, uint64_t sequence, bool completed);
+
 /* Nothing was drawn into `slot` after all. */
 void rmf_pub_cancel(rmf_pub *pub, uint32_t generation, int slot);
+
+/* Updates the guest hardware cursor glyph (premultiplied BGRA, width*height*4 bytes)
+ * and broadcasts it asynchronously to readers that advertised RMF_HELLO_CURSOR. */
+void rmf_pub_set_cursor_glyph(rmf_pub *pub, const uint8_t *pixels,
+                              uint32_t width, uint32_t height,
+                              uint32_t hot_x, uint32_t hot_y);
+
+/* Updates the guest hardware cursor coordinates and visibility, broadcasting to
+ * cursor-capable readers. */
+void rmf_pub_set_cursor_state(rmf_pub *pub, int32_t x, int32_t y, bool shown);
 
 /* Counters for a log line: frame messages sent to readers (one frame sent to
  * two readers counts two), and those that could not be (a reader's queue was

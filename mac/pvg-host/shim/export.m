@@ -11,13 +11,22 @@
 // thread src/export.rs keeps, so the slots change only between frames. What readers send, and
 // the notice that one died, are taken on rmframes' own queue.
 
+#import <CoreGraphics/CGColorSpace.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #include <mach/mach_time.h>
+#include <stdatomic.h>
 
 #include "rmframes/rmframes.h"
 #include "rmframes/rmframes_pub.h"
+
+@protocol GuesthouseFrameSyncBroker
+- (void)registerEvent:(MTLSharedEventHandle *)handle
+           forService:(NSString *)service
+                reply:(void (^)(BOOL))reply;
+- (void)unregisterEventForService:(NSString *)service;
+@end
 
 enum {
    // All a SLOTS message carries, as QEMU's frame-export has: rmhost holds up to four (one kept
@@ -32,12 +41,27 @@ enum {
    IOSurfaceRef surfaces[SLOTS];
    id<MTLTexture> textures[SLOTS];
    uint32_t count;
+   NSString *service_name;
+   id<MTLSharedEvent> shared_event;
+   NSXPCConnection *broker_conn;
+   atomic_bool gpu_sync_ready;
+   atomic_uint_fast64_t next_signal;
 }
 @end
 
 @implementation PVGExport
 - (void)dealloc
 {
+   atomic_store(&gpu_sync_ready, false);
+   if (broker_conn) {
+      if (service_name.length) {
+         [[broker_conn remoteObjectProxyWithErrorHandler:^(NSError *err) {
+            (void)err;
+         }] unregisterEventForService:service_name];
+      }
+      [broker_conn invalidate];
+      broker_conn = nil;
+   }
    for (uint32_t i = 0; i < count; ++i)
       CFRelease(surfaces[i]);
    if (publisher)
@@ -56,34 +80,72 @@ pvg_export_open(const char *name, char *error, size_t room)
          return NULL;
       PVGExport *export = [PVGExport new];
       export->publisher = publisher;
+      export->service_name = @(name);
+      atomic_init(&export->gpu_sync_ready, false);
+      atomic_init(&export->next_signal, 1);
       return (__bridge_retained void *)export;
    }
 }
 
-static IOSurfaceRef
-new_surface(uint32_t width, uint32_t height)
+static void
+surface_spec_for_format(uint32_t format, uint32_t *rmf_format, MTLPixelFormat *mtl_format,
+                        uint32_t *bpp, CFStringRef *color_space)
 {
-   size_t row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)width * BYTES_PER_PIXEL);
+   switch (format) {
+   case RMF_FORMAT_RGBA16F:
+      *rmf_format = RMF_FORMAT_RGBA16F;
+      *mtl_format = MTLPixelFormatRGBA16Float;
+      *bpp = 8;
+      *color_space = kCGColorSpaceExtendedLinearSRGB;
+      break;
+   case RMF_FORMAT_BGR10A2:
+      *rmf_format = RMF_FORMAT_BGR10A2;
+      *mtl_format = MTLPixelFormatBGR10A2Unorm;
+      *bpp = 4;
+      *color_space = kCGColorSpaceITUR_2100_PQ;
+      break;
+   default:
+      *rmf_format = RMF_FORMAT_BGRA;
+      *mtl_format = MTLPixelFormatBGRA8Unorm;
+      *bpp = BYTES_PER_PIXEL;
+      *color_space = kCGColorSpaceSRGB;
+      break;
+   }
+}
+
+static IOSurfaceRef
+new_surface(uint32_t width, uint32_t height, uint32_t rmf_format, uint32_t bpp, CFStringRef color_space)
+{
+   size_t row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)width * bpp);
    NSDictionary *properties = @{
       (id)kIOSurfaceWidth : @(width),
       (id)kIOSurfaceHeight : @(height),
-      (id)kIOSurfaceBytesPerElement : @(BYTES_PER_PIXEL),
+      (id)kIOSurfaceBytesPerElement : @(bpp),
       (id)kIOSurfaceBytesPerRow : @(row),
       (id)kIOSurfaceAllocSize : @(IOSurfaceAlignProperty(kIOSurfaceAllocSize, row * height)),
-      (id)kIOSurfacePixelFormat : @(RMF_FORMAT_BGRA),
+      (id)kIOSurfacePixelFormat : @(rmf_format),
    };
-   return IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+   IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+   if (surface && color_space)
+      IOSurfaceSetValue(surface, kIOSurfaceColorSpace, color_space);
+   return surface;
 }
 
-// New slots for a picture of this size, on the display's Metal device and with the usage its
-// frames need, announced to the reader with a new generation. Slots of the old size are not
-// handed out again; a reader that still holds one keeps its own reference to the surface.
-// Returns how many slots were made: none for a size of zero, or if the GPU had no room.
+// New slots for a picture of this size and format, on the display's Metal device and with the
+// usage its frames need, announced to the reader with a new generation. Slots of the old size or
+// format are not handed out again; a reader that still holds one keeps its own reference to the
+// surface. Returns how many slots were made: none for a size of zero, or if the GPU had no room.
 uint32_t
-pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t width, uint32_t height)
+pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t width, uint32_t height,
+                  uint32_t format)
 {
    PVGExport *export = (__bridge PVGExport *)opaque;
    id<MTLDevice> metal = (__bridge id<MTLDevice>)opaque_metal;
+   uint32_t rmf_format = RMF_FORMAT_BGRA;
+   MTLPixelFormat mtl_format = MTLPixelFormatBGRA8Unorm;
+   uint32_t bpp = BYTES_PER_PIXEL;
+   CFStringRef color_space = kCGColorSpaceSRGB;
+   surface_spec_for_format(format, &rmf_format, &mtl_format, &bpp, &color_space);
    @autoreleasepool {
       for (uint32_t i = 0; i < export->count; ++i) {
          export->textures[i] = nil;
@@ -93,14 +155,14 @@ pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t wid
       export->count = 0;
       if (width && height) {
          MTLTextureDescriptor *descriptor =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mtl_format
                                                                width:width
                                                               height:height
                                                            mipmapped:NO];
          descriptor.usage = (MTLTextureUsage)usage;
          descriptor.storageMode = MTLStorageModeShared;
          for (uint32_t i = 0; i < SLOTS; ++i) {
-            IOSurfaceRef surface = new_surface(width, height);
+            IOSurfaceRef surface = new_surface(width, height, rmf_format, bpp, color_space);
             id<MTLTexture> texture =
                surface ? [metal newTextureWithDescriptor:descriptor iosurface:surface plane:0] : nil;
             if (!texture) {
@@ -113,7 +175,50 @@ pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t wid
             export->count++;
          }
       }
-      rmf_pub_set_slots(export->publisher, export->surfaces, export->count, width, height);
+      rmf_pub_set_slots_format(export->publisher, export->surfaces, export->count, width, height,
+                               rmf_format);
+      if (!export->shared_event && metal && export->service_name.length) {
+         id<MTLSharedEvent> event = [metal newSharedEvent];
+         MTLSharedEventHandle *handle = [event newSharedEventHandle];
+         if (event && handle) {
+            export->shared_event = event;
+            NSXPCConnection *conn =
+               [[NSXPCConnection alloc] initWithMachServiceName:@"com.ruxn.guesthouse.framesync" options:0];
+            NSXPCInterface *iface =
+               [NSXPCInterface interfaceWithProtocol:@protocol(GuesthouseFrameSyncBroker)];
+            [iface setClasses:[NSSet setWithObject:[MTLSharedEventHandle class]]
+                  forSelector:@selector(registerEvent:forService:reply:)
+                argumentIndex:0
+                      ofReply:NO];
+            conn.remoteObjectInterface = iface;
+            __weak PVGExport *weakExport = export;
+            conn.interruptionHandler = ^{
+               PVGExport *strong = weakExport;
+               if (strong)
+                  atomic_store(&strong->gpu_sync_ready, false);
+            };
+            conn.invalidationHandler = ^{
+               PVGExport *strong = weakExport;
+               if (strong)
+                  atomic_store(&strong->gpu_sync_ready, false);
+            };
+            [conn resume];
+            export->broker_conn = conn;
+            id<GuesthouseFrameSyncBroker> proxy = [conn remoteObjectProxyWithErrorHandler:^(NSError *err) {
+               (void)err;
+               PVGExport *strong = weakExport;
+               if (strong)
+                  atomic_store(&strong->gpu_sync_ready, false);
+            }];
+            [proxy registerEvent:handle
+                      forService:export->service_name
+                           reply:^(BOOL ok) {
+                              PVGExport *strong = weakExport;
+                              if (strong)
+                                 atomic_store(&strong->gpu_sync_ready, ok ? true : false);
+                           }];
+         }
+      }
       return export->count;
    }
 }
@@ -144,12 +249,61 @@ pvg_export_publish(void *opaque, int32_t slot, uint32_t generation)
    rmf_pub_publish(export->publisher, generation, slot, mach_absolute_time());
 }
 
+uint64_t
+pvg_mach_time_now(void)
+{
+   return mach_absolute_time();
+}
+
+void *
+pvg_export_shared_event(void *opaque, uint64_t *signal_value)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   if (!atomic_load(&export->gpu_sync_ready) || !export->shared_event) {
+      *signal_value = 0;
+      return NULL;
+   }
+   *signal_value = atomic_fetch_add(&export->next_signal, 1);
+   return (__bridge void *)export->shared_event;
+}
+
+uint64_t
+pvg_export_publish_gpu(void *opaque, int32_t slot, uint32_t generation, uint64_t host_time,
+                       uint64_t signal_value)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   return rmf_pub_publish_gpu(export->publisher, generation, slot, host_time, signal_value);
+}
+
+void
+pvg_export_complete_gpu(void *opaque, int32_t slot, uint32_t generation, uint64_t host_time,
+                        uint64_t sequence, bool completed)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   rmf_pub_complete_gpu(export->publisher, generation, slot, host_time, sequence, completed);
+}
+
 // Nothing was drawn into the slot after all.
 void
 pvg_export_cancel(void *opaque, int32_t slot, uint32_t generation)
 {
    PVGExport *export = (__bridge PVGExport *)opaque;
    rmf_pub_cancel(export->publisher, generation, slot);
+}
+
+void
+pvg_export_cursor_glyph(void *opaque, const uint8_t *pixels, uint32_t width, uint32_t height,
+                        uint32_t hot_x, uint32_t hot_y)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   rmf_pub_set_cursor_glyph(export->publisher, pixels, width, height, hot_x, hot_y);
+}
+
+void
+pvg_export_cursor_state(void *opaque, int32_t x, int32_t y, bool shown)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   rmf_pub_set_cursor_state(export->publisher, x, y, shown);
 }
 
 // Frame messages readers were sent (a frame to two readers is two), and those that could not be

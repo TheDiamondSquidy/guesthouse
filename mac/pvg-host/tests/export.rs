@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 /// As many slots as the program makes: all a SLOTS message carries.
 const SLOTS: usize = 8;
+/// Most slots any single reader may hold before frames for it are dropped.
+const READER_CAP: usize = SLOTS / 2;
 /// As many readers as rmframes serves.
 const READERS: u64 = 4;
 /// How many swaps readers that hold every slot are given before a frame must have been skipped.
@@ -151,34 +153,52 @@ fn several_readers_share_the_slots_and_each_gets_every_frame() {
     assert_eq!(number(&ask(&control, "status"), "skipped"), 0);
     eprintln!("two readers, {FRAMES} pictures: {} frames each", got_a.len());
 
-    // One that holds all it gets makes frames skip for the other only once it holds every slot.
+    // One that holds all it gets stops at READER_CAP slots and never starves a prompt reader.
     second.hold();
     let (a, b) = (first.count(), second.count());
-    let (newest, next) = swap_until_skipped(&mut guest, FRAMES);
+    let mut seq = FRAMES;
+    for _ in 0..12 {
+        guest.paint(colour(seq));
+        guest.swap();
+        seq += 1;
+    }
     settle(&[&first, &second]);
-    assert_eq!(second.heard(|heard| heard.held.len()), SLOTS, "the slow reader holds every slot");
+    assert_eq!(second.heard(|heard| heard.held.len()), READER_CAP, "the slow reader is capped");
     assert!(!second.heard(|heard| heard.handed_twice), "a held slot was handed out again");
-    assert_eq!(first.sequences_after(a), second.sequences_after(b), "the other got every frame published");
-    eprintln!("a slow reader held {SLOTS} slots after {} frames", second.count() - b);
+    assert_eq!(number(&ask(&control, "status"), "skipped"), 0, "prompt reader had no skipped frames");
+    assert!(number(&ask(&control, "status"), "dropped") > 0, "excess frames for the capped reader dropped");
+    assert!(first.sequences_after(a).len() >= 8, "the prompt reader kept receiving frames");
+    eprintln!("a slow reader capped at {READER_CAP} slots ({} received) with 0 skips", second.count() - b);
 
-    // Letting go brings the newest picture to both, though the guest shows nothing new.
+    // Letting go restores delivery to the slow reader.
     let (a, b) = (first.count(), second.count());
     second.let_go();
-    let owed = first.frame_after(a, PATIENCE);
-    assert_eq!(first.colour(owed), newest, "the picture owed is the newest");
-    assert_eq!(second.frame_after(b, PATIENCE).sequence, owed.sequence);
+    guest.paint(colour(seq));
+    guest.swap();
+    seq += 1;
+    let res = first.frame_after(a, PATIENCE);
+    assert_eq!(second.frame_after(b, PATIENCE).sequence, res.sequence);
 
-    // A reader in another process that holds every slot, killed, frees them; the others go on.
+    // An external reader holds its READER_CAP slots first (with `second` still prompt), then
+    // `second` holds the remaining READER_CAP slots: all 8 slots are held until `third` dies.
     let mut third = reader_in_another_process(&name);
     wait_for_count(&control, "readers", 3);
-    let (newest, next) = swap_until_skipped(&mut guest, next);
+    for _ in 0..READER_CAP {
+        guest.paint(colour(seq));
+        guest.swap();
+        seq += 1;
+    }
+    settle(&[&first, &second]);
+    second.hold();
+    let (newest, next) = swap_until_skipped(&mut guest, seq);
     settle(&[&first, &second]);
     let a = first.count();
     third.kill().expect("the second process is killed");
     let _ = third.wait();
     wait_for_count(&control, "readers", 2);
     let owed = first.frame_after(a, PATIENCE);
-    assert_eq!(first.colour(owed), newest, "the frame skipped while it held everything comes after");
+    assert_eq!(first.colour(owed), newest, "the frame skipped while they held everything comes after");
+    second.let_go();
     let skipped = number(&ask(&control, "status"), "skipped");
     let a = first.count();
     for index in next..next + FRAMES {
@@ -222,6 +242,65 @@ fn several_readers_share_the_slots_and_each_gets_every_frame() {
     for reader in [&first, &second, &third, &fourth] {
         reader.wait("word that the publisher went", PATIENCE, |heard| heard.gone.then_some(()));
     }
+}
+
+#[test]
+fn hdr_rgha_frames_export_as_rgba16f_iosurfaces_without_clamping() {
+    if !played::runnable() {
+        return;
+    }
+    let name = format!("pvg-host-hdr-test.{}", std::process::id());
+    let mut guest = played::start(&["--frames", &name]);
+    let reader = Reader::open(&name, true);
+    guest.swap();
+    let sdr = reader.frame_after(0, PATIENCE);
+    assert_eq!(reader.pixel64(sdr).0, u32::from_be_bytes(*b"BGRA"));
+
+    // Guest swaps an RGhA surface (R=0.5h, G=1.5h, B=2.5h, A=1.0h): generation bumps and
+    // exported IOSurface carries RGhA pixel format with >1.0 FP16 channel values intact.
+    let prev_gen = sdr.generation;
+    guest.swap_hdr_rgba16f(2, 0x3E00_3800, 0x3C00_4100);
+    let hdr = reader.wait("HDR frame", PATIENCE, |heard| {
+        heard.frames.iter().rev().find(|f| f.generation > prev_gen).copied()
+    });
+    let (fmt, lo, hi) = reader.pixel64(hdr);
+    assert_eq!(fmt, u32::from_be_bytes(*b"RGhA"));
+    assert_eq!((lo, hi), (0x3E00_3800, 0x3C00_4100));
+    reader.close();
+}
+
+#[test]
+fn cursor_glyph_and_state_forward_to_readers_and_late_joiners() {
+    if !played::runnable() {
+        return;
+    }
+    let name = format!("pvg-host-cursor-test.{}", std::process::id());
+    let mut guest = played::start(&["--frames", &name]);
+    let first = Reader::open(&name, true);
+    guest.swap();
+    let _ = first.frame_after(0, PATIENCE);
+
+    guest.send_cursor_glyph(16, 16, 3, 5, 0xFF12_3456);
+    guest.send_cursor_state(120, 80, true);
+    let (w, h, hx, hy, pixels) = first.wait("cursor glyph", PATIENCE, |heard| heard.cursor_glyph.clone());
+    assert_eq!((w, h, hx, hy), (16, 16, 3, 5));
+    assert_eq!(pixels.len(), 16 * 16 * 4);
+    assert_eq!(&pixels[..4], &0xFF12_3456u32.to_le_bytes());
+
+    let (x, y, shown) = first.wait("cursor state", PATIENCE, |heard| heard.cursor_state);
+    assert_eq!((x, y, shown), (120, 80, true));
+
+    // Late joiner gets cached glyph and state automatically.
+    let late = Reader::open(&name, true);
+    let (lw, lh, lhx, lhy, lpixels) =
+        late.wait("late cursor glyph", PATIENCE, |heard| heard.cursor_glyph.clone());
+    assert_eq!((lw, lh, lhx, lhy), (16, 16, 3, 5));
+    assert_eq!(&lpixels[..4], &0xFF12_3456u32.to_le_bytes());
+    let (lx, ly, lshown) = late.wait("late cursor state", PATIENCE, |heard| heard.cursor_state);
+    assert_eq!((lx, ly, lshown), (120, 80, true));
+
+    first.close();
+    late.close();
 }
 
 /// The reader the test above starts in a process of its own; nothing by itself.

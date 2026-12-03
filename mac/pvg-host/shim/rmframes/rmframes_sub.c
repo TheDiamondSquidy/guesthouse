@@ -44,6 +44,7 @@ struct rmf_sub {
     mach_port_t set;         /* both of them, for the one source */
     dispatch_source_t source;
     rmf_sub_callbacks cb;
+    rmf_cursor_callbacks cursor_cb;
     int gone;
     /* The number the publisher gave us in SLOTS, for RELEASE and BYE; none
      * from a publisher built before there were several readers. Written on
@@ -74,7 +75,9 @@ static void handle_slots(rmf_sub *sub, rmf_slots_msg *msg)
     if (!(msg->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
         msg->header.msgh_size < RMF_SLOTS_SIZE_V1 ||
         msg->body.msgh_descriptor_count != RMF_MAX_SLOTS ||
-        msg->version != RMF_VERSION || msg->format != RMF_FORMAT_BGRA ||
+        msg->version != RMF_VERSION ||
+        (msg->format != RMF_FORMAT_BGRA && msg->format != RMF_FORMAT_BGR10A2 &&
+         msg->format != RMF_FORMAT_RGBA16F) ||
         count > RMF_MAX_SLOTS) {
         fprintf(stderr, "rmframes: a slots message this reader can't take\n");
         return;
@@ -109,6 +112,8 @@ typedef union received {
     rmf_slots_msg slots;
     rmf_frame_msg frame;
     rmf_refused_msg refused;
+    rmf_cursor_state_msg cursor_state;
+    rmf_cursor_glyph_msg cursor_glyph;
     mach_dead_name_notification_t dead;
     uint8_t room[sizeof(rmf_slots_msg) + MAX_TRAILER_SIZE + 64];
 } received;
@@ -136,6 +141,29 @@ static bool from_publisher(rmf_sub *sub, const mach_msg_audit_trailer_t *trailer
     return sub->sender == pid;
 }
 
+static void handle_cursor_glyph(rmf_sub *sub, const rmf_cursor_glyph_msg *msg)
+{
+    if (!(msg->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+        msg->header.msgh_size < sizeof(*msg) ||
+        msg->body.msgh_descriptor_count != 1 ||
+        msg->pixels.type != MACH_MSG_OOL_DESCRIPTOR ||
+        msg->width == 0 || msg->width > RMF_CURSOR_MAX_SIDE ||
+        msg->height == 0 || msg->height > RMF_CURSOR_MAX_SIDE) {
+        return;
+    }
+    uint64_t expected = (uint64_t)msg->width * msg->height * 4u;
+    if (msg->byte_count != expected ||
+        msg->pixels.address == NULL ||
+        msg->pixels.size < msg->byte_count) {
+        return;
+    }
+    if (sub->cursor_cb.on_cursor_glyph) {
+        sub->cursor_cb.on_cursor_glyph(
+            sub->cursor_cb.ctx, msg->width, msg->height, msg->hot_x, msg->hot_y,
+            (const uint8_t *)msg->pixels.address, msg->byte_count);
+    }
+}
+
 /* A message on `port`: the publisher's. */
 static void take_message(rmf_sub *sub, received *buf,
                          const mach_msg_audit_trailer_t *trailer)
@@ -144,17 +172,38 @@ static void take_message(rmf_sub *sub, received *buf,
     bool complex = h->msgh_bits & MACH_MSGH_BITS_COMPLEX;
 
     if (!from_publisher(sub, trailer)) {
+        if (sub->sender == 0 && !sub->gone) {
+            rmf_bye_msg bye;
+
+            fprintf(stderr, "rmframes: publisher failed code-signature check; disconnecting\n");
+            memset(&bye, 0, sizeof(bye));
+            bye.header.msgh_id = RMF_MSG_BYE;
+            send_simple(sub, &bye.header, RMF_BYE_SIZE_V1, 0);
+            went(sub);
+        }
         return;
     }
 
     if (h->msgh_id == RMF_MSG_SLOTS) {
         handle_slots(sub, &buf->slots);
+    } else if (h->msgh_id == RMF_MSG_CURSOR_GLYPH) {
+        handle_cursor_glyph(sub, &buf->cursor_glyph);
     } else if (complex) {
-        /* Only SLOTS carries descriptors. */
+        /* Only SLOTS and CURSOR_GLYPH carry descriptors. */
     } else if (h->msgh_id == RMF_MSG_FRAME) {
-        if (h->msgh_size >= sizeof(rmf_frame_msg) &&
+        if (h->msgh_size >= RMF_FRAME_SIZE_V1 &&
             buf->frame.slot < RMF_MAX_SLOTS) {
+            if (h->msgh_size < sizeof(rmf_frame_msg)) {
+                buf->frame.signal_value = 0;
+            }
             sub->cb.on_frame(sub->cb.ctx, &buf->frame);
+        }
+    } else if (h->msgh_id == RMF_MSG_CURSOR_STATE) {
+        if (h->msgh_size >= sizeof(rmf_cursor_state_msg) &&
+            sub->cursor_cb.on_cursor_state) {
+            sub->cursor_cb.on_cursor_state(
+                sub->cursor_cb.ctx, buf->cursor_state.x, buf->cursor_state.y,
+                buf->cursor_state.shown != 0);
         }
     } else if (h->msgh_id == RMF_MSG_REFUSED) {
         if (h->msgh_size >= sizeof(rmf_refused_msg) && !sub->gone) {
@@ -287,6 +336,23 @@ static kern_return_t make_ports(rmf_sub *sub)
 rmf_sub *rmf_sub_open(const char *service, dispatch_queue_t queue,
                       rmf_sub_callbacks callbacks, char *err, size_t err_len)
 {
+    return rmf_sub_open_flags(service, queue, callbacks, 0, err, err_len);
+}
+
+rmf_sub *rmf_sub_open_flags(const char *service, dispatch_queue_t queue,
+                            rmf_sub_callbacks callbacks, uint32_t hello_flags,
+                            char *err, size_t err_len)
+{
+    rmf_cursor_callbacks empty = { 0 };
+    return rmf_sub_open_cursor(service, queue, callbacks, empty, hello_flags,
+                               err, err_len);
+}
+
+rmf_sub *rmf_sub_open_cursor(const char *service, dispatch_queue_t queue,
+                             rmf_sub_callbacks callbacks,
+                             rmf_cursor_callbacks cursor_callbacks,
+                             uint32_t hello_flags, char *err, size_t err_len)
+{
     rmf_sub *sub = calloc(1, sizeof(*sub));
     mach_port_limits_t limits = { .mpl_qlimit = MACH_PORT_QLIMIT_LARGE };
     mach_port_t previous = MACH_PORT_NULL;
@@ -294,6 +360,10 @@ rmf_sub *rmf_sub_open(const char *service, dispatch_queue_t queue,
     kern_return_t kr;
 
     sub->cb = callbacks;
+    sub->cursor_cb = cursor_callbacks;
+    if (cursor_callbacks.on_cursor_glyph || cursor_callbacks.on_cursor_state) {
+        hello_flags |= RMF_HELLO_CURSOR;
+    }
     kr = bootstrap_look_up(bootstrap_port, service, &sub->publisher);
     if (kr != KERN_SUCCESS) {
         snprintf(err, err_len, "no publisher named %s (%s)", service,
@@ -339,6 +409,7 @@ rmf_sub *rmf_sub_open(const char *service, dispatch_queue_t queue,
     hello.header.msgh_id = RMF_MSG_HELLO;
     hello.version = RMF_VERSION;
     hello.pid = (uint32_t)getpid();
+    hello.flags = hello_flags;
     kr = mach_msg(&hello.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
                   sizeof(hello), 0, MACH_PORT_NULL, 1000, MACH_PORT_NULL);
     if (kr != MACH_MSG_SUCCESS) {

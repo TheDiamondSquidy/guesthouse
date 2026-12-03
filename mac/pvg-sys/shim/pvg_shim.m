@@ -15,6 +15,7 @@
 // answers to at run time. Each is looked up by name, so a macOS build without one gets an error
 // here and not a failure to start.
 
+#import <CoreGraphics/CGColorSpace.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
@@ -88,6 +89,8 @@ enum {
    SOURCE_DEVICE = 0,
    SOURCE_MAPPER = 1,
    BYTES_PER_PIXEL = 4,
+   FOURCC_BGRA = 0x42475241,
+   FOURCC_RGHA = 0x52476841,
    FRAME_DONE = 0,
    FRAME_REFUSED = 1,
    FRAME_NO_ROOM = 2,
@@ -98,6 +101,7 @@ enum {
  @public
    id<MTLDevice> metal;
    id<MTLCommandQueue> queue;
+   id<MTLCommandQueue> export_queue;
    id<PGDevice> device;
    id<PGDisplay> display;
    PGIOSurfaceHostDevice *mapper;
@@ -115,6 +119,7 @@ enum {
    atomic_bool waits_for_present;
    atomic_uint width;
    atomic_uint height;
+   atomic_uint format;
 }
 @end
 
@@ -247,6 +252,7 @@ pvg_host_new(const pvg_range *ranges, size_t count, const pvg_range *mapper_rang
             return NULL;
          }
          host->queue = [host->metal newCommandQueue];
+         host->export_queue = [host->metal newCommandQueue];
 
          PGDeviceDescriptor *descriptor = [PGDeviceDescriptor new];
          PGMemoryMapDescriptor *map = memory_map(ranges, count);
@@ -278,6 +284,7 @@ pvg_host_new(const pvg_range *ranges, size_t count, const pvg_range *mapper_rang
          display.sizeInMillimeters = NSMakeSize(config->millimetres_wide, config->millimetres_high);
          host->display_queue = dispatch_queue_create("guesthouse.pvg.display", DISPATCH_QUEUE_SERIAL);
          host->modes_queue = dispatch_queue_create("guesthouse.pvg.modes", DISPATCH_QUEUE_SERIAL);
+         atomic_init(&host->format, FOURCC_BGRA);
          // Made empty and given its one place after, so that it may be let go while it is held:
          // libdispatch ends a process that lets go of a semaphore below the value it was made with.
          host->gate = dispatch_semaphore_create(0);
@@ -291,6 +298,7 @@ pvg_host_new(const pvg_range *ranges, size_t count, const pvg_range *mapper_rang
             if (strong) {
                atomic_store(&strong->width, size.x);
                atomic_store(&strong->height, size.y);
+               atomic_store(&strong->format, format);
             }
             callbacks.mode_changed(callbacks.context, size.x, size.y, format);
             atomic_store(&display_in, NULL);
@@ -594,6 +602,36 @@ pvg_frame_source_free(void *source)
    }
 }
 
+static void
+configure_window_layer(CAMetalLayer *layer, id<MTLDevice> metal, uint32_t format)
+{
+   layer.device = metal;
+   // The display writes the frame with whatever its minimum usage names, which is more than
+   // a layer's textures allow by default.
+   layer.framebufferOnly = NO;
+   if (format == FOURCC_RGHA) {
+      if (layer.pixelFormat != MTLPixelFormatRGBA16Float)
+         layer.pixelFormat = MTLPixelFormatRGBA16Float;
+      if (!layer.wantsExtendedDynamicRangeContent)
+         layer.wantsExtendedDynamicRangeContent = YES;
+      CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+      if (cs) {
+         layer.colorspace = cs;
+         CGColorSpaceRelease(cs);
+      }
+   } else {
+      if (layer.pixelFormat != MTLPixelFormatBGRA8Unorm)
+         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+      if (layer.wantsExtendedDynamicRangeContent)
+         layer.wantsExtendedDynamicRangeContent = NO;
+      CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+      if (cs) {
+         layer.colorspace = cs;
+         CGColorSpaceRelease(cs);
+      }
+   }
+}
+
 // Makes a layer one the display can draw its frame into.
 void
 pvg_frame_source_set_up(void *source, void *opaque_layer)
@@ -601,11 +639,7 @@ pvg_frame_source_set_up(void *source, void *opaque_layer)
    PVGHost *host = (__bridge PVGHost *)source;
    CAMetalLayer *layer = (__bridge CAMetalLayer *)opaque_layer;
    @autoreleasepool {
-      layer.device = host->metal;
-      layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-      // The display writes the frame with whatever its minimum usage names, which is more than
-      // a layer's textures allow by default.
-      layer.framebufferOnly = NO;
+      configure_window_layer(layer, host->metal, atomic_load(&host->format));
    }
 }
 
@@ -629,8 +663,12 @@ draw_frame(PVGHost *host, CAMetalLayer *layer, uint8_t *pixels, size_t room, uin
    @autoreleasepool {
       @try {
          uint32_t width = atomic_load(&host->width), height = atomic_load(&host->height);
+         uint32_t format = atomic_load(&host->format);
          if (!width || !height)
             return false;
+         MTLPixelFormat wanted = format == FOURCC_RGHA ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+         if (layer.pixelFormat != wanted)
+            configure_window_layer(layer, host->metal, format);
          atomic_store(&draw_step, "the layer's drawable size");
          CGSize size = layer.drawableSize;
          if (size.width != width || size.height != height)
@@ -760,6 +798,53 @@ pvg_frame_source_draw_texture(void *source, void *opaque_texture)
          return false;
       }
    }
+}
+
+// Encodes the display's current frame into a texture on the export queue, optionally signaling a
+// shared Metal event, invokes `ready` right before committing if provided, and calls `done` on Metal's
+// completion handler without blocking the caller. Returns false if nothing was committed, in which
+// case neither `ready` nor `done` is called.
+bool
+pvg_frame_source_draw_texture_async_event(void *source, void *opaque_texture, void *opaque_event,
+                                          uint64_t signal_value,
+                                          void (*ready)(void *context), void *ready_context,
+                                          void (*done)(void *context, bool completed), void *done_context)
+{
+   PVGHost *host = (__bridge PVGHost *)source;
+   id<MTLTexture> texture = (__bridge id<MTLTexture>)opaque_texture;
+   id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)opaque_event;
+   @autoreleasepool {
+      @try {
+         uint32_t width = atomic_load(&host->width), height = atomic_load(&host->height);
+         if (!width || texture.width != width || texture.height != height)
+            return false;
+         id<MTLCommandBuffer> commands = [host->export_queue commandBuffer];
+         if (!commands)
+            return false;
+         MTLRegion region = MTLRegionMake2D(0, 0, width, height);
+         if (![host->display encodeCurrentFrameToCommandBuffer:commands texture:texture region:region])
+            return false;
+         if (event && signal_value > 0)
+            [commands encodeSignalEvent:event value:signal_value];
+         [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            (void)host;
+            done(done_context, completed.status == MTLCommandBufferStatusCompleted);
+         }];
+         if (ready)
+            ready(ready_context);
+         [commands commit];
+         return true;
+      } @catch (id thrown) {
+         return false;
+      }
+   }
+}
+
+bool
+pvg_frame_source_draw_texture_async(void *source, void *opaque_texture,
+                                    void (*done)(void *context, bool completed), void *context)
+{
+   return pvg_frame_source_draw_texture_async_event(source, opaque_texture, NULL, 0, NULL, NULL, done, context);
 }
 
 void

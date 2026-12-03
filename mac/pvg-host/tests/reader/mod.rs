@@ -33,6 +33,7 @@ struct FrameMessage {
     height: u32,
     sequence: u64,
     host_time: u64,
+    signal_value: u64,
 }
 
 /// `rmf_sub_callbacks` of `rmframes_sub.h`.
@@ -45,11 +46,27 @@ struct Callbacks {
     on_refused: extern "C" fn(*mut c_void, *const c_char),
 }
 
+#[repr(C)]
+struct CursorCallbacks {
+    context: *mut c_void,
+    on_cursor_glyph: extern "C" fn(*mut c_void, u32, u32, u32, u32, *const u8, u32),
+    on_cursor_state: extern "C" fn(*mut c_void, i32, i32, bool),
+}
+
 unsafe extern "C" {
     fn rmf_sub_open(
         service: *const c_char,
         queue: *mut c_void,
         callbacks: Callbacks,
+        error: *mut c_char,
+        room: usize,
+    ) -> *mut c_void;
+    fn rmf_sub_open_cursor(
+        service: *const c_char,
+        queue: *mut c_void,
+        callbacks: Callbacks,
+        cursor_callbacks: CursorCallbacks,
+        hello_flags: u32,
         error: *mut c_char,
         room: usize,
     ) -> *mut c_void;
@@ -62,6 +79,7 @@ unsafe extern "C" {
     fn IOSurfaceLock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
     fn IOSurfaceUnlock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
     fn IOSurfaceGetBaseAddress(surface: *mut c_void) -> *const u32;
+    fn IOSurfaceGetPixelFormat(surface: *mut c_void) -> u32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +107,8 @@ pub struct Heard {
     pub handed_twice: bool,
     pub gone: bool,
     pub refused: Option<String>,
+    pub cursor_glyph: Option<(u32, u32, u32, u32, Vec<u8>)>,
+    pub cursor_state: Option<(i32, i32, bool)>,
 }
 
 impl Heard {
@@ -158,6 +178,28 @@ extern "C" fn on_refused(context: *mut c_void, reason: *const c_char) {
     shared.1.notify_all();
 }
 
+extern "C" fn on_cursor_glyph(
+    context: *mut c_void,
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+    pixels: *const u8,
+    byte_count: u32,
+) {
+    // SAFETY: rmframes hands `byte_count` readable bytes during the callback.
+    let data = unsafe { std::slice::from_raw_parts(pixels, byte_count as usize) }.to_vec();
+    let shared = shared(context);
+    lock(shared).cursor_glyph = Some((width, height, hot_x, hot_y, data));
+    shared.1.notify_all();
+}
+
+extern "C" fn on_cursor_state(context: *mut c_void, x: i32, y: i32, shown: bool) {
+    let shared = shared(context);
+    lock(shared).cursor_state = Some((x, y, shown));
+    shared.1.notify_all();
+}
+
 /// A reader of the program's frames.
 pub struct Reader {
     sub: *mut c_void,
@@ -179,13 +221,26 @@ impl Reader {
             on_gone,
             on_refused,
         };
+        let cursor_callbacks = CursorCallbacks {
+            context: std::ptr::from_ref(shared).cast_mut().cast(),
+            on_cursor_glyph,
+            on_cursor_state,
+        };
         // SAFETY: the strings end in zeroes, the error buffer is as long as it says, and the
         // callbacks' context lives for the rest of the test. The queue waits until the reader's
         // handle is known, which a prompt reader's callbacks need.
         let sub = unsafe {
             let queue = dispatch_queue_create(label.as_ptr(), std::ptr::null());
             dispatch_suspend(queue);
-            let sub = rmf_sub_open(name.as_ptr(), queue, callbacks, error.as_mut_ptr(), error.len());
+            let sub = rmf_sub_open_cursor(
+                name.as_ptr(),
+                queue,
+                callbacks,
+                cursor_callbacks,
+                0,
+                error.as_mut_ptr(),
+                error.len(),
+            );
             lock(shared).sub = sub as usize;
             dispatch_resume(queue);
             sub
@@ -268,6 +323,21 @@ impl Reader {
             pixel
         };
         pixel & COLOUR_BITS
+    }
+
+    /// The IOSurface FourCC and first 64 bits (two u32 words) of a slot's surface.
+    pub fn pixel64(&self, frame: Frame) -> (u32, u32, u32) {
+        let surface = self.heard(|heard| heard.surfaces[frame.slot as usize]) as *mut c_void;
+        // SAFETY: the surface is retained by the reader and holds at least 8 bytes.
+        unsafe {
+            let fmt = IOSurfaceGetPixelFormat(surface);
+            IOSurfaceLock(surface, LOCK_READ_ONLY, std::ptr::null_mut());
+            let base = IOSurfaceGetBaseAddress(surface);
+            let lo = base.read_volatile();
+            let hi = base.add(1).read_volatile();
+            IOSurfaceUnlock(surface, LOCK_READ_ONLY, std::ptr::null_mut());
+            (fmt, lo, hi)
+        }
     }
 
     pub fn close(self) {

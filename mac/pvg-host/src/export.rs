@@ -19,25 +19,60 @@
 //! readers, and handed out as soon as a slot is free again, [`LOOK_EVERY`] at most, even if the
 //! guest shows nothing new.
 
-use guesthouse_pvg_sys::FrameSource;
+use guesthouse_pvg_sys::{FrameSource, Glyph};
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 /// How often the thread tries again to hand out a picture that found no free slot, while the
 /// guest shows nothing new.
 pub const LOOK_EVERY: Duration = Duration::from_millis(20);
+/// Maximum concurrent async Metal frame exports in flight so GPU copies pipeline without
+/// starving readers of the 8-slot pool.
+const MAX_IN_FLIGHT: usize = 2;
 const ERROR_ROOM: usize = 256;
 
 unsafe extern "C" {
     fn pvg_export_open(name: *const c_char, error: *mut c_char, room: usize) -> *mut c_void;
-    fn pvg_export_resize(export: *mut c_void, metal: *mut c_void, usage: u64, width: u32, height: u32)
-    -> u32;
+    fn pvg_export_resize(
+        export: *mut c_void,
+        metal: *mut c_void,
+        usage: u64,
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> u32;
     fn pvg_export_acquire(export: *mut c_void, slot: *mut i32, generation: *mut u32) -> *mut c_void;
     fn pvg_export_publish(export: *mut c_void, slot: i32, generation: u32);
+    fn pvg_export_shared_event(export: *mut c_void, signal_value: *mut u64) -> *mut c_void;
+    fn pvg_export_publish_gpu(
+        export: *mut c_void,
+        slot: i32,
+        generation: u32,
+        host_time: u64,
+        signal_value: u64,
+    ) -> u64;
+    fn pvg_export_complete_gpu(
+        export: *mut c_void,
+        slot: i32,
+        generation: u32,
+        host_time: u64,
+        sequence: u64,
+        completed: bool,
+    );
+    fn pvg_mach_time_now() -> u64;
     fn pvg_export_cancel(export: *mut c_void, slot: i32, generation: u32);
+    fn pvg_export_cursor_glyph(
+        export: *mut c_void,
+        pixels: *const u8,
+        width: u32,
+        height: u32,
+        hot_x: u32,
+        hot_y: u32,
+    );
+    fn pvg_export_cursor_state(export: *mut c_void, x: i32, y: i32, shown: bool);
     fn pvg_export_counts(export: *mut c_void, sent: *mut u64, dropped: *mut u64);
     fn pvg_export_readers(export: *mut c_void) -> u32;
     fn pvg_export_close(export: *mut c_void);
@@ -47,8 +82,16 @@ unsafe extern "C" {
 pub enum Shown {
     /// The guest showed a new picture.
     Frame,
-    /// The guest's picture has this size from now on.
-    Size(u32, u32),
+    /// An async export command buffer finished on the GPU.
+    Completed,
+    /// The guest's picture has this size and format from now on.
+    Size(u32, u32, u32),
+    /// The guest set a new cursor bitmap.
+    CursorGlyph(Glyph),
+    /// The guest showed or hid its cursor.
+    CursorVisible(bool),
+    /// The guest moved its cursor.
+    CursorMoved,
     /// The process is ending: the thread lets go of the display's picture and ends.
     Stop,
 }
@@ -56,9 +99,11 @@ pub enum Shown {
 /// The bootstrap name, checked in, and the slots behind it.
 pub struct Publisher(*mut c_void);
 
-// SAFETY: the shim's calls other than open are made from the export's thread only, which takes
-// the publisher with it; rmframes keeps what its own queue shares in atomics.
+// SAFETY: the shim's calls other than open are made from the export's thread only, except
+// `publish` and `cancel` from completion handlers which only enqueue/update atomics in rmframes;
+// `Drop` runs only after all `Arc<Publisher>` clones have dropped.
 unsafe impl Send for Publisher {}
+unsafe impl Sync for Publisher {}
 
 /// A slot that is the export's to draw into until it is published or cancelled.
 struct Slot {
@@ -83,11 +128,13 @@ impl Publisher {
         Ok(Self(export))
     }
 
-    /// New slots of this size on the display's own device. Returns how many there are.
-    fn resize(&self, source: &FrameSource, width: u32, height: u32) -> u32 {
+    /// New slots of this size and format on the display's own device. Returns how many there are.
+    fn resize(&self, source: &FrameSource, width: u32, height: u32, format: u32) -> u32 {
         // SAFETY: the publisher is live, and the device is the display's, alive while `source`
         // is.
-        unsafe { pvg_export_resize(self.0, source.metal_device(), source.texture_usage(), width, height) }
+        unsafe {
+            pvg_export_resize(self.0, source.metal_device(), source.texture_usage(), width, height, format)
+        }
     }
 
     fn acquire(&self) -> Option<Slot> {
@@ -97,14 +144,62 @@ impl Publisher {
         (!texture.is_null()).then_some(Slot { index, generation, texture })
     }
 
-    fn publish(&self, slot: Slot) {
+    fn publish_slot(&self, index: i32, generation: u32) {
         // SAFETY: the publisher is live, and the slot was handed out by it.
-        unsafe { pvg_export_publish(self.0, slot.index, slot.generation) };
+        unsafe { pvg_export_publish(self.0, index, generation) };
+    }
+
+    fn next_gpu_event(&self) -> Option<(*mut c_void, u64)> {
+        let mut signal = 0u64;
+        // SAFETY: the publisher is live and owns the shared event while alive.
+        let event = unsafe { pvg_export_shared_event(self.0, &raw mut signal) };
+        (!event.is_null() && signal > 0).then_some((event, signal))
+    }
+
+    fn publish_gpu(&self, index: i32, generation: u32, host_time: u64, signal_value: u64) -> u64 {
+        // SAFETY: the publisher is live, and the slot was handed out by it.
+        unsafe { pvg_export_publish_gpu(self.0, index, generation, host_time, signal_value) }
+    }
+
+    fn complete_gpu(&self, index: i32, generation: u32, host_time: u64, sequence: u64, completed: bool) {
+        // SAFETY: the publisher is live, and the slot was handed out by it.
+        unsafe { pvg_export_complete_gpu(self.0, index, generation, host_time, sequence, completed) };
+    }
+
+    fn now() -> u64 {
+        // SAFETY: side-effect-free kernel timestamp read.
+        unsafe { pvg_mach_time_now() }
+    }
+
+    fn cancel_slot(&self, index: i32, generation: u32) {
+        // SAFETY: as above.
+        unsafe { pvg_export_cancel(self.0, index, generation) };
     }
 
     fn cancel(&self, slot: Slot) {
-        // SAFETY: as above.
-        unsafe { pvg_export_cancel(self.0, slot.index, slot.generation) };
+        self.cancel_slot(slot.index, slot.generation);
+    }
+
+    fn set_cursor_glyph(&self, glyph: &Glyph) {
+        if glyph.pixels.len() != glyph.width as usize * glyph.height as usize * 4 {
+            return;
+        }
+        // SAFETY: the publisher is live and `glyph.pixels` covers width * height * 4 bytes.
+        unsafe {
+            pvg_export_cursor_glyph(
+                self.0,
+                glyph.pixels.as_ptr(),
+                glyph.width,
+                glyph.height,
+                glyph.hot_x,
+                glyph.hot_y,
+            );
+        }
+    }
+
+    fn set_cursor_state(&self, x: i32, y: i32, shown: bool) {
+        // SAFETY: the publisher is live.
+        unsafe { pvg_export_cursor_state(self.0, x, y, shown) };
     }
 
     /// Frame messages sent to readers, those a reader's queue had no room for, and how many
@@ -207,24 +302,79 @@ impl Plan {
 
 /// The export's thread: the publisher, the display's picture and the counts.
 struct Export {
-    publisher: Publisher,
+    publisher: Arc<Publisher>,
     source: FrameSource,
     counts: Arc<Counts>,
+    in_flight: Arc<AtomicUsize>,
+    wake: Sender<Shown>,
     plan: Plan,
+    cursor_shown: bool,
+    cursor_dirty: bool,
 }
 
 impl Export {
-    /// Draws the newest picture into a free slot and tells the readers.
+    /// Encodes the newest picture into a free slot on the export GPU queue without blocking;
+    /// Metal's completion handler publishes the slot and wakes this thread.
     fn hand_out(&mut self) -> Outcome {
+        if self.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
+            return Outcome::NoSlot;
+        }
         let Some(slot) = self.publisher.acquire() else {
             return Outcome::NoSlot;
         };
-        // SAFETY: the texture is the slot's, made on the display's device with the usage it
-        // asked for, BGRA, and alive until the slots change, which only this thread does.
-        if unsafe { self.source.draw_into(slot.texture) } {
-            self.publisher.publish(slot);
+        let (index, generation) = (slot.index, slot.generation);
+        let in_flight = Arc::clone(&self.in_flight);
+        in_flight.fetch_add(1, Ordering::AcqRel);
+
+        let committed = if let Some((event, signal_value)) = self.publisher.next_gpu_event() {
+            let host_time = Publisher::now();
+            let seq_cell = Arc::new(AtomicU64::new(0));
+            let ready_publisher = Arc::clone(&self.publisher);
+            let ready_seq = Arc::clone(&seq_cell);
+            let ready = Box::new(move || {
+                let seq = ready_publisher.publish_gpu(index, generation, host_time, signal_value);
+                ready_seq.store(seq, Ordering::Release);
+            });
+            let done_publisher = Arc::clone(&self.publisher);
+            let done_counts = Arc::clone(&self.counts);
+            let done_flight = Arc::clone(&self.in_flight);
+            let done_wake = self.wake.clone();
+            let done_seq = Arc::clone(&seq_cell);
+            let done = Box::new(move |completed: bool| {
+                let seq = done_seq.load(Ordering::Acquire);
+                done_publisher.complete_gpu(index, generation, host_time, seq, completed);
+                if !completed {
+                    done_counts.failed.fetch_add(1, Ordering::Relaxed);
+                }
+                done_flight.fetch_sub(1, Ordering::Release);
+                let _ = done_wake.send(Shown::Completed);
+            });
+            // SAFETY: `slot.texture` and `event` stay alive on `Publisher` until `drain_in_flight`
+            // finishes after `done` runs.
+            unsafe { self.source.draw_into_async_event(slot.texture, event, signal_value, ready, done) }
+        } else {
+            let publisher = Arc::clone(&self.publisher);
+            let counts = Arc::clone(&self.counts);
+            let wake = self.wake.clone();
+            let done = Box::new(move |completed: bool| {
+                if completed {
+                    publisher.publish_slot(index, generation);
+                } else {
+                    publisher.cancel_slot(index, generation);
+                    counts.failed.fetch_add(1, Ordering::Relaxed);
+                }
+                in_flight.fetch_sub(1, Ordering::Release);
+                let _ = wake.send(Shown::Completed);
+            });
+            // SAFETY: the texture is the slot's, made on the display's device with the usage it
+            // asked for, BGRA, and stays alive until all in-flight work drains before `resize` or drop.
+            unsafe { self.source.draw_into_async(slot.texture, done) }
+        };
+
+        if committed {
             Outcome::Published
         } else {
+            self.in_flight.fetch_sub(1, Ordering::Release);
             self.publisher.cancel(slot);
             Outcome::NotDrawn
         }
@@ -248,34 +398,148 @@ impl Export {
         self.counts.readers.store(u64::from(readers), Ordering::Relaxed);
     }
 
-    fn resize(&mut self, width: u32, height: u32) {
-        let made = self.publisher.resize(&self.source, width, height);
-        eprintln!("pvg-host: {made} slots of {width} by {height} for the frame export");
+    fn note_cursor(&mut self, event: Shown) {
+        match event {
+            Shown::CursorGlyph(glyph) => self.publisher.set_cursor_glyph(&glyph),
+            Shown::CursorVisible(shown) => {
+                self.cursor_shown = shown;
+                self.cursor_dirty = true;
+            }
+            Shown::CursorMoved => self.cursor_dirty = true,
+            _ => {}
+        }
+    }
+
+    fn flush_cursor(&mut self) {
+        if self.cursor_dirty {
+            self.cursor_dirty = false;
+            let (x, y) = self.source.cursor();
+            self.publisher.set_cursor_state(x, y, self.cursor_shown);
+        }
+    }
+
+    /// Waits for any committed GPU export command buffers to finish before freeing slot textures
+    /// or ending the thread. Returns `true` if `Shown::Stop` / channel disconnect was seen.
+    fn drain_in_flight(
+        &mut self,
+        shown: &Receiver<Shown>,
+        pending_size: &mut Option<(u32, u32, u32)>,
+    ) -> bool {
+        let mut stopped = false;
+        while self.in_flight.load(Ordering::Acquire) > 0 {
+            match shown.recv_timeout(LOOK_EVERY) {
+                Ok(Shown::Completed) => self.count(),
+                Ok(Shown::Frame) => self.plan.frame(),
+                Ok(Shown::Size(width, height, format)) => *pending_size = Some((width, height, format)),
+                Ok(ev @ (Shown::CursorGlyph(_) | Shown::CursorVisible(_) | Shown::CursorMoved)) => {
+                    self.note_cursor(ev);
+                    self.flush_cursor();
+                }
+                Ok(Shown::Stop) | Err(RecvTimeoutError::Disconnected) => stopped = true,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        stopped
+    }
+
+    fn resize(&mut self, shown: &Receiver<Shown>, mut width: u32, mut height: u32, mut format: u32) -> bool {
+        let mut pending = None;
+        let stopped = self.drain_in_flight(shown, &mut pending);
+        if stopped {
+            return true;
+        }
+        if let Some((w, h, fmt)) = pending {
+            width = w;
+            height = h;
+            format = fmt;
+        }
+        let made = self.publisher.resize(&self.source, width, height, format);
+        eprintln!("pvg-host: {made} slots of {width} by {height} (format {format:#x}) for the frame export");
         self.plan.resized();
+        false
     }
 
     /// Serves until the device has gone and the channel with it.
     fn run(mut self, shown: &Receiver<Shown>) {
+        let mut unused_size = None;
         loop {
             match shown.recv_timeout(LOOK_EVERY) {
-                Ok(Shown::Size(width, height)) => self.resize(width, height),
-                Ok(Shown::Stop) => return,
+                Ok(Shown::Size(width, height, format)) => {
+                    if self.resize(shown, width, height, format) {
+                        self.drain_in_flight(shown, &mut unused_size);
+                        return;
+                    }
+                }
+                Ok(Shown::Stop) => {
+                    self.drain_in_flight(shown, &mut unused_size);
+                    return;
+                }
+                Ok(Shown::Completed) => {
+                    if self.plan.try_again() {
+                        self.try_now(false);
+                    }
+                }
+                Ok(ev @ (Shown::CursorGlyph(_) | Shown::CursorVisible(_) | Shown::CursorMoved)) => {
+                    self.note_cursor(ev);
+                    while let Ok(queued) = shown.try_recv() {
+                        match queued {
+                            Shown::Frame => {
+                                self.plan.frame();
+                                self.try_now(true);
+                                break;
+                            }
+                            Shown::Size(w, h, fmt) => {
+                                self.flush_cursor();
+                                if self.resize(shown, w, h, fmt) {
+                                    self.drain_in_flight(shown, &mut unused_size);
+                                    return;
+                                }
+                                break;
+                            }
+                            Shown::Stop => {
+                                self.flush_cursor();
+                                self.drain_in_flight(shown, &mut unused_size);
+                                return;
+                            }
+                            Shown::Completed => {
+                                if self.plan.try_again() {
+                                    self.try_now(false);
+                                }
+                            }
+                            other => self.note_cursor(other),
+                        }
+                    }
+                    self.flush_cursor();
+                }
                 Ok(Shown::Frame) => {
                     // Of frames that piled up only the newest matters: they are all the
                     // display's current picture by now.
                     let mut next = None;
                     while let Ok(event) = shown.try_recv() {
-                        if let Shown::Size(..) | Shown::Stop = event {
-                            next = Some(event);
-                            break;
+                        match event {
+                            Shown::Size(..) | Shown::Stop => {
+                                next = Some(event);
+                                break;
+                            }
+                            ev @ (Shown::CursorGlyph(_) | Shown::CursorVisible(_) | Shown::CursorMoved) => {
+                                self.note_cursor(ev);
+                            }
+                            _ => {}
                         }
                     }
+                    self.flush_cursor();
                     match next {
-                        Some(Shown::Stop) => return,
-                        Some(Shown::Size(width, height)) => {
+                        Some(Shown::Stop) => {
+                            self.drain_in_flight(shown, &mut unused_size);
+                            return;
+                        }
+                        Some(Shown::Size(width, height, format)) => {
                             self.plan.frame();
                             self.try_now(true);
-                            self.resize(width, height);
+                            if self.resize(shown, width, height, format) {
+                                self.drain_in_flight(shown, &mut unused_size);
+                                return;
+                            }
                         }
                         _ => {
                             self.plan.frame();
@@ -288,8 +552,12 @@ impl Export {
                         self.try_now(false);
                     }
                 }
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.drain_in_flight(shown, &mut unused_size);
+                    return;
+                }
             }
+            self.flush_cursor();
             self.count();
         }
     }
@@ -301,10 +569,20 @@ impl Export {
 pub fn start(
     publisher: Publisher,
     source: FrameSource,
+    wake: Sender<Shown>,
     shown: Receiver<Shown>,
 ) -> (Arc<Counts>, std::thread::JoinHandle<()>) {
     let counts = Arc::new(Counts::default());
-    let export = Export { publisher, source, counts: Arc::clone(&counts), plan: Plan::default() };
+    let export = Export {
+        publisher: Arc::new(publisher),
+        source,
+        counts: Arc::clone(&counts),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        wake,
+        plan: Plan::default(),
+        cursor_shown: false,
+        cursor_dirty: false,
+    };
     let thread = std::thread::spawn(move || export.run(&shown));
     (counts, thread)
 }

@@ -58,28 +58,46 @@
 #define RMF_MSG_SLOTS   0x524d4602
 #define RMF_MSG_FRAME   0x524d4603
 #define RMF_MSG_RELEASE 0x524d4604
-#define RMF_MSG_BYE     0x524d4605
-#define RMF_MSG_REFUSED 0x524d4606
+#define RMF_MSG_BYE          0x524d4605
+#define RMF_MSG_REFUSED      0x524d4606
+#define RMF_MSG_CURSOR_STATE 0x524d4607
+#define RMF_MSG_CURSOR_GLYPH 0x524d4608
+
+/* Cursor bitmaps are capped at 256x256 32-bit premultiplied BGRA pixels. */
+#define RMF_CURSOR_MAX_SIDE  256
+#define RMF_CURSOR_MAX_BYTES (RMF_CURSOR_MAX_SIDE * RMF_CURSOR_MAX_SIDE * 4u)
 
 /* The most slots a publisher may have. SLOTS always carries this many port
  * descriptors, the unused ones null, so the message has one fixed layout. */
 #define RMF_MAX_SLOTS 8
 
+/* The most slots any single reader may hold at once, so one stalled reader
+ * cannot starve healthy readers of the entire pool. */
+#define RMF_READER_MAX_HELD (RMF_MAX_SLOTS / 2)
+
 /* The most readers a publisher serves at once. */
 #define RMF_MAX_READERS 4
 
-/* The only pixel format so far: 'BGRA', 8 bits each, what the device draws. */
-#define RMF_FORMAT_BGRA 0x42475241
+/* Pixel formats supported in SLOTS and IOSurfaces. */
+#define RMF_FORMAT_BGRA    0x42475241u   /* 'BGRA': 8-bit sRGB */
+#define RMF_FORMAT_BGR10A2 0x6c313072u   /* 'l10r': 10-bit PQ HDR */
+#define RMF_FORMAT_RGBA16F 0x52476841u   /* 'RGhA': 16-bit float extended linear HDR */
 
 /* No reader number yet: SLOTS has not come, or came from a publisher built
  * before there were several readers. A RELEASE or BYE that carries it is
  * ignored; the reader's port dying says it has gone. */
 #define RMF_NO_READER 0
 
+/* Reader capabilities carried in HELLO `flags`. Readers built before flags
+ * send no `flags` word and receive only CPU-completed frames. */
+#define RMF_HELLO_GPU_SYNC (1u << 0)
+#define RMF_HELLO_CURSOR   (1u << 1)
+
 typedef struct rmf_hello_msg {
     mach_msg_header_t header;
     uint32_t version;
     uint32_t pid;
+    uint32_t flags;      /* RMF_HELLO_*; omitted by older readers */
 } rmf_hello_msg;
 
 typedef struct rmf_slots_msg {
@@ -103,6 +121,7 @@ typedef struct rmf_frame_msg {
     uint32_t height;
     uint64_t sequence;   /* counts every frame published, from 1 */
     uint64_t host_time;  /* mach_absolute_time() when the frame was drawn */
+    uint64_t signal_value; /* MTLSharedEvent value to wait on GPU; 0 when complete */
 } rmf_frame_msg;
 
 typedef struct rmf_release_msg {
@@ -125,9 +144,30 @@ typedef struct rmf_refused_msg {
     char reason[RMF_REASON_ROOM];   /* ends in a zero */
 } rmf_refused_msg;
 
-/* The messages as readers and publishers sent them before the reader's
- * number was added: what a message must be at least to be read. */
+typedef struct rmf_cursor_state_msg {
+    mach_msg_header_t header;
+    int32_t x;
+    int32_t y;
+    uint32_t shown;
+    uint32_t flags;
+} rmf_cursor_state_msg;
+
+typedef struct rmf_cursor_glyph_msg {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_ool_descriptor_t pixels;
+    uint32_t width;
+    uint32_t height;
+    uint32_t hot_x;
+    uint32_t hot_y;
+    uint32_t byte_count;
+} rmf_cursor_glyph_msg;
+
+/* The messages as readers and publishers sent them before optional trailing
+ * fields were added: what a message must be at least to be read. */
+#define RMF_HELLO_SIZE_V1   offsetof(rmf_hello_msg, flags)
 #define RMF_SLOTS_SIZE_V1   offsetof(rmf_slots_msg, reader)
+#define RMF_FRAME_SIZE_V1   offsetof(rmf_frame_msg, signal_value)
 #define RMF_RELEASE_SIZE_V1 offsetof(rmf_release_msg, reader)
 #define RMF_BYE_SIZE_V1     offsetof(rmf_bye_msg, reader)
 

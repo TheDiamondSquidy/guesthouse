@@ -116,6 +116,22 @@ unsafe extern "C" {
     fn pvg_frame_source_texture_usage(source: *mut c_void) -> u64;
     fn pvg_frame_source_draw_texture(source: *mut c_void, texture: *mut c_void) -> bool;
     fn pvg_frame_source_retain_surface(source: *mut c_void, mapping: u32) -> *mut c_void;
+    fn pvg_frame_source_draw_texture_async(
+        source: *mut c_void,
+        texture: *mut c_void,
+        done: extern "C" fn(context: *mut c_void, completed: bool),
+        context: *mut c_void,
+    ) -> bool;
+    fn pvg_frame_source_draw_texture_async_event(
+        source: *mut c_void,
+        texture: *mut c_void,
+        event: *mut c_void,
+        signal_value: u64,
+        ready: extern "C" fn(context: *mut c_void),
+        ready_context: *mut c_void,
+        done: extern "C" fn(context: *mut c_void, completed: bool),
+        done_context: *mut c_void,
+    ) -> bool;
 }
 
 fn tell(context: *mut c_void, event: Event) {
@@ -235,6 +251,24 @@ extern "C" fn modes_done(context: *mut c_void, taken: bool, microseconds: u64) {
     done(taken, std::time::Duration::from_micros(microseconds));
 }
 
+/// Called right before committing an async GPU-synchronized export command buffer.
+pub type FrameReady = Box<dyn FnOnce() + Send>;
+
+extern "C" fn frame_ready(context: *mut c_void) {
+    // SAFETY: the context is the box `draw_into_async_event` made, called once before commit.
+    let ready = unsafe { Box::from_raw(context.cast::<FrameReady>()) };
+    ready();
+}
+
+/// Called on Metal's completion queue once an async frame export command buffer finishes.
+pub type FrameDone = Box<dyn FnOnce(bool) + Send>;
+
+extern "C" fn frame_done(context: *mut c_void, completed: bool) {
+    // SAFETY: the context is the box `draw_into_async` made, handed back once when committed.
+    let done = unsafe { Box::from_raw(context.cast::<FrameDone>()) };
+    done(completed);
+}
+
 /// The display's picture for a thread other than the device's: it draws the guest's current
 /// frame into a Metal layer, such as a window's, or into a texture of the caller's. It keeps the
 /// framework's objects alive, with the guest's memory they read, for as long as it lives.
@@ -346,6 +380,66 @@ impl FrameSource {
     pub unsafe fn draw_into(&self, texture: *mut c_void) -> bool {
         // SAFETY: the source is live, and the caller vouches for the texture.
         unsafe { pvg_frame_source_draw_texture(self.source, texture) }
+    }
+
+    /// Encodes drawing the guest's current picture into `texture` on the export queue and calls
+    /// `done` on GPU completion without blocking. Returns `false` (without calling `done`) if
+    /// nothing was committed.
+    ///
+    /// # Safety
+    ///
+    /// `texture` must be a live `MTLTexture` of [`FrameSource::metal_device`], four bytes a pixel
+    /// in BGRA order, allowing at least [`FrameSource::texture_usage`], and stay alive until
+    /// `done` runs.
+    pub unsafe fn draw_into_async(&self, texture: *mut c_void, done: FrameDone) -> bool {
+        let raw = Box::into_raw(Box::new(done)).cast();
+        // SAFETY: the source is live, the caller vouches for the texture, and `raw` is reclaimed
+        // either by `frame_done` on commit or immediately below if nothing was committed.
+        let committed = unsafe { pvg_frame_source_draw_texture_async(self.source, texture, frame_done, raw) };
+        if !committed {
+            drop(unsafe { Box::from_raw(raw.cast::<FrameDone>()) });
+        }
+        committed
+    }
+
+    /// Encodes drawing the guest's current picture into `texture` on the export queue, signals
+    /// `event` with `signal_value`, runs `ready` right before commit, and runs `done` on GPU
+    /// completion. Returns `false` (without calling `ready` or `done`) if nothing was committed.
+    ///
+    /// # Safety
+    ///
+    /// `texture` must be a live `MTLTexture` of [`FrameSource::metal_device`], `event` must be a
+    /// live `MTLSharedEvent` of that same device (or null if `signal_value == 0`), and both must
+    /// remain alive until `done` runs.
+    pub unsafe fn draw_into_async_event(
+        &self,
+        texture: *mut c_void,
+        event: *mut c_void,
+        signal_value: u64,
+        ready: FrameReady,
+        done: FrameDone,
+    ) -> bool {
+        let raw_ready = Box::into_raw(Box::new(ready)).cast();
+        let raw_done = Box::into_raw(Box::new(done)).cast();
+        // SAFETY: `frame_ready` consumes `raw_ready` before commit; `frame_done` consumes `raw_done`
+        // after commit; if commit returns `false`, neither ran and both boxes are reclaimed below.
+        let committed = unsafe {
+            pvg_frame_source_draw_texture_async_event(
+                self.source,
+                texture,
+                event,
+                signal_value,
+                frame_ready,
+                raw_ready,
+                frame_done,
+                raw_done,
+            )
+        };
+        if !committed {
+            drop(unsafe { Box::from_raw(raw_ready.cast::<FrameReady>()) });
+            drop(unsafe { Box::from_raw(raw_done.cast::<FrameDone>()) });
+        }
+        committed
     }
 }
 

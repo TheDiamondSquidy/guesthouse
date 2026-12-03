@@ -386,17 +386,24 @@ fn greet(
             heard.size.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
             eprintln!("pvg-host: the guest's picture is {width} by {height}, format {format:#x}");
             show(View::Size(width, height));
-            publish(Shown::Size(width, height));
+            publish(Shown::Size(width, height, format));
         }
         Event::NewFrame => {
             heard.frames.fetch_add(1, Ordering::Relaxed);
             show(View::Frame);
             publish(Shown::Frame);
         }
-        Event::CursorShown(shown) => show(View::CursorShown(shown)),
-        Event::CursorMoved => show(View::CursorMoved),
+        Event::CursorShown(shown) => {
+            show(View::CursorShown(shown));
+            publish(Shown::CursorVisible(shown));
+        }
+        Event::CursorMoved => {
+            show(View::CursorMoved);
+            publish(Shown::CursorMoved);
+        }
         Event::CursorGlyph(glyph) => {
             note(&heard.glyphs, || format!("the cursor's picture is {} by {}", glyph.width, glyph.height));
+            publish(Shown::CursorGlyph(glyph.clone()));
             show(View::CursorGlyph(glyph));
         }
         Event::Refused(refusal) => {
@@ -667,13 +674,14 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
     let to_view = window.map(|_| view.clone());
     let (to_export, exported) = mpsc::channel();
     let stop_export = to_export.clone();
+    let wake_export = to_export.clone();
     let (mut from_qemu, to_qemu, mut device, mut kosm) =
         greet(options, &told, window.map(|_| view), publisher.as_ref().map(|_| to_export))?;
     eprintln!("pvg-host: the device is made, {} bytes of registers", device.register_bytes());
     // Declared after the device, so dropped before it.
     let (export_counts, _exporter) = match publisher {
         Some(publisher) => {
-            let (counts, thread) = export::start(publisher, device.frame_source(), exported);
+            let (counts, thread) = export::start(publisher, device.frame_source(), wake_export, exported);
             (Some(counts), Some(Exporter { shown: stop_export, thread: Some(thread) }))
         }
         None => (None, None),

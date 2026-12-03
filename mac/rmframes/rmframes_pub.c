@@ -45,13 +45,27 @@ typedef struct publish_job {
     int slot;
     uint64_t sequence;
     uint64_t host_time;
+    uint64_t signal_value;
+    bool completed;
 } publish_job;
 
 typedef struct slots_job {
     rmf_pub *pub;
-    uint32_t generation, count, width, height;
+    uint32_t generation, count, width, height, format;
     IOSurfaceRef surfaces[RMF_MAX_SLOTS];
 } slots_job;
+
+typedef struct cursor_glyph_job {
+    rmf_pub *pub;
+    uint8_t *pixels;
+    uint32_t width, height, hot_x, hot_y, byte_count;
+} cursor_glyph_job;
+
+typedef struct cursor_state_job {
+    rmf_pub *pub;
+    int32_t x, y;
+    bool shown;
+} cursor_state_job;
 
 bool rmf_slot_is_current(rmf_pub *pub, uint32_t generation, int slot)
 {
@@ -155,7 +169,7 @@ void rmf_send_slots(rmf_pub *pub, int index)
     msg.count = pub->count;
     msg.width = pub->width;
     msg.height = pub->height;
-    msg.format = RMF_FORMAT_BGRA;
+    msg.format = pub->format ? pub->format : RMF_FORMAT_BGRA;
     msg.reader = r->number;
 
     kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(msg),
@@ -174,11 +188,26 @@ void rmf_send_slots(rmf_pub *pub, int index)
     }
 }
 
+/* On queue. How many current slots `index` still holds. */
+static uint32_t reader_held_count(const rmf_pub *pub, int index)
+{
+    uint32_t bit = rmf_reader_bit(index);
+    uint32_t held = 0;
+
+    for (uint32_t slot = 0; slot < pub->count; slot++) {
+        if (atomic_load(&pub->holders[slot]) & bit) {
+            held++;
+        }
+    }
+    return held;
+}
+
 /* On queue. Sends one reader a frame in a slot the caller has marked as the
  * reader's. On failure the mark is taken off again; a reader that has died
  * is let go. */
 static void send_frame(rmf_pub *pub, int index, uint32_t generation, int slot,
-                       uint64_t sequence, uint64_t host_time)
+                       uint64_t sequence, uint64_t host_time,
+                       uint64_t signal_value)
 {
     rmf_reader *r = &pub->readers[index];
     rmf_frame_msg msg;
@@ -195,6 +224,7 @@ static void send_frame(rmf_pub *pub, int index, uint32_t generation, int slot,
     msg.height = pub->height;
     msg.sequence = sequence;
     msg.host_time = host_time;
+    msg.signal_value = signal_value;
 
     kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(msg),
                   0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
@@ -207,6 +237,73 @@ static void send_frame(rmf_pub *pub, int index, uint32_t generation, int slot,
     if (kr == MACH_SEND_INVALID_DEST) {
         rmf_drop_reader(pub, index);
     }
+}
+
+static void send_cursor_glyph(rmf_pub *pub, int index)
+{
+    rmf_reader *r = &pub->readers[index];
+    rmf_cursor_glyph_msg msg;
+    kern_return_t kr;
+
+    if (r->port == MACH_PORT_NULL || !r->cursor_cap || !pub->has_cursor_glyph ||
+        !pub->cursor_pixels || pub->cursor_bytes == 0) {
+        return;
+    }
+    memset(&msg, 0, sizeof(msg));
+    msg.header.msgh_bits = MACH_MSGH_BITS_SET(MACH_MSG_TYPE_COPY_SEND, 0, 0,
+                                              MACH_MSGH_BITS_COMPLEX);
+    msg.header.msgh_size = sizeof(msg);
+    msg.header.msgh_remote_port = r->port;
+    msg.header.msgh_id = RMF_MSG_CURSOR_GLYPH;
+    msg.body.msgh_descriptor_count = 1;
+    msg.pixels.address = pub->cursor_pixels;
+    msg.pixels.size = pub->cursor_bytes;
+    msg.pixels.deallocate = FALSE;
+    msg.pixels.copy = MACH_MSG_VIRTUAL_COPY;
+    msg.pixels.type = MACH_MSG_OOL_DESCRIPTOR;
+    msg.width = pub->cursor_w;
+    msg.height = pub->cursor_h;
+    msg.hot_x = pub->cursor_hot_x;
+    msg.hot_y = pub->cursor_hot_y;
+    msg.byte_count = pub->cursor_bytes;
+
+    kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(msg),
+                  0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+    if (kr == MACH_SEND_INVALID_DEST) {
+        rmf_drop_reader(pub, index);
+    }
+}
+
+static void send_cursor_state(rmf_pub *pub, int index)
+{
+    rmf_reader *r = &pub->readers[index];
+    rmf_cursor_state_msg msg;
+    kern_return_t kr;
+
+    if (r->port == MACH_PORT_NULL || !r->cursor_cap || !pub->has_cursor_state) {
+        return;
+    }
+    memset(&msg, 0, sizeof(msg));
+    msg.header.msgh_bits = MACH_MSGH_BITS_SET(MACH_MSG_TYPE_COPY_SEND, 0, 0, 0);
+    msg.header.msgh_size = sizeof(msg);
+    msg.header.msgh_remote_port = r->port;
+    msg.header.msgh_id = RMF_MSG_CURSOR_STATE;
+    msg.x = pub->cursor_x;
+    msg.y = pub->cursor_y;
+    msg.shown = pub->cursor_shown ? 1u : 0u;
+    msg.flags = 0;
+
+    kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(msg),
+                  0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+    if (kr == MACH_SEND_INVALID_DEST) {
+        rmf_drop_reader(pub, index);
+    }
+}
+
+void rmf_send_cursor_cached(rmf_pub *pub, int index)
+{
+    send_cursor_glyph(pub, index);
+    send_cursor_state(pub, index);
 }
 
 /* On queue. A reader that has just come gets the newest frame, if its slot
@@ -222,6 +319,10 @@ void rmf_send_newest(rmf_pub *pub, int index)
     if (slot < 0) {
         return;
     }
+    if (reader_held_count(pub, index) >= RMF_READER_MAX_HELD) {
+        atomic_fetch_add(&pub->dropped, 1);
+        return;
+    }
     old = atomic_load(&pub->holders[slot]);
     do {
         if (old & RMF_DRAWING) {
@@ -233,7 +334,7 @@ void rmf_send_newest(rmf_pub *pub, int index)
         return;
     }
     send_frame(pub, index, pub->queued_generation, slot, pub->newest_sequence,
-               pub->newest_time);
+               pub->newest_time, 0);
 }
 
 static void do_set_slots(void *opaque)
@@ -248,6 +349,7 @@ static void do_set_slots(void *opaque)
     pub->count = job->count;
     pub->width = job->width;
     pub->height = job->height;
+    pub->format = job->format;
     pub->queued_generation = job->generation;
     pub->newest_slot = -1;
     for (int i = 0; i < RMF_MAX_READERS; i++) {
@@ -272,16 +374,78 @@ static void do_publish(void *opaque)
     }
     for (int i = 0; i < RMF_MAX_READERS; i++) {
         if (pub->readers[i].port != MACH_PORT_NULL) {
+            if (reader_held_count(pub, i) >= RMF_READER_MAX_HELD) {
+                atomic_fetch_add(&pub->dropped, 1);
+                continue;
+            }
             /* Marked first: a RELEASE can only come after the send. */
             atomic_fetch_or(&pub->holders[slot], rmf_reader_bit(i));
             send_frame(pub, i, job->generation, slot, job->sequence,
-                       job->host_time);
+                       job->host_time, 0);
         }
     }
     pub->newest_slot = slot;
     pub->newest_drawn = atomic_load(&pub->drawn[slot]);
     pub->newest_sequence = job->sequence;
     pub->newest_time = job->host_time;
+    atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+    free(job);
+}
+
+static void do_publish_gpu(void *opaque)
+{
+    publish_job *job = opaque;
+    rmf_pub *pub = job->pub;
+    int slot = job->slot;
+
+    if (job->generation == pub->queued_generation && slot >= 0 &&
+        (uint32_t)slot < pub->count) {
+        for (int i = 0; i < RMF_MAX_READERS; i++) {
+            if (pub->readers[i].port != MACH_PORT_NULL && pub->readers[i].gpu_sync) {
+                if (reader_held_count(pub, i) >= RMF_READER_MAX_HELD) {
+                    atomic_fetch_add(&pub->dropped, 1);
+                    continue;
+                }
+                atomic_fetch_or(&pub->holders[slot], rmf_reader_bit(i));
+                send_frame(pub, i, job->generation, slot, job->sequence,
+                           job->host_time, job->signal_value);
+            }
+        }
+    }
+    free(job);
+}
+
+static void do_complete_gpu(void *opaque)
+{
+    publish_job *job = opaque;
+    rmf_pub *pub = job->pub;
+    int slot = job->slot;
+
+    if (job->generation != pub->queued_generation || slot < 0 ||
+        (uint32_t)slot >= pub->count) {
+        if (rmf_slot_is_current(pub, job->generation, slot)) {
+            atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+        }
+        free(job);
+        return;
+    }
+    if (job->completed) {
+        for (int i = 0; i < RMF_MAX_READERS; i++) {
+            if (pub->readers[i].port != MACH_PORT_NULL && !pub->readers[i].gpu_sync) {
+                if (reader_held_count(pub, i) >= RMF_READER_MAX_HELD) {
+                    atomic_fetch_add(&pub->dropped, 1);
+                    continue;
+                }
+                atomic_fetch_or(&pub->holders[slot], rmf_reader_bit(i));
+                send_frame(pub, i, job->generation, slot, job->sequence,
+                           job->host_time, 0);
+            }
+        }
+        pub->newest_slot = slot;
+        pub->newest_drawn = atomic_load(&pub->drawn[slot]);
+        pub->newest_sequence = job->sequence;
+        pub->newest_time = job->host_time;
+    }
     atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
     free(job);
 }
@@ -358,6 +522,7 @@ rmf_pub *rmf_pub_open(const char *service, char *err, size_t err_len)
     }
     snprintf(pub->name, sizeof(pub->name), "%s", service);
     pub->newest_slot = -1;
+    pub->format = RMF_FORMAT_BGRA;
     /* Releases must never be lost, or slots would stay busy for good. The
      * kernel's notices are send-once messages, which no queue limit stops. */
     mach_port_set_attributes(mach_task_self(), pub->service,
@@ -376,6 +541,14 @@ rmf_pub *rmf_pub_open(const char *service, char *err, size_t err_len)
 uint32_t rmf_pub_set_slots(rmf_pub *pub, IOSurfaceRef const *surfaces,
                            uint32_t count, uint32_t width, uint32_t height)
 {
+    return rmf_pub_set_slots_format(pub, surfaces, count, width, height,
+                                    RMF_FORMAT_BGRA);
+}
+
+uint32_t rmf_pub_set_slots_format(rmf_pub *pub, IOSurfaceRef const *surfaces,
+                                  uint32_t count, uint32_t width,
+                                  uint32_t height, uint32_t format)
+{
     slots_job *job = calloc(1, sizeof(*job));
 
     if (count > RMF_MAX_SLOTS) {
@@ -386,6 +559,7 @@ uint32_t rmf_pub_set_slots(rmf_pub *pub, IOSurfaceRef const *surfaces,
     job->count = count;
     job->width = width;
     job->height = height;
+    job->format = format ? format : RMF_FORMAT_BGRA;
     for (uint32_t i = 0; i < count; i++) {
         job->surfaces[i] = (IOSurfaceRef)CFRetain(surfaces[i]);
     }
@@ -430,7 +604,41 @@ void rmf_pub_publish(rmf_pub *pub, uint32_t generation, int slot,
     job->slot = slot;
     job->sequence = atomic_fetch_add(&pub->sequence, 1) + 1;
     job->host_time = host_time;
+    job->signal_value = 0;
+    job->completed = true;
     dispatch_async_f(pub->queue, job, do_publish);
+}
+
+uint64_t rmf_pub_publish_gpu(rmf_pub *pub, uint32_t generation, int slot,
+                             uint64_t host_time, uint64_t signal_value)
+{
+    publish_job *job = malloc(sizeof(*job));
+    uint64_t sequence = atomic_fetch_add(&pub->sequence, 1) + 1;
+
+    job->pub = pub;
+    job->generation = generation;
+    job->slot = slot;
+    job->sequence = sequence;
+    job->host_time = host_time;
+    job->signal_value = signal_value;
+    job->completed = false;
+    dispatch_async_f(pub->queue, job, do_publish_gpu);
+    return sequence;
+}
+
+void rmf_pub_complete_gpu(rmf_pub *pub, uint32_t generation, int slot,
+                          uint64_t host_time, uint64_t sequence, bool completed)
+{
+    publish_job *job = malloc(sizeof(*job));
+
+    job->pub = pub;
+    job->generation = generation;
+    job->slot = slot;
+    job->sequence = sequence;
+    job->host_time = host_time;
+    job->signal_value = 0;
+    job->completed = completed;
+    dispatch_async_f(pub->queue, job, do_complete_gpu);
 }
 
 void rmf_pub_cancel(rmf_pub *pub, uint32_t generation, int slot)
@@ -456,10 +664,90 @@ uint64_t rmf_pub_ignored(rmf_pub *pub)
     return atomic_load(&pub->ignored);
 }
 
+static void do_set_cursor_glyph(void *opaque)
+{
+    cursor_glyph_job *job = opaque;
+    rmf_pub *pub = job->pub;
+
+    free(pub->cursor_pixels);
+    pub->cursor_pixels = job->pixels;
+    pub->cursor_w = job->width;
+    pub->cursor_h = job->height;
+    pub->cursor_hot_x = job->hot_x;
+    pub->cursor_hot_y = job->hot_y;
+    pub->cursor_bytes = job->byte_count;
+    pub->has_cursor_glyph = true;
+    for (int i = 0; i < RMF_MAX_READERS; i++) {
+        send_cursor_glyph(pub, i);
+    }
+    free(job);
+}
+
+static void do_set_cursor_state(void *opaque)
+{
+    cursor_state_job *job = opaque;
+    rmf_pub *pub = job->pub;
+
+    pub->cursor_x = job->x;
+    pub->cursor_y = job->y;
+    pub->cursor_shown = job->shown;
+    pub->has_cursor_state = true;
+    for (int i = 0; i < RMF_MAX_READERS; i++) {
+        send_cursor_state(pub, i);
+    }
+    free(job);
+}
+
+void rmf_pub_set_cursor_glyph(rmf_pub *pub, const uint8_t *pixels,
+                              uint32_t width, uint32_t height,
+                              uint32_t hot_x, uint32_t hot_y)
+{
+    if (!pub || !pixels || width == 0 || height == 0 ||
+        width > RMF_CURSOR_MAX_SIDE || height > RMF_CURSOR_MAX_SIDE) {
+        return;
+    }
+    uint32_t bytes = width * height * 4u;
+    uint8_t *copy = malloc(bytes);
+    if (!copy) {
+        return;
+    }
+    memcpy(copy, pixels, bytes);
+    cursor_glyph_job *job = malloc(sizeof(*job));
+    if (!job) {
+        free(copy);
+        return;
+    }
+    job->pub = pub;
+    job->pixels = copy;
+    job->width = width;
+    job->height = height;
+    job->hot_x = hot_x;
+    job->hot_y = hot_y;
+    job->byte_count = bytes;
+    dispatch_async_f(pub->queue, job, do_set_cursor_glyph);
+}
+
+void rmf_pub_set_cursor_state(rmf_pub *pub, int32_t x, int32_t y, bool shown)
+{
+    if (!pub) {
+        return;
+    }
+    cursor_state_job *job = malloc(sizeof(*job));
+    if (!job) {
+        return;
+    }
+    job->pub = pub;
+    job->x = x;
+    job->y = y;
+    job->shown = shown;
+    dispatch_async_f(pub->queue, job, do_set_cursor_state);
+}
+
 static void do_free(void *opaque)
 {
     rmf_pub *pub = opaque;
 
+    free(pub->cursor_pixels);
     for (uint32_t i = 0; i < pub->count; i++) {
         CFRelease(pub->surfaces[i]);
     }
