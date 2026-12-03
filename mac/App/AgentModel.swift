@@ -56,6 +56,10 @@ final class AgentModel {
     @ObservationIgnored var onOlderAgent: (OlderAgent) -> Void = { _ in }
     /// Told when launchd cannot start the agent and registering it again did not help.
     @ObservationIgnored var onAgentStuck: () -> Void = {}
+    /// Told when a live machine changes state (`oldState` -> `newStatus`).
+    @ObservationIgnored var onMachineTransition: (_ id: String, _ oldState: String?, _ newStatus: MachineStatus) -> Void = { _, _, _ in }
+    /// Told when an install changes state (`oldState` -> `newInstall`).
+    @ObservationIgnored var onInstallTransition: (_ id: String, _ oldState: String?, _ newInstall: InstallStatus) -> Void = { _, _, _ in }
 
     @ObservationIgnored private var link: AgentLink?
     @ObservationIgnored private var nextID = 0
@@ -137,11 +141,15 @@ final class AgentModel {
     /// the machine's id, or why it did not start.
     func install(
         name: String, guest: String, file: String?, qemu: String?, pvgHost: String?,
-        sizes: InstallSizes? = nil, password: String? = nil, desktop: String? = nil
+        sizes: InstallSizes? = nil, account: String? = nil, password: String? = nil,
+        desktop: String? = nil, remoteDesktop: Bool = false, ssh: Bool = false
     ) async -> (id: String?, error: String?) {
         var request: [String: Any] = ["op": "install", "name": name, "guest": guest]
         if let desktop { request["desktop"] = desktop }
+        if let account, !account.isEmpty { request["account"] = account }
         if let password { request["password"] = password }
+        if remoteDesktop { request["remote_desktop"] = true }
+        if ssh { request["ssh"] = true }
         if let sizes {
             request["cores"] = sizes.cores
             request["memory_mb"] = sizes.memoryGB * 1024
@@ -164,6 +172,24 @@ final class AgentModel {
 
     func installCancel(machine: String) async -> String? {
         await ask(["op": "install_cancel", "machine": machine]).error
+    }
+
+    /// Reinstalls an existing stopped machine in place, erasing its disk and snapshots.
+    func startOver(
+        machine: String, guest: String?, file: String?, qemu: String?, pvgHost: String?,
+        account: String?, password: String?, desktop: String?, remoteDesktop: Bool, ssh: Bool
+    ) async -> String? {
+        var request: [String: Any] = ["op": "start_over", "machine": machine]
+        if let guest { request["guest"] = guest }
+        if let file { request["file"] = file }
+        if let qemu { request["qemu"] = qemu }
+        if let pvgHost { request["pvg_host"] = pvgHost }
+        if let account, !account.isEmpty { request["account"] = account }
+        if let password { request["password"] = password }
+        if let desktop { request["desktop"] = desktop }
+        if remoteDesktop { request["remote_desktop"] = true }
+        if ssh { request["ssh"] = true }
+        return await ask(request, timeout: .seconds(15)).error
     }
 
     /// Where one install stands, asked of the agent.
@@ -444,8 +470,10 @@ final class AgentModel {
         guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return }
         if object["event"] as? String == "install" {
             if let install = InstallStatus(json: object) {
+                let oldState = installs[install.machine]?.state
                 installs[install.machine] = install
                 if LaunchOptions.printStates { print(install.printLine()) }
+                onInstallTransition(install.machine, oldState, install)
                 onChange()
             }
             return
@@ -460,10 +488,12 @@ final class AgentModel {
         }
         if object["event"] as? String == "state" {
             if let machine = object["machine"] as? String, let status = Self.status(from: object) {
+                let oldState = statuses[machine]?.state ?? "off"
                 statuses[machine] = status == .off ? nil : status
                 if LaunchOptions.printStates {
                     print("state: \(machine) \(status.state)\(status.reason.map { ": \($0)" } ?? "")")
                 }
+                onMachineTransition(machine, oldState, status)
                 onChange()
             }
             return

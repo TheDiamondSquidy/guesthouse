@@ -43,9 +43,11 @@ struct GeneralSettings: View {
     @AppStorage(SettingsKey.qemuPath) private var qemuPath = ""
     @AppStorage(SettingsKey.quitBehavior) private var quitBehavior = "ask"
     @AppStorage(SettingsKey.menuBarItem) private var menuBarItem = true
+    @AppStorage(SettingsKey.notifications) private var notifications = true
     @AppStorage(SettingsKey.colours) private var colours = "system"
     @AppStorage(SettingsKey.accent) private var accent = "blue"
     @AppStorage(SettingsKey.showScreenStatistics) private var showStatistics = false
+    @AppStorage(SettingsKey.shortcutsOnFocus) private var shortcutsOnFocus = true
     @State private var opensAtLogin = LoginItem.isOn
     @State private var loginProblem: String?
     private let folder = Core.machinesFolder
@@ -65,6 +67,16 @@ struct GeneralSettings: View {
                         Text("Show Guesthouse in the menu bar while a machine runs")
                         Text("Machines keep running when the window is closed").font(.callout).foregroundStyle(.secondary)
                     }
+                }
+                Toggle(isOn: $notifications) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Notifications")
+                        Text("When a machine starts, finishes installing, or stops while Guesthouse is in the background")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                .onChange(of: notifications) { _, on in
+                    if on { Notifications.requestAuthorizationIfNeeded() }
                 }
                 Picker("When quitting with machines running", selection: $quitBehavior) {
                     Text("Ask").tag("ask")
@@ -92,6 +104,13 @@ struct GeneralSettings: View {
                         .background(Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
                 }
                 Toggle("Show frames a second", isOn: $showStatistics)
+                Toggle(isOn: $shortcutsOnFocus) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Send desktop shortcuts to the machine")
+                        Text("Turn off to keep Command shortcuts on this Mac unless the pointer is taken for games.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
             }
             Section("Where things are") {
                 LabeledContent("Machines folder") {

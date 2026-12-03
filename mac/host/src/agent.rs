@@ -31,6 +31,7 @@ mod install;
 use install::{Sizes, Tools};
 mod pairing;
 mod share;
+mod start_over;
 
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
 pub const PID_FILE: &str = "machine.pid";
@@ -252,7 +253,10 @@ impl Agent {
                 memory_mb,
                 disk_gb,
                 desktop,
+                account,
                 password,
+                remote_desktop,
+                ssh,
             } => match self.install_start(
                 &name,
                 &guest,
@@ -261,8 +265,13 @@ impl Agent {
                     qemu: requested(signed, qemu),
                     pvg_host: requested(signed, pvg_host),
                     driver_dir: requested(signed, driver_dir).map(PathBuf::from),
+                    account,
                     password,
                     desktop,
+                    remote_access: crate::install::remote_access::RemoteAccess {
+                        remote_desktop: remote_desktop.unwrap_or(false),
+                        ssh: ssh.unwrap_or(false),
+                    },
                     sizes: Sizes { cores, memory_mb, disk_gb },
                 },
             ) {
@@ -283,6 +292,39 @@ impl Agent {
                 return response.to_line();
             }
             Op::InstallCancel { machine } => self.install_cancel(&machine),
+            Op::StartOver {
+                machine,
+                guest,
+                file,
+                qemu,
+                pvg_host,
+                driver_dir,
+                cores,
+                memory_mb,
+                disk_gb,
+                desktop,
+                account,
+                password,
+                remote_desktop,
+                ssh,
+            } => self.start_over(
+                &machine,
+                guest.as_deref(),
+                file,
+                Tools {
+                    qemu: requested(signed, qemu),
+                    pvg_host: requested(signed, pvg_host),
+                    driver_dir: requested(signed, driver_dir).map(PathBuf::from),
+                    account,
+                    password,
+                    desktop,
+                    remote_access: crate::install::remote_access::RemoteAccess {
+                        remote_desktop: remote_desktop.unwrap_or(false),
+                        ssh: ssh.unwrap_or(false),
+                    },
+                    sizes: Sizes { cores, memory_mb, disk_gb },
+                },
+            ),
             Op::PairClose { machine } => self.pair_event(&machine, PairEvent::Stop),
             Op::PairAccept { machine } => self.pair_event(&machine, PairEvent::Accept),
             Op::PairDecline { machine } => self.pair_event(&machine, PairEvent::Decline),
@@ -518,11 +560,9 @@ impl Agent {
         if !qemu.is_file() {
             return Err(format!("QEMU is not at {}", qemu.display()));
         }
-        // A Linux machine's sound card plays on the Mac when this QEMU was built to.
+        // A machine's sound card plays on the Mac when this QEMU was built to.
         // The person's switch can turn that off, which gives it the silent backend.
-        let sound = launch.kind == launch::LINUX
-            && launch.sound_on
-            && crate::probe::qemu_has_audio(&qemu, launch::SOUND_BACKEND);
+        let sound = launch.sound_on && crate::probe::qemu_has_audio(&qemu, launch::SOUND_BACKEND);
         // A Linux machine's processors in x86's ordering when it asks and this QEMU knows how;
         // otherwise as any other, and the guest is not told.
         let tso = launch.tso && crate::probe::qemu_has_tso(&qemu);
