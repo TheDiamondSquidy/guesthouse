@@ -9,7 +9,10 @@ impl<W: Work> Service<W> {
         if self.machines.lock()[&name].stop.is_none() {
             return Answer::Refused { reason: format!("{name} isn't running.") };
         }
-        match self.work.open_viewer(&vm_id(&name), &name) {
+        // The viewer opens at once and waits for a guest still starting; only a Windows guest has a
+        // session helper to wait for as well.
+        let linux = Record::load(&self.machines.store.disk(&name)).unwrap_or_default().guest == Guest::Linux;
+        match self.work.open_viewer(&vm_id(&name), &name, linux) {
             Ok(()) => Answer::Ok,
             Err(reason) => Answer::Refused { reason },
         }
