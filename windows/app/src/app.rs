@@ -34,8 +34,11 @@ use crate::update::{self, DownloadError, Fetched, Updater, Updates};
 use guesthouse_control::ShareInfo;
 use guesthouse_remote_view_core::share::ShareState;
 
+mod lines;
 #[cfg(feature = "preview")]
 mod preview;
+
+pub use lines::{Kind, Line, new_log, now_ms};
 
 /// How long after a page opens its focus is moved, by when it has been laid out.
 const FOCUS_AFTER: Duration = Duration::from_millis(100);
@@ -168,51 +171,6 @@ pub struct Ready {
     pub problem: Option<String>,
     /// Where a copy was saved, if one was.
     pub saved: Option<String>,
-}
-
-/// One line of a log.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Line {
-    pub kind: Kind,
-    pub text: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// What the service is doing, or where the machine stands.
-    Note,
-    /// Something that went wrong, shown so it stands out.
-    Problem,
-    /// What the guest wrote to its serial port.
-    Guest,
-    /// A line of the report a Windows guest left on its disk.
-    Report,
-}
-
-impl Line {
-    fn of(event: Event) -> Line {
-        let (kind, text) = match event {
-            Event::Note(text) => (Kind::Note, text),
-            Event::Problem(text) => (Kind::Problem, text),
-            Event::Guest(text) => (Kind::Guest, text),
-            Event::Report(text) => (Kind::Report, text),
-            Event::State(State::Failed) => (Kind::Problem, "It failed.".to_owned()),
-            Event::State(state) => (Kind::Note, format!("It's {}.", state.name().to_lowercase())),
-        };
-        Line { kind, text }
-    }
-}
-
-/// Milliseconds since 1970, which the service's times are in.
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// An empty log, which keeps up to [`LOG_LIMIT`] lines.
-pub fn new_log() -> Log<Line> {
-    Log::new(LOG_LIMIT)
 }
 
 #[cfg(test)]
@@ -1448,6 +1406,23 @@ impl Main {
             }
         }
         match (job, answer) {
+            (Job::View(_), Ok(Answer::Ok)) => {}
+            (Job::View(name), Ok(Answer::Refused { reason })) => {
+                // A Windows guest whose screen Guesthouse's viewer can't show yet is shown by
+                // remoteman's; a Linux guest has no other.
+                let system = self
+                    .status()
+                    .and_then(|status| status.machines.iter().find(|machine| machine.name == name))
+                    .map(|machine| machine.system);
+                if system == Some(System::Linux) {
+                    self.tell(reason, true);
+                } else {
+                    self.tell(format!("{reason} Showing {name} in remoteman's viewer instead."), false);
+                    if self.live {
+                        let _ = self.jobs.send(Job::Screen(name));
+                    }
+                }
+            }
             (Job::Change(name, _), Ok(Answer::Ok)) => {
                 self.tell(format!("{name}'s settings are saved, for when it next starts."), false)
             }
@@ -2081,7 +2056,14 @@ impl Component for Main {
                 }
             }
             Message::SignIn => self.ask(Job::Account),
-            Message::Screen => self.ask(Job::Screen),
+            // Guesthouse's own viewer first; remoteman's while a guest has no screen for it yet.
+            Message::Screen => {
+                // The service starts the viewer, so it may come to the front only as the app,
+                // in front now from the click, allows.
+                // SAFETY: a plain call with ASFW_ANY.
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
+                self.ask(Job::View)
+            }
             Message::Console => self.open_console(),
             Message::Reconnect => {
                 if let Some(open) = &mut self.console {
