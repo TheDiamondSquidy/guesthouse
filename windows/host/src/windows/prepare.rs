@@ -122,6 +122,7 @@ fn fill(
 ) -> Result<(), String> {
     let (_attached, number) = attach_new(disk_path)?;
     let [system, windows] = free_letters()?;
+    let _letters = HeldLetters(vec![system, windows]);
     diskpart(
         number,
         &format!(
@@ -194,6 +195,18 @@ pub(super) fn write_account(disk: &Path, user: &str, password: &str, sink: &dyn 
         .map_err(|error| format!("{}: {error}", account.display()))?;
     sink.note(format!("Done. The guest's administrator and password are in {}.", account.display()));
     Ok(())
+}
+
+/// Drive letters a make gave the disks it writes, taken back when it ends, done or not, while the
+/// disk is still attached: declare it after the attached disk, so it goes first.
+pub(super) struct HeldLetters(pub Vec<char>);
+
+impl Drop for HeldLetters {
+    fn drop(&mut self) {
+        for letter in &self.0 {
+            let _ = disk::release_letter(*letter);
+        }
+    }
 }
 
 /// Drive letters nothing uses or keeps, from the end of the alphabet, for a new disk's partitions
