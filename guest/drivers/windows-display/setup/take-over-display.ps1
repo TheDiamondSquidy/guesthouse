@@ -2,7 +2,9 @@
 # It does nothing once that's so: Windows remembers the arrangement, for this set of monitors, in its own database.
 # Nor beside a display on a real GPU: see Is-Real-Gpu.
 # Usage: take-over-display.ps1 WIDTH HEIGHT HZ LOG
-param([int]$Width = 1920, [int]$Height = 1080, [int]$Hz = 60, [string]$Log = "$env:ProgramData\Guesthouse\display.log")
+# The log is in the guest's folder, whose file SYSTEM makes for whoever signs in (guest-rights.ps1). One
+# in ProgramData would be the first account's, and nobody else's to write.
+param([int]$Width = 1920, [int]$Height = 1080, [int]$Hz = 60, [string]$Log = 'C:\gpupv\cap\display.log')
 # Ours is the adapter whose monitor is the driver's (its EDID's GHS0001). Not the name, as remoteman's
 # display is called "RDPUDD Chained DD" too.
 $ourMonitor = 'MONITOR\GHS0001\*'

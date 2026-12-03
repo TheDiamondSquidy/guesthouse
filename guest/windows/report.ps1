@@ -18,7 +18,9 @@ $logs = [ordered]@{
     'setup-out.log' = 'C:\gpupv\setup-out.log'
     'setup.log' = 'C:\gpupv\setup.log'
     'nv-files.log' = 'C:\gpupv\nv-files.log'
-    'display.log' = (Join-Path $env:ProgramData 'Guesthouse\display.log')
+    'display.log' = 'C:\gpupv\cap\display.log'
+    # Where the take-over wrote before, as the first account to sign in.
+    'display-before.log' = (Join-Path $env:ProgramData 'Guesthouse\display.log')
     'setmode.txt' = 'C:\gpupv\cap\setmode.txt'
     'display.txt' = 'C:\gpupv\cap\display.txt'
 }

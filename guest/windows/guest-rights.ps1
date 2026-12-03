@@ -3,9 +3,12 @@
 # C:\gpupv, so only SYSTEM and administrators may change anything there. Everyone may read it, but
 # the token, which is for SYSTEM and administrators alone: a helper's start lets the account it runs
 # as read the token too. A script in the user's session writes only to a file made for it, given to
-# that account alone, here or by the host as it runs the script. The host puts the account in, and
-# puts logon-secret.ps1 before this, whose step takes the sign-in password out of the registry.
-$account = '@USER@'
+# whoever signs in here, or to the account at the console by the host as it runs the script. The
+# tasks that run at each sign-in run for whoever signs in, not only for the account the install made.
+# The host puts logon-secret.ps1 before this, whose step takes the sign-in password out of the registry.
+
+# Whoever signs in at the screen or over Remote Desktop: INTERACTIVE, the same in every language.
+$interactive = 'S-1-5-4'
 
 # SYSTEM is S-1-5-18, the administrators' group S-1-5-32-544 and the users' group S-1-5-32-545, the
 # same in every language.
@@ -122,13 +125,33 @@ function Set-GuestFolder([string]$Folder, [string]$Owner = 'S-1-5-32-544') {
     Set-TokenRules (Join-Path $Folder 'token.txt') $ownerSid
 }
 
-# A file a script in the user's session writes to, which SYSTEM makes, and which only that account
-# may also read and write. It can't take the file away or make another in its place.
-function Grant-SessionFile([string]$File, [string]$Account) {
+# A file a script in the user's session writes to, which SYSTEM makes, and which only the SID's
+# accounts may also read and write. They can't take the file away or make another in its place.
+function Grant-SessionFile([string]$File, [string]$Sid) {
     if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { [IO.File]::WriteAllText($File, '') }
     $rules = Get-Acl -LiteralPath $File
-    $rules.AddAccessRule((Get-Rule (New-Object System.Security.Principal.NTAccount $Account) 'Read, Write'))
+    $rules.AddAccessRule((Get-Rule (Get-Sid $Sid) 'Read, Write'))
     Set-Acl -LiteralPath $File -AclObject $rules
+}
+
+# A task the guest runs at each sign-in, made to run for one account, runs for whoever signs in from
+# now on: the account the install made may be gone, or someone else may sign in. Only who it runs for
+# changes. Its actions stay as they are, as something in the guest may have wrapped them.
+function Set-LogonTaskForEveryone([string]$Name) {
+    $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $task) { return }
+    $logon = 'MSFT_TaskLogonTrigger'
+    $logons = @($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq $logon })
+    if (-not $logons) { return }
+    if ($task.Principal.GroupId -and -not ($logons | Where-Object { $_.UserId })) { return }
+    $users = (Get-Sid 'S-1-5-32-545').Translate([System.Security.Principal.NTAccount]).Value
+    $others = @($task.Triggers | Where-Object { $_.CimClass.CimClassName -ne $logon })
+    $task.Triggers = $others + @(New-ScheduledTaskTrigger -AtLogOn -ErrorAction Stop)
+    $task.Principal = New-ScheduledTaskPrincipal -GroupId $users -ErrorAction Stop
+    # The task itself goes back, as Set-ScheduledTask -Principal keeps the account beside the group,
+    # which Windows refuses. A failed change says so here, and not that the task was moved.
+    Set-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null
+    "$Name runs for whoever signs in"
 }
 
 # Windows' copy of the answer file it was set up with, which has the account's password in it. It is
@@ -145,7 +168,11 @@ function Remove-AnswerFile([string]$File, [string]$SetupKey) {
 try { Set-GuestFolder 'C:\gpupv'; 'C:\gpupv: SYSTEM and administrators only' } catch { "C:\gpupv: $($_.Exception.Message)" }
 try {
     New-Item -ItemType Directory -Force -Path 'C:\gpupv\cap' | Out-Null
-    Grant-SessionFile 'C:\gpupv\cap\setmode.txt' $account
+    Grant-SessionFile 'C:\gpupv\cap\setmode.txt' $interactive
 } catch { "setmode.txt: $($_.Exception.Message)" }
+try { Grant-SessionFile 'C:\gpupv\cap\display.log' $interactive } catch { "display.log: $($_.Exception.Message)" }
+foreach ($name in 'gpupv-setmode', 'guesthouse-display') {
+    try { Set-LogonTaskForEveryone $name } catch { "${name}: $($_.Exception.Message)" }
+}
 try { Remove-AnswerFile 'C:\Windows\Panther\unattend.xml' 'HKLM:\SYSTEM\Setup' } catch { "answer file: $($_.Exception.Message)" }
 try { "sign-in password: $(Move-LeftPassword 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon')" } catch { "sign-in password: $($_.Exception.Message)" }

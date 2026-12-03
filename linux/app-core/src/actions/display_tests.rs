@@ -194,11 +194,12 @@ fn session_tasks_go_to_the_account_at_the_console_and_to_the_record_only_when_no
     fake_package(&rig.scratch, "build 1");
     rig.run(boot_display);
     let asked = guest.asked.lock().unwrap();
-    let from_windows = "$u=(Get-CimInstance Win32_ComputerSystem -ea 0).UserName; if(-not $u){$u='ana'};";
+    let from_windows = "$u=(Get-CimInstance Win32_ComputerSystem -ea 0).UserName; \
+         if(-not $u){$u=(Get-Process explorer -IncludeUserName -ea 0 | Sort-Object SessionId | Select -First 1).UserName}; \
+         if(-not $u){$u='ana'};";
     let take_over =
         asked.iter().find(|script| script.contains("& C:\\gpupv\\idd\\install-take-over.ps1")).unwrap();
-    assert!(take_over.contains(from_windows), "{take_over}");
-    assert!(take_over.ends_with("1920 1080 144 $u"), "{take_over}");
+    assert!(take_over.ends_with("1920 1080 144"), "the task is for whoever logs on: {take_over}");
     let apply = asked.iter().find(|script| script.contains("ghapply-display")).unwrap();
     assert!(apply.contains(from_windows), "{apply}");
     assert!(apply.contains("-UserId $u -LogonType Interactive"), "{apply}");

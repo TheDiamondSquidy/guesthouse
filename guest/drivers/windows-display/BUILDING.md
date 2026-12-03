@@ -33,9 +33,9 @@ In the Windows guest, make a folder with `vdd_settings.xml` in it, and a `pkg` f
 
 After that, so that the screen comes up by itself:
 
-    powershell -ExecutionPolicy Bypass -File setup\install-take-over.ps1 C:\where\take-over-display.ps1\is 1920 1080 60 YourUserName
+    powershell -ExecutionPolicy Bypass -File setup\install-take-over.ps1 C:\where\take-over-display.ps1\is 1920 1080 60
 
-That runs `take-over-display.ps1` when you log on, with your size and refresh rate. Copy it somewhere it'll stay first. Only do this in a Guesthouse guest. On a real PC it leaves a monitor on a real GPU as it is, but the driver's display is still there beside it, where nothing shows it.
+That runs `take-over-display.ps1` when anyone logs on, with your size and refresh rate. Copy it somewhere it'll stay first. Only do this in a Guesthouse guest. On a real PC it leaves a monitor on a real GPU as it is, but the driver's display is still there beside it, where nothing shows it.
 
 ## What the certificate means
 

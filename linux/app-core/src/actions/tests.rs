@@ -156,7 +156,7 @@ fn a_start_puts_the_guest_folders_rights_right_first() {
     let scratch = Scratch::new();
     let mut context = plain_task_context(&scratch);
     scratch.write("program/guest/display.ps1", "what the session sees");
-    scratch.write("program/guest/guest-rights.ps1", "$account = '@USER@'\nkeep the folder");
+    scratch.write("program/guest/guest-rights.ps1", "keep the folder");
     scratch.write("program/guest/logon-secret.ps1", "move the password");
     let agent = Arc::new(ScriptedAgent::answering(&[
         "C:\\gpupv: SYSTEM and administrators only\r\n",
@@ -172,7 +172,6 @@ fn a_start_puts_the_guest_folders_rights_right_first() {
     ]));
     context.agent = agent.clone();
     let vm = machine(&context);
-    let account = vm.account().to_owned();
     crate::agent::make_token(&context, &vm).unwrap();
     fs::create_dir_all(context.run_folder(None)).unwrap();
     with_vm_running(&context);
@@ -181,7 +180,7 @@ fn a_start_puts_the_guest_folders_rights_right_first() {
     boot(&mut task).unwrap();
     assert_eq!(task.error, "");
     let asked = agent.requests.lock().unwrap();
-    assert_eq!(asked[0].2, format!("move the password\n$account = '{account}'\nkeep the folder"));
+    assert_eq!(asked[0].2, "move the password\nkeep the folder", "it names no account");
     assert!(asked[2].2.contains("Win32_VideoController"), "{}", asked[2].2);
     let session = &asked[5].2;
     assert!(session.contains("New-ScheduledTaskPrincipal"), "{session}");

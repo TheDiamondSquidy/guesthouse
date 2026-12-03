@@ -212,6 +212,35 @@ fn the_account_is_named_by_the_host_everywhere_the_scripts_need_it() {
     }
 }
 
+/// The tasks the guest runs at each sign-in run for whoever signs in, as the users' group: the
+/// install's account may be gone, or never be the one used. guest-rights.ps1 moves older guests' too.
+#[test]
+fn the_logon_tasks_run_for_whoever_signs_in() {
+    let take_over = guest_file("../drivers/windows-display/setup/install-take-over.ps1");
+    for path in [guest_file("finish.ps1"), take_over] {
+        let script = fs::read_to_string(&path).unwrap();
+        let name = path.display();
+        assert!(script.contains("New-ScheduledTaskTrigger -AtLogOn\n"), "{name} names whose logon");
+        assert!(script.contains("New-ScheduledTaskPrincipal -GroupId $users"), "{name}");
+        assert!(script.contains("SecurityIdentifier 'S-1-5-32-545'"), "{name} finds the group by its number");
+    }
+    let rights = fs::read_to_string(guest_file("guest-rights.ps1")).unwrap();
+    assert!(!rights.contains("@USER@"), "the rights name no account");
+    assert!(rights.contains("foreach ($name in 'gpupv-setmode', 'guesthouse-display')"));
+    assert!(rights.contains("Grant-SessionFile 'C:\\gpupv\\cap\\display.log' $interactive"));
+    let take_over =
+        fs::read_to_string(guest_file("../drivers/windows-display/setup/take-over-display.ps1")).unwrap();
+    assert!(
+        take_over.contains("[string]$Log = 'C:\\gpupv\\cap\\display.log'"),
+        "its log is the one made for it"
+    );
+    let report = fs::read_to_string(guest_file("report.ps1")).unwrap();
+    assert!(report.contains("'display.log' = 'C:\\gpupv\\cap\\display.log'"));
+    // Windows refuses a task changed with -Principal: it keeps the account beside the group.
+    assert!(rights.contains("Set-ScheduledTask -InputObject $task -ErrorAction Stop"));
+    assert!(!rights.contains("Set-ScheduledTask -TaskName"));
+}
+
 /// Windows names its groups in its own language, so a script that asks for one by its English
 /// name works on an English Windows only.
 #[test]

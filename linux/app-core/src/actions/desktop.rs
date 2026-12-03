@@ -110,14 +110,18 @@ fn run_in_session(task: &Task, script: SessionScript) -> Result<String> {
     run_placed_script(task, script)
 }
 
-/// Names the account at the console in `$u`, as Windows sees it, with the machine's own account when
-/// nobody is signed in. A task for an account Windows hasn't got is registered and never runs, and a
-/// machine's record can name one: the install made another, or the account was renamed in Windows.
-/// The console user is the one whose desktop a session script has to reach, so it comes first.
+/// Names the account at the console in `$u`, as Windows sees it, then one signed in by Remote Desktop,
+/// which the console doesn't count, and the machine's own account only when nobody is signed in. A
+/// task for an account Windows hasn't got is registered and never runs, and a machine's record can
+/// name one: the install made another, the account was renamed or taken away in Windows, or someone
+/// else signs in. The console user is the one whose desktop a session script has to reach, so it
+/// comes first.
 pub(super) fn console_user_script(task: &Task) -> String {
     let user = task.machine.account();
     format!(
-        "$u=(Get-CimInstance Win32_ComputerSystem -ea 0).UserName; if(-not $u){{$u='{user}'}}; {CONSOLE_USER_SAID}"
+        "$u=(Get-CimInstance Win32_ComputerSystem -ea 0).UserName; \
+         if(-not $u){{$u=(Get-Process explorer -IncludeUserName -ea 0 | Sort-Object SessionId | Select -First 1).UserName}}; \
+         if(-not $u){{$u='{user}'}}; {CONSOLE_USER_SAID}"
     )
 }
 
