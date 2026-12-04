@@ -16,7 +16,7 @@ with the card maker's own driver inside. Nothing is passed through, and your des
 [![Checks](https://img.shields.io/github/actions/workflow/status/ruxnlabs/guesthouse/checks.yml?branch=main&style=flat-square&label=checks)](https://github.com/ruxnlabs/guesthouse/actions/workflows/checks.yml)
 [![Licence](https://img.shields.io/github/license/ruxnlabs/guesthouse?style=flat-square&color=555)](LICENSE)
 
-**[Website](https://guesthouse.ruxn.com)** · **[Download](https://guesthouse.ruxn.com/#download)** · **[Cards](https://guesthouse.ruxn.com/#cards)** · **[How it works](ARCHITECTURE.md)** · **[Discord](https://discord.gg/rN3VARayZV)**
+**[Website](https://guesthouse.ruxn.com)** · **[Download](https://guesthouse.ruxn.com/#download)** · **[Cards](docs/card-support.md)** · **[How it works](ARCHITECTURE.md)** · **[Discord](https://discord.gg/rN3VARayZV)**
 
 <br>
 

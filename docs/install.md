@@ -1,16 +1,34 @@
-# What the installer does
+# Installer
 
-## What a machine needs
+## Requirements
 
-A Windows machine on NVIDIA needs NVIDIA's kernel module loaded, with `/dev/nvidiactl` and the card's own `/dev/nvidiaN`, and `nvidia-smi` on your PATH. It has run on my RTX 5090, with NVIDIA 615.78.08 on the host and 617.42 in Windows 11 Pro, build 26300, and on testers' RTX 5080, RTX 5060 Ti, RTX 4090, RTX 4080, RTX 3090, RTX 2080 and GTX 1660 SUPER, and laptops with an RTX A1000, RTX 3050 and RTX A5500. Host driver 620 works too, for Windows and Linux guests. A laptop's card uses the same driver installer, which lists it under the laptop maker.
+### Host
 
-A Windows machine on AMD needs the card on amdgpu, and AMD's Windows installer for that card, which the app unpacks, or `guesthouse-vm new --amd-driver` on a PC with no desktop. It has run on an integrated RDNA2 Radeon with driver 32.0.21045.20006, and on testers' RX 9070 XT, RX 7900 XTX, RX 7800 XT, RX 6900 XT, RX 6700 XT, RX 6700, RX 6600 XT, and RX 5700 XT. See [AMD](amd.md).
+#### Windows 
 
-A Windows machine on an Intel card is experimental, on Lunar Lake, Battlemage, Panther Lake and Wildcat Lake: it needs the card on `xe` and Intel's Windows installer, which the app unpacks, or `guesthouse-vm new --intel-driver`. The card has drawn Windows' desktop on an Arc B580, and the other cards are untried. See [Intel](intel.md).
+Head to [Releases](https://github.com/ruxnlabs/guesthouse/releases) and obtain the latest windows installer. You'll also need to enable Virtual Machine Platform in the optional features in Windows, which the guesthouse installer will do on setup. See [Windows Host](windows-host.md)
 
-A Linux machine's needs are in [`guest/linux/`](../guest/linux/README.md).
+#### Linux
 
-A plain VM needs QEMU with its D-Bus display, which Fedora calls `qemu-ui-dbus`, plus `qemu-img`, `swtpm`, `genisoimage` and `7z` for installs. A QEMU built as `qemu/README.md` says has no `qemu-img` of its own, so install the system's.
+For linux hosts, NVIDIA will need the kernel module `/dev/nvidiactl` to be running and the `nvidia-smi` command available on PATH to function. On AMD, linux hosts require `/dev/udmabuf` to be accessible for maximum performance, which usually requires the `kvm` group to be assigned to the user. This information is also mentioned in the document below for GPUs.
+
+The base packages required are `qemu-img swtpm genisoimage 7z`
+
+After which, see [the steps](#the-steps)
+
+### GPU
+
+All guests wanting GPU acceleration require a supported GPU with their drivers. Extended information and cavets can be found in [Card Support](card-support.md), which should be read. However, for a very quick summary:
+
+| Brand | Requirement | Guest Windows Driver | Guest Linux Driver |
+|---|---|---|---|
+| NVIDIA | `turing` or later | 617.42 | `nvfwd` |
+| AMD | `RDNA1` or later | 26.10.2 (32.0.21045.20006) | `virtio-gpu` |
+| Intel | Lunar Lake or later | 32.0.101.9175 | N/A |
+
+All windows drivers need to be downloaded and given to guesthouse on the virtual machine creation page. While linux kernel drivers/devices require small setup with the terminal in the guest. On CLI you can use `--amd-driver` or `--intel-driver` to specify a windows driver on your computer via the [CLI](headless.md)
+
+If a virtual machine is created without assigning a GPU to it, it will run on the CPU.
 
 ## The steps
 
@@ -23,7 +41,7 @@ What `install.sh` does, in order:
 3. Downloads one release into a folder of its own and checks its SHA-256 against the one in the script. It tries the copy on pkg.ruxn.com first and GitHub after, with the same hash either way.
 4. Asks the release's own `guesthouse-check` what this PC can run. Its output lines are a stable format, written down in [check-output.md](check-output.md). That's what looks at the GPU and its driver. If the answer's no it still installs, with plain VMs only, and says why.
 5. Shows you the plan and every command that needs root, word for word, and waits for you to type yes. Root is one `sudo`, for missing packages, QEMU's bridge helper, Guesthouse's clock helper and swtpm's AppArmor rule, or nothing at all if those are already done.
-6. Has root put QEMU's bridge helper in `/usr/local/libexec/guesthouse`, setuid root, which bridged networking needs. It's built with the release, it's the one file outside your home folder, and it only goes in again when a release changes it. A setuid program can't live in your home folder, where it could be swapped or given a config you wrote. It reads `/etc/qemu/bridge.conf` and drops to the one right it needs as it starts, the same as Fedora's own. Beside it goes Guesthouse's clock helper, also setuid root, the same way. It takes only `hold` or `reset` and a card's PCI address, acts only on a card whose device file the user who started it can open, and holds an NVIDIA card's memory clock up while another device views a machine ([NVIDIA](nvidia.md)).
+6. Has root put QEMU's bridge helper in `/usr/local/libexec/guesthouse`, setuid root, which bridged networking needs. It's built with the release, it's the one file outside your home folder, and it only goes in again when a release changes it. A setuid program can't live in your home folder, where it could be swapped or given a config you wrote. It reads `/etc/qemu/bridge.conf` and drops to the one right it needs as it starts, the same as Fedora's own. Beside it goes Guesthouse's clock helper, also setuid root, the same way. It takes only `hold` or `reset` and a card's PCI address, acts only on a card whose device file the user who started it can open, and holds an NVIDIA card's memory clock up while another device views a machine ([NVIDIA](card-support.md#nvidia-caveats)).
 7. Where AppArmor is on and swtpm has a profile, as on Ubuntu, has root add `owner /run/user/[0-9]*/guesthouse/** rwk,` and `unix (send, receive) type=stream addr=none,` to `/etc/apparmor.d/local/usr.bin.swtpm`, the file the profile keeps for additions, and load the profile again. The profile lets swtpm write in your home folder but not in `/run/user`, where a machine's run folder is, and it only takes the data channel QEMU hands it from libvirt's QEMU, while a jailed one runs as Ubuntu's `bwrap` profiles. Without the rules a Windows machine's virtual TPM can't start. If you keep your machines outside `/home`, setup's Virtual TPM check gives the rule for that folder too.
 8. Puts everything else under your own folders: the program in `~/.local/lib/guesthouse/VERSION`, reached through a `current` link, plus a launcher and icons. It writes all of that in `~/.local/lib/guesthouse/manifest`.
 9. Tells the desktop the icons changed. It touches `~/.local/share/icons/hicolor`, and if there's an icon cache in it already, it rebuilds that with `gtk-update-icon-cache`. It never makes a cache, and the uninstall does the same once the icons are gone.

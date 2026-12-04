@@ -154,7 +154,7 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 | `auto-snapshot` | on or off: whether a start takes a snapshot first when it has a risky change to make | Windows |
 | `remote-desktop` | on or off | Windows |
 | `app-windows` | on or off: whether the machine gets a way in for the app windows helper, and the commands `windows` and `app` work. It counts from the next start. | Windows |
-| `stream-clocks` | on or off: whether the card's memory clock is held up while another device views the machine, which makes the pictures sooner and costs the card's idle power. A running machine takes it at once. [NVIDIA](nvidia.md#the-cards-memory-clock-while-a-device-views-the-machine) | Windows on an NVIDIA card |
+| `stream-clocks` | on or off: whether the card's memory clock is held up while another device views the machine, which makes the pictures sooner and costs the card's idle power. A running machine takes it at once. [NVIDIA](card-support.md#nvidia-caveats) | Windows on an NVIDIA card |
 | `remote-view` | on or off: whether other devices on the network can view the machine through remoteman, a preview. A running machine is shared, or stops being shared, at once. Pairing a device is the app's. [Remote view](remote-view.md) | Windows |
 | `ssh` | on or off | Windows |
 | `vendor-id` | `retry`: a machine kept on Microsoft's vendor ID after starts without its GPU has its card maker's tried again at the next start. Some games will not start on Microsoft's. It counts from the next start. | Windows |
