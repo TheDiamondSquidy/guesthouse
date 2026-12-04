@@ -31,7 +31,9 @@ mod install;
 use install::{Sizes, Tools};
 mod pairing;
 mod share;
+mod shared_folder;
 mod start_over;
+mod tpm;
 
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
 pub const PID_FILE: &str = "machine.pid";
@@ -60,6 +62,8 @@ pub(crate) struct StartAsk<'a> {
     pub refresh_hz: Option<u16>,
     /// A Linux machine's way to the GPU (`guest_graphics::VALUES`).
     pub guest_graphics: Option<&'a str>,
+    /// The `guesthouse-share` binary for Windows shared folders.
+    pub share_program: Option<&'a str>,
 }
 
 /// What installing a guest needs that a request does not name.
@@ -85,6 +89,8 @@ pub struct Config {
     pub rmhost: Option<PathBuf>,
     /// The graphics process when a request names none (`GUESTHOUSE_PVG_HOST`).
     pub pvg_host: Option<PathBuf>,
+    /// The WebDAV shared-folder helper when a request names none (`GUESTHOUSE_SHARE`).
+    pub share: Option<PathBuf>,
     /// What installing a guest needs beyond the above.
     pub install: InstallConfig,
     /// The agent's code carries a Developer ID signature: it runs the programs of its own bundle
@@ -122,6 +128,7 @@ impl Config {
                 firmware_dir: programs.firmware_dir,
             },
             pvg_host: programs.pvg_host,
+            share: programs.share,
             signed,
             shutdown_timeout: millis("GUESTHOUSE_SHUTDOWN_TIMEOUT_MS", 60_000),
             second_press_after: SECOND_PRESS_AFTER,
@@ -227,12 +234,26 @@ impl Agent {
                 response.agent = self.shared.build.get().cloned();
                 return response.to_line();
             }
-            Op::Start { machine, qemu, rmhost, pvg_host, scale, refresh_hz, guest_graphics } => self.start(
+            Op::Start {
+                machine,
+                qemu,
+                rmhost,
+                pvg_host,
+                scale,
+                refresh_hz,
+                guest_graphics,
+                share_program,
+            } => self.start(
                 &machine,
                 requested(signed, qemu.as_deref()),
                 requested(signed, rmhost.as_deref()),
                 requested(signed, pvg_host.as_deref()),
-                StartAsk { scale, refresh_hz, guest_graphics: guest_graphics.as_deref() },
+                StartAsk {
+                    scale,
+                    refresh_hz,
+                    guest_graphics: guest_graphics.as_deref(),
+                    share_program: requested(signed, share_program.as_deref()),
+                },
             ),
             Op::Share { machine, on, pairing, pairing_seconds, rmhost } => self.share(
                 &machine,
@@ -257,6 +278,8 @@ impl Agent {
                 password,
                 remote_desktop,
                 ssh,
+                disk_folder,
+                lean,
             } => match self.install_start(
                 &name,
                 &guest,
@@ -272,6 +295,8 @@ impl Agent {
                         remote_desktop: remote_desktop.unwrap_or(false),
                         ssh: ssh.unwrap_or(false),
                     },
+                    disk_folder: disk_folder.as_deref().filter(|s| !s.trim().is_empty()).map(PathBuf::from),
+                    lean: lean.unwrap_or(false),
                     sizes: Sizes { cores, memory_mb, disk_gb },
                 },
             ) {
@@ -307,6 +332,7 @@ impl Agent {
                 password,
                 remote_desktop,
                 ssh,
+                lean,
             } => self.start_over(
                 &machine,
                 guest.as_deref(),
@@ -322,6 +348,8 @@ impl Agent {
                         remote_desktop: remote_desktop.unwrap_or(false),
                         ssh: ssh.unwrap_or(false),
                     },
+                    disk_folder: None,
+                    lean: lean.unwrap_or(false),
                     sizes: Sizes { cores, memory_mb, disk_gb },
                 },
             ),
@@ -397,11 +425,17 @@ impl Agent {
         pvg_host: Option<&str>,
         ask: StartAsk,
     ) -> Result<(), String> {
-        let StartAsk { scale, refresh_hz, guest_graphics } = ask;
+        let StartAsk { scale, refresh_hz, guest_graphics, share_program } = ask;
         let machine = store::find(&self.shared.config.machines, id)?;
         crate::snapshots::finish_going_back(&machine)?;
+        crate::auto_snapshot::before_start(
+            &self.shared.config.machines,
+            &machine,
+            crate::auto_snapshot::unix_now(),
+        );
         let mut launch = machine
             .launch
+            .clone()
             .ok_or("this machine has no firmware files in machine.json, so it cannot be started")?;
         if let Some(scale) = scale {
             if !launch::SCALES.contains(&scale) {
@@ -429,11 +463,12 @@ impl Agent {
         }
         let run = self.begin(id, Event::Start).map_err(|refused| refused.0)?;
         self.remember_rmhost(id, rmhost);
-        if let Err(reason) = self.spawn(id, run, &launch, qemu, pvg_host) {
+        if let Err(reason) = self.spawn(run, &machine, &mut launch, qemu, pvg_host, share_program) {
             let event = Event::StartRefused { reason: reason.clone() };
             self.apply(id, Some(run), event);
             return Err(reason);
         }
+        crate::auto_snapshot::remember_started(&machine);
         Ok(())
     }
 
@@ -542,12 +577,14 @@ impl Agent {
     /// thread waits for its socket and then starts QEMU, so the request does not wait for it.
     fn spawn(
         &self,
-        id: &str,
         run: u64,
-        launch: &Launch,
+        machine: &store::Machine,
+        launch: &mut Launch,
         qemu: Option<&str>,
         pvg_host: Option<&str>,
+        share_program: Option<&str>,
     ) -> Result<(), String> {
+        let id = machine.id.as_str();
         if let Some(problem) = launch.problem() {
             return Err(problem);
         }
@@ -559,6 +596,14 @@ impl Agent {
         };
         if !qemu.is_file() {
             return Err(format!("QEMU is not at {}", qemu.display()));
+        }
+        if launch.network.mode == crate::network::NetworkMode::Bridged && !crate::probe::qemu_has_vmnet(&qemu)
+        {
+            return Err("Bridged networking requires a QEMU built with vmnet support.".into());
+        }
+        self.resolve_shared_folder(id, machine, &qemu, share_program, launch)?;
+        if let Some(problem) = launch.problem() {
+            return Err(problem);
         }
         // A machine's sound card plays on the Mac when this QEMU was built to.
         // The person's switch can turn that off, which gives it the silent backend.
@@ -572,33 +617,86 @@ impl Agent {
                 qemu.display()
             );
         }
-        let launch = &Launch { sound, tso, ..launch.clone() };
+        let mut launch = Launch { sound, tso, ..launch.clone() };
+        if launch.secure_boot {
+            let mut dirs = Vec::new();
+            if let Some(qdir) = qemu.parent() {
+                if let Some(contents) = qdir.parent() {
+                    dirs.push(contents.join("Resources/qemu"));
+                }
+                dirs.push(qdir.to_path_buf());
+            }
+            if let Some(fw) = &self.shared.config.install.firmware_dir {
+                dirs.push(fw.clone());
+            }
+            launch.firmware_code = crate::security::find_secure_boot_firmware(
+                Path::new(&machine.folder),
+                &dirs,
+                self.shared.config.signed,
+            )
+            .ok_or_else(|| {
+                "Secure Boot is enabled, but edk2-aarch64-secure-code.fd was not found.".to_owned()
+            })?;
+        }
+        if launch.tpm_socket.is_some() {
+            let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
+            if crate::security::find_swtpm(exe.as_deref(), self.shared.config.signed).is_none() {
+                return Err(
+                    "Virtual TPM 2.0 is enabled, but swtpm was not found (install with: brew install swtpm)."
+                        .to_owned(),
+                );
+            }
+        }
         let host = match launch.graphics {
             Graphics::Qemu => None,
             Graphics::Guarded => Some(self.check_guarded(&qemu, pvg_host)?),
         };
-        let run_dir = &launch.run_dir;
-        store::make_run_folder_private(run_dir)
+        let run_dir = launch.run_dir.clone();
+        store::make_run_folder_private(&run_dir)
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
         for stale in [
             &launch.control_socket,
             &launch.input_socket,
             &launch.remote_socket,
             &launch.clipboard_socket,
+            &launch.guest_agent_socket,
             &run_dir.join(PID_FILE),
+            &run_dir.join(crate::security::TPM_PID_FILE),
+            &run_dir.join(crate::security::TPM_SOCKET),
         ] {
             let _ = fs::remove_file(stale);
         }
+        crate::throwaway::prepare_run(machine, &mut launch)?;
         let Some(host) = host else {
-            return self.spawn_qemu(id, run, launch, &qemu);
+            return self
+                .start_tpm(&launch)
+                .and_then(|()| {
+                    self.spawn_qemu(id, run, &launch, &qemu).inspect_err(|_| self.stop_tpm(&run_dir))
+                })
+                .inspect_err(|_| {
+                    crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, &run_dir, false);
+                });
         };
         let agent = self.clone();
-        let (id, launch) = (id.to_string(), launch.clone());
+        let (id, launch) = (id.to_string(), launch);
         thread::spawn(move || {
             let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
-                agent.spawn_qemu(&id, run, &launch, &qemu).inspect_err(|_| agent.stop_host(&id))
+                agent
+                    .start_tpm(&launch)
+                    .and_then(|()| {
+                        agent.spawn_qemu(&id, run, &launch, &qemu).inspect_err(|_| {
+                            agent.stop_tpm(&launch.run_dir);
+                        })
+                    })
+                    .inspect_err(|_| agent.stop_host(&id))
             });
             if let Err(reason) = started {
+                crate::throwaway::cleanup_after_stop(
+                    &agent.shared.config.machines,
+                    &id,
+                    &launch.run_dir,
+                    false,
+                );
                 agent.apply(&id, Some(run), Event::StartRefused { reason });
             }
         });
@@ -613,6 +711,7 @@ impl Agent {
         let mut command = Command::new(qemu);
         command
             .args(launch::qemu_args(launch))
+            .envs(launch::qemu_env(launch))
             .current_dir(run_dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|error| error.to_string())?)
@@ -647,9 +746,11 @@ impl Agent {
             Ok(status) => Event::Exited { clean: false, reason: failure_reason(run_dir, status) },
             Err(error) => Event::Exited { clean: false, reason: format!("cannot wait for QEMU: {error}") },
         };
-        self.apply(id, Some(run), event);
         self.share_stop(id);
         self.stop_host(id);
+        self.stop_tpm(run_dir);
+        crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
+        self.apply(id, Some(run), event);
     }
 
     /// Calls the machine running once QEMU answers on its control socket.
@@ -729,9 +830,13 @@ impl Agent {
         }
         let _ = fs::remove_file(pid_file);
         // The exit status of a process that is not our child is not ours to know.
-        self.apply(id, Some(run), Event::Exited { clean: true, reason: String::new() });
         self.share_stop(id);
         self.stop_host(id);
+        if let Some(run_dir) = pid_file.parent() {
+            self.stop_tpm(run_dir);
+            crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
+        }
+        self.apply(id, Some(run), Event::Exited { clean: true, reason: String::new() });
     }
 
     /// A start: applies it and opens a new run.

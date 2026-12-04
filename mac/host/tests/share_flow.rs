@@ -161,6 +161,7 @@ fn the_agent_shares_a_machine_with_a_viewer_and_stops_when_told() {
         firmware_code: file("c.fd"),
         firmware_vars: file("v.fd"),
         option_rom: None,
+        disk_folder: None,
         host_memory_mb: 16384,
         host_cores: 8,
     };
@@ -185,6 +186,7 @@ fn the_agent_shares_a_machine_with_a_viewer_and_stops_when_told() {
         qemu: Some(PathBuf::from(FAKE_QEMU)),
         rmhost: None,
         pvg_host: None,
+        share: None,
         install: Default::default(),
         signed: false,
         shutdown_timeout: Duration::from_secs(5),

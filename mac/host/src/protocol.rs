@@ -57,6 +57,9 @@ pub enum Op {
         /// Left out, what its `machine.json` says.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guest_graphics: Option<String>,
+        /// The guesthouse-share helper binary, for Windows shared folders.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share_program: Option<String>,
     },
     /// Asks the guest to power off.
     Shutdown { machine: String },
@@ -98,6 +101,12 @@ pub enum Op {
         /// Enable OpenSSH Server during setup.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ssh: Option<bool>,
+        /// Optional custom folder where the machine's main disk image should live.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk_folder: Option<String>,
+        /// Whether to build a Lean Windows install (debloat apps/policies during setup).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lean: Option<bool>,
     },
     /// What the person chose at a failure: `try_again`, `choose_installer` (with `path`) or
     /// `open_without_driver`.
@@ -143,6 +152,8 @@ pub enum Op {
         remote_desktop: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ssh: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lean: Option<bool>,
     },
     /// Closes an open pairing at once (rmhost's `pair close`); a device waiting is declined.
     PairClose { machine: String },
@@ -326,6 +337,7 @@ mod tests {
                 scale: None,
                 refresh_hz: None,
                 guest_graphics: None,
+                share_program: None,
             }
         );
         let start = parse_request(r#"{"v":1,"op":"start","machine":"win"}"#).unwrap();
@@ -339,6 +351,7 @@ mod tests {
                 scale: None,
                 refresh_hz: None,
                 guest_graphics: None,
+                share_program: None,
             }
         );
         assert_eq!(
@@ -367,6 +380,7 @@ mod tests {
                 scale: Some(2),
                 refresh_hz: Some(240),
                 guest_graphics: None,
+                share_program: None,
             },
         };
         let text = serde_json::to_string(&request).unwrap();
@@ -401,6 +415,7 @@ mod tests {
                 scale: None,
                 refresh_hz: None,
                 guest_graphics: None,
+                share_program: None,
             },
         };
         let text = serde_json::to_string(&request).unwrap();

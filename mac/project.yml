@@ -53,6 +53,24 @@ targets:
           - $(SRCROOT)/Launchd/com.ruxn.guesthouse.agent.plist
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/com.ruxn.guesthouse.agent.plist
+      - name: Copy guesthouse-share helper
+        script: |
+          mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          cp "$SRCROOT/build/guesthouse-share" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-share"
+          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-share"
+        inputFiles:
+          - $(SRCROOT)/build/guesthouse-share
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-share
+      - name: Copy guesthouse-vm CLI
+        script: |
+          mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          cp "$SRCROOT/build/guesthouse-vm" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vm"
+          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vm"
+        inputFiles:
+          - $(SRCROOT)/build/guesthouse-vm
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-vm
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ruxn.guesthouse
@@ -116,6 +134,11 @@ targets:
       - App/ScreenCursor.swift
       - App/ScreenSizing.swift
       - App/SnapshotText.swift
+      - App/SharedFolderText.swift
+      - App/Phase3Text.swift
+      - App/Phase4Text.swift
+      - App/Phase5Text.swift
+      - App/Phase6Text.swift
       - App/StartupPlan.swift
       - App/ProblemText.swift
       - App/LaunchdJob.swift

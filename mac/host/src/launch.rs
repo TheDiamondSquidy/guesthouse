@@ -50,6 +50,12 @@ pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
 /// guest with virtio-win's serial driver (`vioser`) as `\\.\Global\NAME`.
 pub const PORTS_DEVICE: &str = "virtio-serial-pci,id=ports";
 pub const CLIPBOARD_PORT: &str = crate::clipboard::PORT_NAME;
+pub const GUEST_AGENT_PORT: &str = crate::guest_channel::PORT_NAME;
+
+/// The firmware file (QEMU's `-fw_cfg`) a Linux guest reads its shared folder's 9p mount tag from.
+pub const SHARE_FILE: &str = "opt/com.ruxn.guesthouse/share";
+/// Mount tag used for `virtio-9p-pci` in Linux guests.
+pub const SHARE_MOUNT_TAG: &str = "guesthouse-share";
 
 /// The firmware file a Linux guest learns from that its processors run in x86's memory ordering:
 /// `1`, there only when they do. Only then may the guest turn off the ordering FEX makes for x86
@@ -132,6 +138,30 @@ pub struct InstallerBoot {
     pub command_line: String,
 }
 
+/// How a host folder is exposed to the guest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareWay {
+    /// Windows guest: WebDAV over QEMU user-mode `guestfwd=tcp:10.0.2.4:80-cmd:...`.
+    WebDav { program: PathBuf, key: String },
+    /// Linux guest: QEMU `virtio-9p-pci` + `-fsdev local`.
+    Virtio9p { mount_tag: String },
+}
+
+/// Shared folder configuration attached to a VM launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedFolder {
+    pub path: PathBuf,
+    pub read_only: bool,
+    pub way: ShareWay,
+}
+
+/// An extra NVMe disk image attached to a VM launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraDiskLaunch {
+    pub path: PathBuf,
+    pub read_only: bool,
+}
+
 /// Everything the command line is made of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -187,10 +217,24 @@ pub struct Launch {
     pub remote_socket: PathBuf,
     /// The clipboard's port of a Linux or Windows machine, as a socket the app's window connects to.
     pub clipboard_socket: PathBuf,
+    /// The guest agent's virtio-serial port of a Linux or Windows machine (`run_dir/agent.sock`).
+    pub guest_agent_socket: PathBuf,
     /// Guarded path: where QEMU's `pvg-fwd` finds the graphics process, and the socket that
     /// process is controlled and asked its `status` through.
     pub host_socket: PathBuf,
     pub host_control: PathBuf,
+    /// Shared folder exposed to the guest for this run, if configured.
+    pub shared_folder: Option<SharedFolder>,
+    /// Extra virtual NVMe disks attached after the main system disk.
+    pub extra_disks: Vec<ExtraDiskLaunch>,
+    /// Networking mode, port forwards, and optional custom MAC.
+    pub network: crate::network::NetworkSettings,
+    /// Persistent `swtpm` state directory inside the machine folder, when vTPM 2.0 is enabled.
+    pub tpm_state: Option<PathBuf>,
+    /// Unix socket for QEMU <-> `swtpm`, inside `run_dir`.
+    pub tpm_socket: Option<PathBuf>,
+    /// Whether to boot using Secure Boot firmware (`edk2-aarch64-secure-code.fd`).
+    pub secure_boot: bool,
 }
 
 /// Why a socket cannot live at one of `sockets`, if one is too long for a socket address.
@@ -206,9 +250,13 @@ impl Launch {
         let mut sockets = vec![&self.control_socket, &self.input_socket, &self.remote_socket];
         if has_clipboard_port(&self.kind) {
             sockets.push(&self.clipboard_socket);
+            sockets.push(&self.guest_agent_socket);
         }
         if self.graphics == Graphics::Guarded {
             sockets.extend([&self.host_socket, &self.host_control]);
+        }
+        if let Some(tpm_socket) = &self.tpm_socket {
+            sockets.push(tpm_socket);
         }
         let sockets: Vec<&Path> = sockets.into_iter().map(PathBuf::as_path).collect();
         if let Some(problem) = socket_problem(&sockets) {
@@ -217,6 +265,37 @@ impl Launch {
         if let Some(problem) = self.guest_graphics.as_deref().and_then(crate::guest_graphics::problem) {
             return Some(problem);
         }
+        if let Some(share) = &self.shared_folder {
+            if !share.path.is_dir() {
+                return Some(format!("the shared folder {} is not there", share.path.display()));
+            }
+            if let ShareWay::WebDav { program, key } = &share.way {
+                if self.network.mode != crate::network::NetworkMode::Nat {
+                    return Some("Windows shared folders require NAT networking.".into());
+                }
+                if !program.is_file() {
+                    return Some(format!("the share helper {} is not there", program.display()));
+                }
+                if !crate::share::is_valid_key(key) {
+                    return Some("the shared folder key is not valid".into());
+                }
+            }
+        }
+        if let Some(mac) = self.network.mac.as_deref().filter(|s| !s.is_empty())
+            && let Some(problem) = crate::network::mac_problem(mac)
+        {
+            return Some(problem);
+        }
+        if self.network.mode == crate::network::NetworkMode::Bridged {
+            match self.network.bridge_interface.as_deref().filter(|s| !s.is_empty()) {
+                None => return Some("bridged networking needs a host interface".into()),
+                Some(iface) => {
+                    if let Some(problem) = crate::network::interface_name_problem(iface) {
+                        return Some(problem);
+                    }
+                }
+            }
+        }
         for (what, file) in [
             ("disk image", &self.disk),
             ("firmware code", &self.firmware_code),
@@ -224,6 +303,11 @@ impl Launch {
         ] {
             if !file.exists() {
                 return Some(format!("the {what} {} is not there", file.display()));
+            }
+        }
+        for (idx, disk) in self.extra_disks.iter().enumerate() {
+            if !disk.path.is_file() {
+                return Some(format!("extra disk {} is not there: {}", idx + 1, disk.path.display()));
             }
         }
         None
@@ -257,11 +341,35 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     add(&["-qmp", &format!("unix:{},server,nowait", value(&launch.control_socket))]);
     // QEMU takes all after `file:` as the path, commas too.
     add(&["-serial", &format!("file:{}", path(&launch.run_dir.join("serial.log")))]);
-    // Every guest gets QEMU's user-mode NAT on virtio-net-pci (host loopback blocked).
-    // Linux has an inbox virtio-net driver; Windows installs WHQL-signed NetKVM at first logon,
-    // which also keeps Windows 11 OOBE offline so unattended local-account setup stays fast.
+    // Networking: user-mode NAT with host loopback disabled by default, vmnet bridged, or disabled.
     let linux = launch.kind == LINUX;
-    add(&["-netdev", NETWORK, "-device", NETWORK_DEVICE]);
+    let mut nic_device = NETWORK_DEVICE.to_string();
+    if let Some(mac) = launch.network.mac.as_deref().filter(|s| !s.is_empty()) {
+        nic_device += &format!(",mac={}", qemu_value(mac));
+    }
+    match launch.network.mode {
+        crate::network::NetworkMode::None => add(&["-nic", "none"]),
+        crate::network::NetworkMode::Nat => {
+            let mut net = NETWORK.to_string();
+            for fwd in &launch.network.forwards {
+                net += &format!(",hostfwd={}:127.0.0.1:{}-:{}", fwd.protocol.name(), fwd.host, fwd.guest);
+            }
+            if let Some(SharedFolder { way: ShareWay::WebDav { program, .. }, .. }) = &launch.shared_folder {
+                let quoted = guesthouse_basics::text::shell_quote(&program.to_string_lossy());
+                net += &format!(
+                    ",guestfwd=tcp:{}:80-cmd:{}",
+                    guesthouse_share_core::SHARE_ADDRESS,
+                    qemu_value(&quoted)
+                );
+            }
+            add(&["-netdev", &net, "-device", &nic_device]);
+        }
+        crate::network::NetworkMode::Bridged => {
+            let iface = launch.network.bridge_interface.as_deref().unwrap_or("");
+            let net = format!("vmnet-bridged,id=net,ifname={}", qemu_value(iface));
+            add(&["-netdev", &net, "-device", &nic_device]);
+        }
+    }
     // Windows keeps the clock in local time, Linux in UTC.
     add(&["-rtc", if linux { "base=utc" } else { "base=localtime" }]);
     if linux {
@@ -275,6 +383,9 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         // Only a value the guest takes: `problem` refuses the start for any other.
         if let Some(way) = launch.guest_graphics.as_deref().filter(|way| GUEST_GRAPHICS.contains(way)) {
             add(&["-fw_cfg", &format!("name={GUEST_GRAPHICS_FILE},string={way}")]);
+        }
+        if let Some(SharedFolder { way: ShareWay::Virtio9p { mount_tag }, .. }) = &launch.shared_folder {
+            add(&["-fw_cfg", &format!("name={SHARE_FILE},string={}", qemu_value(mount_tag))]);
         }
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
@@ -344,8 +455,59 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         let socket = value(&launch.clipboard_socket);
         add(&["-chardev", &format!("socket,id=clipboard,path={socket},server=on,wait=off")]);
         add(&["-device", &format!("virtserialport,chardev=clipboard,name={CLIPBOARD_PORT}")]);
+        let agent_socket = value(&launch.guest_agent_socket);
+        add(&["-chardev", &format!("socket,id=guestagent,path={agent_socket},server=on,wait=off")]);
+        add(&["-device", &format!("virtserialport,chardev=guestagent,name={GUEST_AGENT_PORT}")]);
+    }
+    if let Some(SharedFolder { path: share_path, read_only, way: ShareWay::Virtio9p { mount_tag } }) =
+        &launch.shared_folder
+    {
+        let mut fsdev = format!("local,id=share,path={},security_model=none", value(share_path));
+        if *read_only {
+            fsdev += ",readonly=on";
+        }
+        add(&["-fsdev", &fsdev]);
+        add(&["-device", &format!("virtio-9p-pci,fsdev=share,mount_tag={}", qemu_value(mount_tag))]);
+    }
+    for (idx, disk) in launch.extra_disks.iter().enumerate() {
+        let drive_id = format!("extra{}", idx + 1);
+        let mut drive = format!("if=none,id={drive_id},format=raw,file={},discard=unmap", value(&disk.path));
+        if disk.read_only {
+            drive += ",readonly=on";
+        }
+        add(&["-drive", &drive]);
+        add(&["-device", &format!("nvme,drive={drive_id},serial={drive_id}")]);
+    }
+    if let Some(tpm_socket) = &launch.tpm_socket {
+        let sock = value(tpm_socket);
+        add(&[
+            "-chardev",
+            &format!("socket,id=tpm,path={sock}"),
+            "-tpmdev",
+            "emulator,id=tpm0,chardev=tpm",
+            "-device",
+            "tpm-tis-device,tpmdev=tpm0",
+        ]);
     }
     args
+}
+
+/// Environment variables passed to the QEMU process for its `guestfwd` share helper.
+pub fn qemu_env(launch: &Launch) -> Vec<(&'static str, String)> {
+    let Some(SharedFolder { path, read_only, way: ShareWay::WebDav { key, .. } }) = &launch.shared_folder
+    else {
+        return Vec::new();
+    };
+    let access = if *read_only {
+        guesthouse_share_core::Access::ReadOnly
+    } else {
+        guesthouse_share_core::Access::ReadWrite
+    };
+    vec![
+        ("SHARE", path.display().to_string()),
+        ("SHARE_KEY", key.clone()),
+        ("SHARE_ACCESS", access.word().to_string()),
+    ]
 }
 
 /// Rewrites each `WxH@R` entry in `modes` to advertise `refresh_hz` (clamped to `1..=240`),

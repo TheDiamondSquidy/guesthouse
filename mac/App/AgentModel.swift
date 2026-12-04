@@ -105,13 +105,14 @@ final class AgentModel {
     /// machine's way to the GPU, `pvg` or `kosm`; nil tells the guest nothing.
     func start(
         _ machine: Machine, qemu: String, rmhost: String?, pvgHost: String?, scale: Int, refreshHz: Int,
-        guestGraphics: String?
+        guestGraphics: String?, shareProgram: String? = nil
     ) async -> String? {
         var request: [String: Any] = ["op": "start", "machine": machine.agentID, "scale": scale, "refresh_hz": refreshHz]
         if let guestGraphics { request["guest_graphics"] = guestGraphics }
         if !qemu.isEmpty { request["qemu"] = qemu }
         if let rmhost { request["rmhost"] = rmhost }
         if let pvgHost { request["pvg_host"] = pvgHost }
+        if let shareProgram, !shareProgram.isEmpty { request["share_program"] = shareProgram }
         return await ask(request).error
     }
 
@@ -142,7 +143,8 @@ final class AgentModel {
     func install(
         name: String, guest: String, file: String?, qemu: String?, pvgHost: String?,
         sizes: InstallSizes? = nil, account: String? = nil, password: String? = nil,
-        desktop: String? = nil, remoteDesktop: Bool = false, ssh: Bool = false
+        desktop: String? = nil, remoteDesktop: Bool = false, ssh: Bool = false,
+        diskFolder: String? = nil, lean: Bool = false
     ) async -> (id: String?, error: String?) {
         var request: [String: Any] = ["op": "install", "name": name, "guest": guest]
         if let desktop { request["desktop"] = desktop }
@@ -150,6 +152,8 @@ final class AgentModel {
         if let password { request["password"] = password }
         if remoteDesktop { request["remote_desktop"] = true }
         if ssh { request["ssh"] = true }
+        if lean { request["lean"] = true }
+        if let diskFolder, !diskFolder.isEmpty { request["disk_folder"] = diskFolder }
         if let sizes {
             request["cores"] = sizes.cores
             request["memory_mb"] = sizes.memoryGB * 1024
@@ -541,5 +545,14 @@ final class AgentModel {
             state: state,
             reason: object["reason"] as? String
         )
+    }
+
+    /// Disconnects and retires any idle agent job before an in-app self-update swaps the bundle.
+    func retireBeforeUpdate() async {
+        let pid = link?.peerPID ?? 0
+        link?.close()
+        link = nil
+        connected = false
+        _ = await AgentLauncher.retire(pid: pid)
     }
 }

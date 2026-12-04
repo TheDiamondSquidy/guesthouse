@@ -11,6 +11,7 @@ nonisolated struct NewMachineRequest: Encodable, Equatable {
     var firmwareCode = ""
     var firmwareVars = ""
     var optionROM = ""
+    var diskFolder = ""
     /// The Mac's own size, for the core's limits.
     var hostMemoryMB = Int(ProcessInfo.processInfo.physicalMemory / 1_048_576)
     var hostCores = ProcessInfo.processInfo.activeProcessorCount
@@ -21,11 +22,12 @@ nonisolated struct NewMachineRequest: Encodable, Equatable {
         case firmwareCode = "firmware_code"
         case firmwareVars = "firmware_vars"
         case optionROM = "option_rom"
+        case diskFolder = "disk_folder"
         case hostMemoryMB = "host_memory_mb"
         case hostCores = "host_cores"
     }
 
-    /// An option ROM that is left empty is not sent at all.
+    /// An option ROM or custom disk folder that is left empty is not sent at all.
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(name, forKey: .name)
@@ -35,6 +37,7 @@ nonisolated struct NewMachineRequest: Encodable, Equatable {
         try container.encode(firmwareCode, forKey: .firmwareCode)
         try container.encode(firmwareVars, forKey: .firmwareVars)
         if !optionROM.isEmpty { try container.encode(optionROM, forKey: .optionROM) }
+        if !diskFolder.isEmpty { try container.encode(diskFolder, forKey: .diskFolder) }
         try container.encode(hostMemoryMB, forKey: .hostMemoryMB)
         try container.encode(hostCores, forKey: .hostCores)
     }
@@ -91,6 +94,26 @@ nonisolated extension Core {
         guard let text = guesthouse_machine_set_start_with_pc(id, on) else { return "The core gave no answer." }
         defer { guesthouse_string_free(text) }
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
+    /// Sets the machine's shared folder and read-only mode (nil clears it); nil when it worked,
+    /// else why.
+    static func setSharedFolder(machine id: String, folder: String?, readOnly: Bool) -> String? {
+        guard let text = guesthouse_machine_set_shared_folder(id, folder, readOnly) else {
+            return "The core gave no answer."
+        }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
+    /// Checks whether `folder` can be safely shared with a guest; nil when allowed, else why.
+    static func sharedFolderProblem(folder: String) -> String? {
+        guard let text = guesthouse_share_folder_problem(folder) else {
+            return "The core gave no answer."
+        }
+        defer { guesthouse_string_free(text) }
+        let reply = try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8))
+        return reply?.problem ?? reply?.error
     }
 
     /// Sets the way the Linux machine in folder `id` reaches the GPU, `pvg` or `kosm`, in its
@@ -151,6 +174,7 @@ nonisolated extension Core {
     private struct Reply: Decodable {
         var id: String?
         var problems: [String]?
+        var problem: String?
         var error: String?
     }
 
