@@ -109,6 +109,13 @@ struct NvKmsKapiDevice {
 	 * rate. Without one, flips complete on a grid at the last rate seen, and the mode says that rate either way.
 	 */
 	u64 period_ns;
+	u32 refresh_hz; /* the module parameter's value when its rate was last taken */
+	/*
+	 * Adaptive sync, while the compositor has it on: a flip ends once the frame is out, but never sooner than one
+	 * frame time of the mode after the last one ended. flip_at_ns is when the newest flip's timer was set to end it.
+	 */
+	bool vrr_on;
+	u64 flip_at_ns, flip_end_ns;
 	bool viewer;
 	u32 viewer_ticks;
 	struct delayed_work rate_work;
@@ -135,7 +142,8 @@ struct NvKmsKapiSurface {
 };
 
 extern const struct NvKmsKapiCallbacks *callbacks;
-extern bool log_flips, follow_viewer;
+extern bool log_flips, follow_viewer, vrr;
+extern unsigned int refresh_hz;
 extern struct task_struct *waiters_thread;
 
 /* rm.c */
@@ -166,6 +174,7 @@ void held_done(struct work_struct *w);
 void rate_check(struct work_struct *w);
 
 /* device.c */
+u64 refresh_period_ns(unsigned int hz);
 struct NvKmsKapiDevice *allocateDevice(const struct NvKmsKapiAllocateDeviceParams *params);
 NvBool declareEventInterest(const struct NvKmsKapiDevice *d, const NvU32 mask);
 NvU32 enumerateGpus(void (*found)(const struct NvKmsKapiGpuInfo *info));
