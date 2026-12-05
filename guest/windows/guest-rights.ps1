@@ -1,7 +1,8 @@
 # Sent by the host through the agent at every start, and run by setup.ps1 from the disc as Windows
 # sets itself up, so a guest made before this has it from its next start. SYSTEM runs what is in
-# C:\gpupv, so only SYSTEM and administrators may change anything there. Everyone may read it, but
-# the token, which is for SYSTEM and administrators alone: a helper's start lets the account it runs
+# Guesthouse's folders, its programs in Program Files and what they keep in ProgramData, and in
+# C:\gpupv on a guest from before those, so only SYSTEM and administrators may change anything
+# there. Everyone may read them, but the token, which is for SYSTEM and administrators alone: a helper's start lets the account it runs
 # as read the token too. A script in the user's session writes only to a file made for it, given to
 # whoever signs in here, or to the account at the console by the host as it runs the script. The
 # tasks that run at each sign-in run for whoever signs in, not only for the account the install made.
@@ -54,8 +55,10 @@ function Test-Inherits($Rules, $Owner) {
 # Everything inside, one level at a time and into no link: a link is taken away, as is a second
 # name for a file, and anything else gets only what the folder gives it, with the folder's owner.
 # With -LinksOnly it only takes links and second names away, which goes first: Windows carries the
-# folder's new rules down to what is in it, and so to a file outside through a second name.
-function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly) {
+# folder's new rules down to what is in it, and so to a file outside through a second name. The
+# files it is told to leave keep their own rules, which were never the folder's: the token's, and
+# the copy a move writes before it renames it into place.
+function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly, [string]$Leave) {
     foreach ($item in @(Get-ChildItem -LiteralPath $Folder -Force)) {
         if (Test-Link $item) {
             Remove-Link $item
@@ -71,6 +74,7 @@ function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly) {
             if ($item.PSIsContainer) { Repair-Inside $item.FullName $Owner -LinksOnly }
             continue
         }
+        if ($Leave -and $item.FullName.StartsWith($Leave, [StringComparison]::OrdinalIgnoreCase)) { continue }
         try {
             $rules = Get-Acl -LiteralPath $item.FullName
             if (-not (Test-Inherits $rules $Owner)) {
@@ -121,8 +125,9 @@ function Set-GuestFolder([string]$Folder, [string]$Owner = 'S-1-5-32-544') {
     New-Item -ItemType Directory -Force -Path $Folder | Out-Null
     Repair-Inside $Folder $ownerSid -LinksOnly
     Set-FolderRules $Folder $ownerSid
-    Repair-Inside $Folder $ownerSid
-    Set-TokenRules (Join-Path $Folder 'token.txt') $ownerSid
+    $token = Join-Path $Folder 'token.txt'
+    Repair-Inside $Folder $ownerSid -Leave $token
+    Set-TokenRules $token $ownerSid
 }
 
 # A file a script in the user's session writes to, which SYSTEM makes, and which only the SID's
@@ -165,12 +170,18 @@ function Remove-AnswerFile([string]$File, [string]$SetupKey) {
     }
 }
 
-try { Set-GuestFolder 'C:\gpupv'; 'C:\gpupv: SYSTEM and administrators only' } catch { "C:\gpupv: $($_.Exception.Message)" }
+$program = Join-Path $env:ProgramFiles 'Guesthouse'
+$data = Join-Path $env:ProgramData 'Guesthouse'
+# Until a start has moved what was in it. Not made again here once it's gone.
+$old = 'C:\gpupv'
+foreach ($folder in @($program, $data) + @($old | Where-Object { Test-Path -LiteralPath $_ })) {
+    try { Set-GuestFolder $folder; "${folder}: SYSTEM and administrators only" } catch { "${folder}: $($_.Exception.Message)" }
+}
 try {
-    New-Item -ItemType Directory -Force -Path 'C:\gpupv\cap' | Out-Null
-    Grant-SessionFile 'C:\gpupv\cap\setmode.txt' $interactive
+    New-Item -ItemType Directory -Force -Path (Join-Path $data 'cap') | Out-Null
+    Grant-SessionFile (Join-Path $data 'cap\setmode.txt') $interactive
 } catch { "setmode.txt: $($_.Exception.Message)" }
-try { Grant-SessionFile 'C:\gpupv\cap\display.log' $interactive } catch { "display.log: $($_.Exception.Message)" }
+try { Grant-SessionFile (Join-Path $data 'cap\display.log') $interactive } catch { "display.log: $($_.Exception.Message)" }
 foreach ($name in 'gpupv-setmode', 'guesthouse-display') {
     try { Set-LogonTaskForEveryone $name } catch { "${name}: $($_.Exception.Message)" }
 }

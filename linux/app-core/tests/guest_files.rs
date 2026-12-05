@@ -5,9 +5,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-const SENT_TO_THE_GUEST: [&str; 40] = [
+const SENT_TO_THE_GUEST: [&str; 43] = [
     "SetupComplete.cmd",
-    "agent-update.ps1",
+    "agent-service.cs",
     "agent.ps1",
     "app-windows-start.ps1",
     "app-windows.cs",
@@ -25,6 +25,8 @@ const SENT_TO_THE_GUEST: [&str; 40] = [
     "files.ps1",
     "finish.ps1",
     "guest-rights.ps1",
+    "guest-tools.ps1",
+    "handover.ps1",
     "helper-stop.ps1",
     "idle-input.ps1",
     "idle.ps1",
@@ -42,6 +44,7 @@ const SENT_TO_THE_GUEST: [&str; 40] = [
     "setmode.ps1",
     "setup.ps1",
     "share-start.ps1",
+    "uninstall.ps1",
     "window-size-ask.ps1",
     "window-size-start.ps1",
     "window-size.ps1",
@@ -56,7 +59,7 @@ fn guest_file(name: &str) -> PathBuf {
 /// session has its start let that account read it first.
 #[test]
 fn each_helper_that_reads_the_token_is_let_read_it() {
-    let grant = "icacls C:\\gpupv\\token.txt /grant \"${user}:(R)\" | Out-Null";
+    let grant = "icacls C:\\ProgramData\\Guesthouse\\token.txt /grant \"${user}:(R)\" | Out-Null";
     for helper in ["clipboard", "files", "app-windows", "window-size"] {
         let start = fs::read_to_string(guest_file(&format!("{helper}-start.ps1"))).unwrap();
         let granted =
@@ -66,7 +69,10 @@ fn each_helper_that_reads_the_token_is_let_read_it() {
         assert!(fs::read_to_string(guest_file(&format!("{helper}.ps1"))).unwrap().contains("token.txt"));
     }
     let rights = fs::read_to_string(guest_file("guest-rights.ps1")).unwrap();
-    assert!(rights.contains("Set-TokenRules (Join-Path $Folder 'token.txt') $ownerSid"));
+    assert!(
+        rights.contains("$token = Join-Path $Folder 'token.txt'")
+            && rights.contains("Set-TokenRules $token $ownerSid")
+    );
 }
 
 #[test]
@@ -163,7 +169,7 @@ fn the_app_windows_helper_only_answers_the_host() {
     assert!(helper.contains("> UnauthenticatedMax"), "connections that have not sent the token are capped");
     assert!(helper.contains("if (first != token) return;"));
     let runner = fs::read_to_string(guest_file("app-windows.ps1")).unwrap();
-    assert!(runner.contains("Get-Content C:\\gpupv\\token.txt"));
+    assert!(runner.contains("Get-Content C:\\ProgramData\\Guesthouse\\token.txt"));
 }
 
 /// A helper's task runs conhost, and stopping the task leaves the PowerShell under it holding the
@@ -172,7 +178,9 @@ fn the_app_windows_helper_only_answers_the_host() {
 fn a_stopped_helper_leaves_no_powershell_and_one_that_cannot_listen_leaves() {
     let stop = fs::read_to_string(guest_file("helper-stop.ps1")).unwrap();
     assert!(stop.contains("Stop-ScheduledTask -TaskName \"gpupv-$helperName\""), "{stop}");
-    assert!(stop.contains("C:\\gpupv\\$helperName.ps1") && stop.contains("Stop-Process"), "{stop}");
+    let scripts =
+        "$scripts = \"C:\\Program Files\\Guesthouse\\$helperName.ps1\", \"C:\\gpupv\\$helperName.ps1\"";
+    assert!(stop.contains(scripts) && stop.contains("Stop-Process"), "{stop}");
     for helper in ["clipboard.ps1", "window-size.ps1"] {
         let text = fs::read_to_string(guest_file(helper)).unwrap();
         assert!(text.contains("try { $listener.Start() } catch { exit 1 }"), "{helper}");
@@ -190,8 +198,22 @@ fn a_stopped_helper_leaves_no_powershell_and_one_that_cannot_listen_leaves() {
     }
     for name in ["clipboard", "files", "window-size", "app-windows"] {
         let start = fs::read_to_string(guest_file(&format!("{name}-start.ps1"))).unwrap();
-        assert!(start.contains(&format!("-File C:\\gpupv\\{name}.ps1")), "the stop finds it by this: {name}");
+        assert!(
+            start.contains(&format!("-File \"C:\\Program Files\\Guesthouse\\{name}.ps1\"")),
+            "the stop finds it by this: {name}"
+        );
     }
+}
+
+/// A finished install runs the agent from its service, or from the task setup falls back to.
+#[test]
+fn the_install_check_looks_for_the_agents_service() {
+    let check = fs::read_to_string(guest_file("check.ps1")).unwrap();
+    assert!(check.contains(
+        "(Get-Service -Name 'GuesthouseAgent' -ea 0).StartType -ne 'Automatic' -and -not (Get-ScheduledTask gpupv-agent -ea 0)"
+    ));
+    let setup = fs::read_to_string(guest_file("setup.ps1")).unwrap();
+    assert!(setup.contains("Register-ScheduledTask -TaskName 'gpupv-agent'"), "the fallback");
 }
 
 #[test]
@@ -228,15 +250,15 @@ fn the_logon_tasks_run_for_whoever_signs_in() {
     let rights = fs::read_to_string(guest_file("guest-rights.ps1")).unwrap();
     assert!(!rights.contains("@USER@"), "the rights name no account");
     assert!(rights.contains("foreach ($name in 'gpupv-setmode', 'guesthouse-display')"));
-    assert!(rights.contains("Grant-SessionFile 'C:\\gpupv\\cap\\display.log' $interactive"));
+    assert!(rights.contains("Grant-SessionFile (Join-Path $data 'cap\\display.log') $interactive"));
     let take_over =
         fs::read_to_string(guest_file("../drivers/windows-display/setup/take-over-display.ps1")).unwrap();
     assert!(
-        take_over.contains("[string]$Log = 'C:\\gpupv\\cap\\display.log'"),
+        take_over.contains("[string]$Log = 'C:\\ProgramData\\Guesthouse\\cap\\display.log'"),
         "its log is the one made for it"
     );
     let report = fs::read_to_string(guest_file("report.ps1")).unwrap();
-    assert!(report.contains("'display.log' = 'C:\\gpupv\\cap\\display.log'"));
+    assert!(report.contains("'display.log' = 'C:\\ProgramData\\Guesthouse\\cap\\display.log'"));
     // Windows refuses a task changed with -Principal: it keeps the account beside the group.
     assert!(rights.contains("Set-ScheduledTask -InputObject $task -ErrorAction Stop"));
     assert!(!rights.contains("Set-ScheduledTask -TaskName"));
@@ -301,14 +323,19 @@ fn no_token_is_kept_in_the_folder() {
 /// A task in the user's session that starts PowerShell by itself gets a window from the default
 /// terminal, which is Windows Terminal on Windows 11, and Windows Terminal doesn't hide it for
 /// -WindowStyle Hidden: an empty PowerShell window stays open as long as the helper runs. Each one
-/// starts PowerShell in a console with no window instead. The agent runs as SYSTEM, with no desktop.
+/// starts PowerShell in a console with no window instead. The agent and the hand-over to its service
+/// run as SYSTEM, with no desktop.
 #[test]
 fn no_task_in_the_user_s_session_opens_a_window() {
     for name in SENT_TO_THE_GUEST.iter().filter(|name| name.ends_with(".ps1")) {
         let script = fs::read_to_string(guest_file(name)).unwrap();
         for line in script.lines().filter(|line| line.contains("New-ScheduledTaskAction")) {
-            if *name == "setup.ps1" {
+            if ["setup.ps1", "guest-tools.ps1"].contains(name) {
                 assert!(script.contains("-User 'SYSTEM'"), "{line}");
+                continue;
+            }
+            if *name == "handover.ps1" {
+                assert!(script.contains("Set-ScheduledTask -TaskName $oldTask -Action"), "{line}");
                 continue;
             }
             assert!(

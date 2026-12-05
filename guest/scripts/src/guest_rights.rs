@@ -1,5 +1,5 @@
-//! guest/windows/guest-rights.ps1, which keeps C:\gpupv for SYSTEM and administrators. Its folder
-//! functions run on a folder that stands in for C:\gpupv as a guest made before it has it: a folder
+//! guest/windows/guest-rights.ps1, which keeps Guesthouse's folders for SYSTEM and administrators. Its
+//! folder functions run on a folder that stands in for C:\gpupv as a guest made before it has it: a folder
 //! that takes "Authenticated Users may change" from above, as one made at the top of drive C does, with
 //! a file someone else gave rights on, a link out of it and a second name for a file outside it. The
 //! folder's owner in the test is the account the test runs as, as the test can't give it to the
@@ -135,6 +135,40 @@ fn the_token_keeps_its_rules_when_it_changes() {
     );
     assert_eq!(said.code, Some(0), "{said}");
     assert_eq!(said.lines(), ["protected True", "S-1-5-18 S-1-5-32-544"], "{said}");
+}
+
+/// The folder's repair puts every file under the folder's rules but the token, whose own rules come
+/// after it, so the token never has the folder's for a moment, and the copy of it a move cut short
+/// left. Windows' rules are stood in.
+#[test]
+fn the_repair_leaves_the_token_to_its_own_rules() {
+    let Some(shell) = shell() else { return };
+    let scratch = Scratch::new();
+    let root = scratch.path("folder");
+    std::fs::create_dir_all(&root).unwrap();
+    for name in ["token.txt", "token.txt.new", "agent.ps1"] {
+        std::fs::write(root.join(name), name).unwrap();
+    }
+    let said = run_with(
+        shell,
+        &["Repair-Inside"],
+        &format!(
+            "function Test-Link {{ $false }}
+            function Test-Inherits {{ $false }}
+            function Get-Acl {{
+                $rules = [pscustomobject]@{{}}
+                foreach ($name in 'SetOwner', 'GetAccessRules', 'RemoveAccessRuleSpecific', 'SetAccessRuleProtection') {{
+                    $rules | Add-Member -MemberType ScriptMethod -Name $name -Value {{ }}
+                }}
+                $rules
+            }}
+            function Set-Acl {{ param($LiteralPath, $AclObject) \"rules of $(Split-Path -Leaf $LiteralPath)\" }}
+            $root = {root}
+            Repair-Inside $root 'owner' -Leave (Join-Path $root 'token.txt')",
+            root = quote(&root)
+        ),
+    );
+    assert_eq!(said.lines(), ["rules of agent.ps1"], "{said}");
 }
 
 /// A session script's file: the SID's accounts may read and write it, and not take it away.

@@ -1,15 +1,32 @@
 # Runs PowerShell sent by the host, on the agent's own serial port, and through QEMU's user network,
 # where the gateway of that network is the only address it talks to. Each request has to carry this
 # machine's token. A guest runs it with what is set here. A test runs it on its own loopback, with a
-# token file, a display key and a port of its own.
+# token file, a display key and a port of its own, and with -AnyMachine. The guest's service runs it
+# with -RestartOnChange: it then ends, between requests, once this file has changed, and the service
+# starts the new one.
 param(
-    [string]$TokenFile = 'C:\gpupv\token.txt',
+    [string]$TokenFile = 'C:\ProgramData\Guesthouse\token.txt',
     [string]$HostAddress = '10.0.2.2',
     [string]$ListenAddress = '0.0.0.0',
     [int]$Port = 8765,
     [string]$VideoKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Video',
-    [string]$PortPath = '\\.\Global\com.ruxn.guesthouse.agent'
+    [string]$PortPath = '\\.\Global\com.ruxn.guesthouse.agent',
+    [switch]$RestartOnChange,
+    [switch]$AnyMachine
 )
+# Every VM of Guesthouse's has the virtio serial controller the agent's port is on, and a PC that also
+# starts this Windows has none, so the agent listens only once Windows' list of devices has shown it
+# the controller, however it was started. The list is read a few times, as one read can fail. The
+# service starts an agent that ended again, and the tasks start one at the next boot.
+if (-not $AnyMachine) {
+    $controller = $null
+    for ($try = 0; $try -lt 5 -and -not $controller; $try++) {
+        if ($try) { Start-Sleep -Seconds 2 }
+        $controller = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+            Where-Object { $_.InstanceId -match '^PCI\\VEN_1AF4&DEV_10[04]3&' }
+    }
+    if (-not $controller) { exit 3 }
+}
 # How long a connection has to send its whole first line. Connections wait for theirs side by side, so
 # one that is slow to send, or sends nothing, holds up no other.
 $lineMilliseconds = 10000
@@ -26,7 +43,9 @@ function Name-Display {
         ForEach-Object { Set-ItemProperty $_ DriverDesc 'Microsoft Basic Display Adapter (RDPUDD Chained DD)' }
 }
 Name-Display $VideoKey
-$token = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
+$token = "$(Get-Content -LiteralPath $TokenFile -Raw -ErrorAction SilentlyContinue)".Trim()
+# Without its token it could only refuse every request, yet would look up to a hand-over.
+if (-not $token) { exit 2 }
 $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Parse($ListenAddress), $Port)
 $listener.Start()
 
@@ -381,6 +400,14 @@ function Serve-PortLine($Line) {
     }
 }
 
+# What this file was when the agent started, and when it next looks.
+function Get-Stamp {
+    $file = Get-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue
+    if ($file) { "$($file.LastWriteTimeUtc.Ticks) $($file.Length)" }
+}
+$stamp = if ($RestartOnChange -and $PSCommandPath) { Get-Stamp }
+$stampNextLook = [DateTime]::MinValue
+
 $waiting = [System.Collections.ArrayList]::new()
 while ($true) {
     $busy = $false
@@ -423,6 +450,16 @@ while ($true) {
         } elseif ([DateTime]::UtcNow -gt $one.By) {
             $waiting.Remove($one)
             try { $one.Client.Close() } catch {}
+        }
+    }
+    # Between requests: no line is waiting on the network, and the port's host has no hello to ask on.
+    if ($stamp -and -not $busy -and $waiting.Count -eq 0 -and $null -eq $portState.Hello -and [DateTime]::UtcNow -ge $stampNextLook) {
+        $stampNextLook = [DateTime]::UtcNow.AddSeconds(1)
+        $now = Get-Stamp
+        if ($now -and $now -ne $stamp) {
+            try { $listener.Stop() } catch {}
+            if ($null -ne $agentPort) { $agentPort.Close() }
+            exit 0
         }
     }
     if (-not $busy) { Start-Sleep -Milliseconds 10 }

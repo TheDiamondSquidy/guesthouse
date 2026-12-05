@@ -9,9 +9,12 @@ if (-not (bcdedit /enum '{current}' | Select-String 'highestmode\s+Yes')) { $mis
 $names = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Video' -ea 0 |
     ForEach-Object { (Get-ItemProperty (Join-Path $_.PSPath '0000') -ea 0).DriverDesc }
 if (-not ($names -match 'RDPUDD Chained DD|Guesthouse Display')) { $missing += 'the display name Vulkan needs' }
-foreach ($task in 'gpupv-agent', 'gpupv-setmode') {
-    if (-not (Get-ScheduledTask $task -ea 0)) { $missing += "the task $task" }
+# The agent's service, or the task setup gives the agent when the service couldn't be made, which a
+# start then hands over.
+if ((Get-Service -Name 'GuesthouseAgent' -ea 0).StartType -ne 'Automatic' -and -not (Get-ScheduledTask gpupv-agent -ea 0)) {
+    $missing += "the agent's service"
 }
+if (-not (Get-ScheduledTask gpupv-setmode -ea 0)) { $missing += 'the task gpupv-setmode' }
 # The group is found by its number, as its name is in Windows' own language: Administratoren,
 # Administratorzy. A failed lookup says why, so a report has the cause in it.
 $administrators = 'S-1-5-32-544'
@@ -22,7 +25,7 @@ try {
 } catch {
     $missing += "$user as an administrator ($($_.Exception.Message))"
 }
-foreach ($path in 'C:\gpupv\cap', 'C:\gpupv\setmode.ps1') {
+foreach ($path in 'C:\ProgramData\Guesthouse\cap', 'C:\Program Files\Guesthouse\setmode.ps1') {
     if (-not (Test-Path $path)) { $missing += $path }
 }
 if ($missing) { $missing -join ', ' } else { 'all there' }
