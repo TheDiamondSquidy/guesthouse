@@ -79,32 +79,70 @@ public partial class AppWindows
     // Windows fits every window into the other monitor for that moment and puts them back about, not exactly: Word came back 1 px
     // taller than the work area and became an overflow cell that hid the others, until the screen grew for it (measured). So
     // the size each window had before is noted, and given back to a window Windows left at another size. Parking does the place.
+    // One still owed its size from the change before keeps that one: two changes can follow each other within half a second.
     void NoteSizes()
     {
         foreach (Cell c in cells.Values)
         {
-            c.AwayW = c.AwayH = 0;
-            if (c.Popup || !c.Active || c.Iconic || IsZoomed(c.Src)) continue;
-            c.AwayW = c.Win.R - c.Win.L; c.AwayH = c.Win.B - c.Win.T;
+            if (c.AwayW > 0 || c.Popup || !c.Active || c.Iconic || IsZoomed(c.Src)) continue;
+            c.AwayW = c.Win.R - c.Win.L; c.AwayH = c.Win.B - c.Win.T; c.AwayUntil = long.MaxValue;
         }
     }
 
+    // The size is given back without waiting for the window, which takes it when its program next looks (350 ms later, measured
+    // with Notepad). Until it has it, or PutBackMs is over, the size Windows left it at is not taken as its own (ReadState).
+    const long PutBackMs = 1500;
+    const int PutBackStepMs = 100;
+
     void PutSizesBack()
     {
+        long now = Now();
         foreach (Cell c in cells.Values)
         {
-            if (c.AwayW <= 0 || c.AwayH <= 0 || !IsWindow(c.Src) || IsIconic(c.Src) || IsZoomed(c.Src) || IsHungAppWindow(c.Src)) continue;
+            if (c.AwayW <= 0) continue;
             RECT w;
-            if (GetWindowRect(c.Src, out w) && (w.R - w.L != c.AwayW || w.B - w.T != c.AwayH))
-                SetWindowPos(c.Src, IntPtr.Zero, 0, 0, c.AwayW, c.AwayH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-            c.AwayW = c.AwayH = 0;
+            bool owed = !c.Popup && IsWindow(c.Src) && !IsIconic(c.Src) && !IsZoomed(c.Src) && !IsHungAppWindow(c.Src)
+                && GetWindowRect(c.Src, out w) && (w.R - w.L != c.AwayW || w.B - w.T != c.AwayH);
+            if (!owed) { c.AwayW = c.AwayH = 0; continue; }
+            SetWindowPos(c.Src, IntPtr.Zero, 0, 0, c.AwayW, c.AwayH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            c.AwayUntil = now + PutBackMs;
         }
+    }
+
+    // Windows sizes windows at a change of mode on their own monitor as well, with no moment on another. One that reaches
+    // past the new screen is cut to the work area less a pixel on each side, and a window as wide as the host's monitor
+    // always does, by its invisible borders (measured: 2560x1440 was 2548x1433 after a second program closed and the screen
+    // shrank; other times it was given a size it had had before). Windows has done so before WM_DISPLAYCHANGE is here, and
+    // a pass can run before the message (16 ms before, measured). So whoever first sees a screen of another size, the
+    // message or a pass, gives the sizes last read back, before any is read again. The work area counts as the screen
+    // here: it is what Windows fits the windows into, and the taskbar can settle after the change of mode.
+    int seenW, seenH;                           // the screen's size and its work area when the windows' sizes were last looked after
+    RECT seenWork;
+
+    void KeepSizes()
+    {
+        bool first = seenW == 0;
+        if (!NewScreen() || first) return;
+        NoteSizes();
+        PutSizesBack();
+    }
+
+    // Whether the screen or its work area is another than at the last call.
+    bool NewScreen()
+    {
+        int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+        RECT wa;
+        if (!SystemParametersInfo(SPI_GETWORKAREA, 0, out wa, 0)) wa = seenWork;
+        if (w == seenW && h == seenH && wa.L == seenWork.L && wa.T == seenWork.T && wa.R == seenWork.R && wa.B == seenWork.B) return false;
+        seenW = w; seenH = h; seenWork = wa;
+        return true;
     }
 
     // Windows shows on the windows' monitor again, at whatever it is now: the overlay, the scale and every cell follow it.
     // Windows moved windows onto the other monitor meanwhile; parking puts each back under its cell.
     void Back()
     {
+        NewScreen();
         PutSizesBack();
         FitToScreen();
         KeepScale();
@@ -325,6 +363,10 @@ public partial class AppWindows
     // The smallest screen, within the host's floor and ceiling, that holds every window at its own size with none overflowing,
     // packed as the helper packs them after a change of mode (every cell placed again, in order). The height is the floor's, or
     // the tallest window's; the width grows from the floor in steps of 16 until all fit. Null until the host has said its floor.
+    // The taskbar's strip is on top of that, so that the room left for windows is a monitor's worth: a window the host sized
+    // to its monitor (maximized there, or tiled) then fits as it is. With the taskbar inside the floor, a window as tall as
+    // the monitor cost a new screen 48 px taller and one back after (measured with a tile), and Windows gives a window back
+    // about its size after a new screen, not exactly.
     string NeedJson()
     {
         if (floorW <= 0 || floorH <= 0) return null;
@@ -333,9 +375,9 @@ public partial class AppWindows
         foreach (Cell c in cells.Values)
         {
             if (!c.Active || c.Popup || c.Iconic) continue;
-            // A maximized or screen-sized window takes the screen it is given, and the floor is a monitor's worth:
-            // counting it would make the screen grow to the ceiling and stay there.
-            if ((IsZoomed(c.Src) && !c.HeldZoomed) || CoversScreen(c)) continue;
+            // A maximized window, and one that follows the screen's size, takes the screen it is given, and the floor is a
+            // monitor's worth: counting it would make the screen grow to the ceiling and stay there.
+            if ((IsZoomed(c.Src) && !c.HeldZoomed) || FollowsScreen(c, Now())) continue;
             if (c.SrcW - c.InL - c.InR <= 0 || c.SrcH - c.InT - c.InB <= 0) continue;
             order.Add(c);
         }
@@ -349,12 +391,31 @@ public partial class AppWindows
             tallest = Math.Max(tallest, h); widest = Math.Max(widest, w);
         }
         int maxW = ceilW > 0 ? ceilW : 7680, maxH = ceilH > 0 ? ceilH : 4320;
-        int needH = Math.Min(Math.Max(floorH, tallest + taskbarH), maxH);
-        int needW = Math.Min(Math.Max(floorW, widest + taskbarW), maxW);
+        int needH = Math.Min(Math.Max(floorH, tallest) + taskbarH, maxH);
+        int needW = Math.Min(Math.Max(floorW, widest) + taskbarW, maxW);
         while (needW < maxW && !PacksInto(sizes, needW - taskbarW, needH - taskbarH)) needW = Math.Min(maxW, needW + 16);
         // Even sizes, rounded up: rounded down, a window of an odd height one short of the screen got a screen 1 px short of it,
         // and stayed an overflow cell over the others with the need already met (measured: Word 1261 high, 6128x1308).
         return "{\"w\":" + I((needW + 1) & ~1) + ",\"h\":" + I((needH + 1) & ~1) + "}";
+    }
+
+    const long FollowWatchMs = 10000;           // a new screen is there within 2 s of the need, and a window that follows it soon after
+
+    // Whether a window is as large as the screen because it follows the screen, as a game in borderless full screen does, and
+    // not because it was sized so. The host sizes a window to its monitor when it is maximized there with no panel in the way,
+    // and in a guest whose taskbar hides itself that is the whole screen. Such a window has a title bar and keeps its size.
+    // Left out of the need, the need is met without it and the next program never gets room beside it (measured before the
+    // taskbar's strip was added to the need: a program started then was never seen). Counted, the screen grows to hold the
+    // next window beside it. One with a title bar that covers the screen again after the screen grew has followed it after
+    // all, and is left out from then on (measured with a test window: one step up, one back, then still).
+    bool FollowsScreen(Cell c, long now)
+    {
+        if (!CoversScreen(c)) return false;
+        if (c.Follows || (c.Style & WS_CAPTION) != WS_CAPTION) return true;
+        int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+        if (c.CoverW == 0 || now - c.CoverAt > FollowWatchMs) { c.CoverW = w; c.CoverH = h; c.CoverAt = now; }
+        else if (w > c.CoverW || h > c.CoverH) c.Follows = true;
+        return c.Follows;
     }
 
     string DisplayLine()
