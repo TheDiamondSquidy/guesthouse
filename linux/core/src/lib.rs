@@ -38,5 +38,8 @@ pub use gpu_addresses::{ALLOCATION_ALIGN, AddressUse, GPU_RANGES, GpuAddresses, 
 pub use guest_ranges::{GUEST_RANGE_GRAIN, GuestRanges};
 pub use handles::HandleCounter;
 pub use pending::Waiting;
-pub use session::{Answer, HeldReply, ReplyTicket, Session, TableSizes, VideoUse};
+pub use session::{
+    Answer, HeldReply, OPEN_FLAG_WINDOW_MAPS, ReplyTicket, Session, TableSizes, VideoUse,
+    WINDOW_RESTORED_EVENT, WindowEvent,
+};
 pub use timing::{HeldFor, Stage, Timings};

@@ -187,6 +187,44 @@ impl GuestMemory for SharedMemory {
         Ok(self.window as u64 + self.offset_of(address, length)? as u64)
     }
 
+    fn overlay_window(
+        &mut self,
+        address: u64,
+        length: u64,
+        file: std::os::fd::BorrowedFd<'_>,
+    ) -> io::Result<()> {
+        let at =
+            self.host_address(address, length).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let flags = libc::MAP_SHARED | libc::MAP_FIXED;
+        let protection = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: the range is inside this process's mapping of the window, checked above, and is
+        // replaced by the file's pages; nothing here keeps a reference into it.
+        check(unsafe {
+            libc::mmap(at as *mut libc::c_void, length as usize, protection, flags, file.as_raw_fd(), 0)
+        })
+        .map(|_| ())
+    }
+
+    fn restore_window(&mut self, address: u64, length: u64) -> io::Result<()> {
+        let offset =
+            self.offset_of(address, length).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let flags = libc::MAP_SHARED | libc::MAP_FIXED;
+        let protection = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: the range is inside this process's mapping of the window, checked above, and gets
+        // the window file's own pages at the same offset, as the whole window was mapped.
+        check(unsafe {
+            libc::mmap(
+                self.window.add(offset).cast(),
+                length as usize,
+                protection,
+                flags,
+                self.window_file.as_raw_fd(),
+                offset as i64,
+            )
+        })
+        .map(|_| ())
+    }
+
     fn map_pages(&mut self, pages: &[u64]) -> io::Result<PagesView> {
         let fd = self.ram.as_raw_fd();
         // A page past the file's end would fault the first touch of it, so it's refused here.

@@ -19,6 +19,8 @@ mod sync;
 #[cfg(test)]
 mod tests;
 mod waiting;
+mod window_lock;
+pub use window_lock::{OPEN_FLAG_WINDOW_MAPS, WINDOW_RESTORED_EVENT, WindowEvent};
 
 use crate::config::Config;
 use crate::deferred::Deferred;
@@ -255,6 +257,8 @@ pub struct Session<B, M> {
     pub(crate) pending: Vec<Pending>,
     pub(crate) pending_spare: Vec<Pending>,
     pub(crate) notices: Vec<Notice>,
+    /// Window ranges video memory holds, and what QEMU must do to them. See `window_lock`.
+    pub(crate) window: window_lock::WindowLocks,
     /// While a message is handled for [`Session::handle_message_reply_first`]: doorbells wait in
     /// `rings_after_reply` until the reply has gone.
     pub(crate) reply_first: bool,
@@ -344,6 +348,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             pending: Vec::new(),
             pending_spare: Vec::new(),
             notices: Vec::new(),
+            window: window_lock::WindowLocks::default(),
             reply_first: false,
             rings_after_reply: Vec::new(),
         }

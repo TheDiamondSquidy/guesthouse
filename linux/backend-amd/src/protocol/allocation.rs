@@ -52,6 +52,14 @@ const HEAP_TYPES: usize = 0x20;
 // type picks a memory domain here.
 /// Each heap type is a number below this.
 const HEAP_TYPE_LIMIT: u8 = 0xA;
+/// The heap types the guest's driver asks for in turn, by what each holds. Their order is the one
+/// of the GPU heaps in AMD's open PAL, one up, and fits what the driver asks for: [2, 1, 3] for a
+/// surface, [3, 3] for an upload buffer, [4, 3] for a readback buffer (seen in GravityMark). The
+/// first three the CPU reaches write-combined on a PC, through the BAR or uncached system memory;
+/// only the cacheable system memory is read back by the CPU at its own speed.
+const HEAP_LOCAL_VIDEO: u8 = 1;
+const HEAP_INVISIBLE_VIDEO: u8 = 2;
+const HEAP_WRITE_COMBINED_SYSTEM: u8 = 3;
 const SIZE_64: usize = 0x68;
 const SURFACE_COUNT: usize = 0x88;
 /// The guest's [`index_xor_sum`] over the claimed size. Zero means the guest sent none.
@@ -245,6 +253,7 @@ pub fn shape(data: &[u8]) -> AllocationShape {
             surface: None,
             gpu_cached: false,
             kind: MemoryKind::PLAIN,
+            cpu_in_video: false,
         };
     };
     let grain = u64::from(allocation.alignment).max(PAGE);
@@ -269,7 +278,21 @@ pub fn shape(data: &[u8]) -> AllocationShape {
         gpu_cached: true,
         // The swizzle mode, so the allocation path can tile the host buffer to match.
         kind: first.map_or(MemoryKind::PLAIN, |surface| MemoryKind(surface.swizzle_mode)),
+        // The guest's CPU writes it write-combined and doesn't read it back at speed, as on a PC,
+        // so a CPU lock can leave it in video memory, which the card reads quicker than guest
+        // pages. Cacheable system memory, and any heap not known here, moves to guest pages.
+        cpu_in_video: matches!(
+            allocation.heap_types.first(),
+            Some(&(HEAP_LOCAL_VIDEO | HEAP_INVISIBLE_VIDEO | HEAP_WRITE_COMBINED_SYSTEM))
+        ),
     }
+}
+
+/// [`shape`] for a card: an APU's video memory is system RAM with no BAR to lay into the window.
+pub fn shape_on(data: &[u8], is_apu: bool) -> AllocationShape {
+    let mut shape = shape(data);
+    shape.cpu_in_video &= !is_apu;
+    shape
 }
 
 #[cfg(test)]
@@ -402,6 +425,20 @@ mod tests {
     fn the_wide_size_is_used_when_the_flag_says() {
         let data = Builder { size: 0x2_0000_0000, wide_size: true, ..Builder::default() }.build();
         assert_eq!(parse(&data).unwrap().size, 0x2_0000_0000);
+    }
+
+    #[test]
+    fn what_the_cpu_writes_combined_stays_in_video_for_it_but_not_on_an_apu() {
+        let with = |heap_types: Vec<u8>| Builder { heap_types, ..Builder::default() }.build();
+        for heaps in [vec![1, 1, 3, 3, 0], vec![2, 1, 3, 0, 0], vec![3, 3, 0, 0, 0]] {
+            assert!(shape(&with(heaps.clone())).cpu_in_video, "{heaps:?}");
+            assert!(shape_on(&with(heaps.clone()), false).cpu_in_video);
+            assert!(!shape_on(&with(heaps), true).cpu_in_video);
+        }
+        assert!(!shape(&with(vec![4, 3, 0, 0, 0])).cpu_in_video, "a readback buffer");
+        assert!(!shape(&with(vec![9])).cpu_in_video, "a heap not known here");
+        assert!(!shape(&with(vec![])).cpu_in_video);
+        assert!(!shape(&[0; 4]).cpu_in_video, "data the kernel would refuse");
     }
 
     #[test]

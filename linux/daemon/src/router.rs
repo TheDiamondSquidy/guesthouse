@@ -1,7 +1,9 @@
 //! From frames to the session and back.
 
 use guesthouse_backend::{Backend, GuestMemory};
-use guesthouse_core::{Answer, ReplyTicket, Session, Stage, Waiting};
+use guesthouse_core::{
+    Answer, OPEN_FLAG_WINDOW_MAPS, ReplyTicket, Session, Stage, WINDOW_RESTORED_EVENT, Waiting,
+};
 use guesthouse_messages::{Status, strip_extended_header};
 use guesthouse_transport::{Frame, FrameHeader, FrameKind, MAX_OUTGOING_PAYLOAD, Truncated, split_ranges};
 use std::io;
@@ -32,6 +34,17 @@ impl Channel {
 /// Where frames for the guest go.
 pub trait FrameSink {
     fn send(&mut self, channel: Channel, header: FrameHeader, payload: &[u8]) -> io::Result<()>;
+
+    /// A frame with a file passed alongside it, for the core's `window_lock`.
+    fn send_with_file(
+        &mut self,
+        _channel: Channel,
+        _header: FrameHeader,
+        _payload: &[u8],
+        _file: std::os::fd::BorrowedFd<'_>,
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// Runs frames through a session, with buffers that last between messages.
@@ -64,8 +77,18 @@ impl<B: Backend, M: GuestMemory> Router<B, M> {
         sink: &mut impl FrameSink,
     ) -> Result<(), RouterError> {
         let header = frame.header;
+        if header.kind == FrameKind::Other(WINDOW_RESTORED_EVENT) {
+            match frame.payload.first_chunk::<8>() {
+                Some(address) => self.session.window_restored(u64::from_le_bytes(*address)),
+                None => log::warn!("{channel:?}: a window restore's answer with no address"),
+            }
+            return Ok(());
+        }
         if header.kind.is_lifecycle_event() {
             log::info!("{channel:?}: {:?}", header.kind);
+            if header.kind == FrameKind::ChannelOpened && header.flags.0 & OPEN_FLAG_WINDOW_MAPS != 0 {
+                self.session.qemu_knows_window_maps();
+            }
             if header.kind == FrameKind::Reset {
                 self.session.guest_reset();
                 self.session.guest_restarted();
@@ -82,15 +105,17 @@ impl<B: Backend, M: GuestMemory> Router<B, M> {
         let ticket = wants_reply.then_some(ticket);
         let answer =
             self.session.handle_message_reply_first(strip_extended_header(message), ticket, &mut self.reply);
-        // A handler's notices go out before its reply, the order the guest has always seen.
-        let sent = self.send_waiting(sink).and_then(|()| {
-            if wants_reply && answer == Answer::Now {
-                self.limit_reply();
-                let completion = FrameHeader::completion(header.transaction, self.reply.len());
-                sink.send(channel, completion, &self.reply)?;
-            }
-            Ok(())
-        });
+        // A handler's notices go out before its reply, the order the guest has always seen. So do
+        // window events, on the reply's own channel, which QEMU handles in order.
+        let sent =
+            self.send_window_events(channel, sink).and_then(|()| self.send_waiting(sink)).and_then(|()| {
+                if wants_reply && answer == Answer::Now {
+                    self.limit_reply();
+                    let completion = FrameHeader::completion(header.transaction, self.reply.len());
+                    sink.send(channel, completion, &self.reply)?;
+                }
+                Ok(())
+            });
         // Rung whether or not the reply could be written, as the work was taken.
         self.session.ring_after_reply();
         sent?;
@@ -111,8 +136,30 @@ impl<B: Backend, M: GuestMemory> Router<B, M> {
     /// Checks what is waiting on fences, and says how soon to look again.
     pub fn poll(&mut self, now: Instant, sink: &mut impl FrameSink) -> io::Result<Waiting> {
         let waiting = self.session.poll(now);
+        // Only restores come from a poll, as frees wait there for the GPU. QEMU answers each, and
+        // the range waits for that, so any channel will do.
+        self.send_window_events(Channel::Vgpu, sink)?;
         self.send_waiting(sink)?;
         Ok(waiting)
+    }
+
+    fn send_window_events(&mut self, channel: Channel, sink: &mut impl FrameSink) -> io::Result<()> {
+        use guesthouse_transport::FrameFlags;
+        use std::os::fd::AsFd;
+        for event in self.session.take_window_events() {
+            let payload = event.payload();
+            let header = FrameHeader {
+                payload_len: payload.len() as u32,
+                kind: FrameKind::Other(event.event()),
+                flags: FrameFlags(0),
+                transaction: 0,
+            };
+            match event.file() {
+                Some(file) => sink.send_with_file(channel, header, &payload, file.as_fd())?,
+                None => sink.send(channel, header, &payload)?,
+            }
+        }
+        Ok(())
     }
 
     /// Sends what the session has ready that no message asked for just now.

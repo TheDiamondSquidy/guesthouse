@@ -47,6 +47,7 @@ fn standard_shape(record: &StandardRecord) -> AllocationShape {
         }),
         gpu_cached: false,
         kind: MemoryKind::PLAIN,
+        cpu_in_video: false,
     }
 }
 
@@ -227,6 +228,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 allocation.memory = Some(memory);
                 allocation.size = size;
                 allocation.spilled = spilled;
+                allocation.in_video_for_cpu = !spilled && self.stays_in_video(shape.cpu_in_video);
             }
             log::debug!(
                 "allocation {handle:#x} in process {owner:#x}: {:#x} bytes, guest backed {guest_backed}, primary {}",
@@ -239,7 +241,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             // the guest's kernel would otherwise look for a display adapter behind each one, and a
             // render-only adapter has none.
             let primary = if self.display_driver_seen { 0 } else { entry.flags & PRIMARY };
-            let flags = primary | CACHED_FOR_CPU;
+            // Video memory laid into the window is reached through the card's BAR, which only a
+            // write-combined guest mapping makes quick: see `window_lock`.
+            let cached = if allocation.in_video_for_cpu { 0 } else { CACHED_FOR_CPU };
+            let flags = primary | cached;
             CreateAllocationAnswer::set_entry(index, handle, entry.private_size, flags, allocation.size, out);
             if let Some(surface) = shape.surface {
                 let fields = [
@@ -330,6 +335,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 mappings: allocation.mappings,
                 view: allocation.view,
                 shared: allocation.guest_address.map(|address| (address, allocation.size)),
+                in_video_for_cpu: allocation.in_video_for_cpu,
             };
             self.defer(DeferredAction::FreeAllocation(freed));
         }
@@ -453,6 +459,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             return Ok(());
         }
         let size = allocation.size;
+        if allocation.in_video_for_cpu {
+            return self.lock_in_vram(handle, memory, size, out);
+        }
         let preserve = self.work_started > 0 && !allocation.mappings.is_empty();
         if preserve && !self.first_locks_waited.remove(&handle) && self.wait_for_first_lock(handle, message) {
             return Ok(());
