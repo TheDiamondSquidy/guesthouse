@@ -4,6 +4,7 @@
 
 mod collect;
 mod console_certificate;
+mod curl;
 mod folder;
 mod pipe;
 mod scm;
@@ -22,7 +23,7 @@ use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
 use guesthouse_host_windows::settings::{BootSettings, PrepareSettings};
 use guesthouse_host_windows::windows::network as host_network;
-use guesthouse_host_windows::windows::{self as host_work, boot, prepare};
+use guesthouse_host_windows::windows::{self as host_work, boot, drive_setup, prepare};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,39 @@ pub struct HostWork {
 impl Work for HostWork {
     fn prepare(&self, settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String> {
         prepare::prepare(settings, sink)
+    }
+
+    fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
+        guesthouse_host_windows::windows::partition_disk::host_drives()
+    }
+
+    fn net(&self) -> Option<&dyn crate::fetch::Net> {
+        Some(&curl::Curl)
+    }
+
+    fn drive_check(
+        &self,
+        source: &guesthouse_control::DriveSource,
+    ) -> Result<guesthouse_host_windows::drive_setup::check::Found, String> {
+        let choice = drive_setup::Choice { drive: source.drive, partitions: source.partitions.clone() };
+        drive_setup::check(&choice)
+    }
+
+    fn drive_setup(
+        &self,
+        source: &guesthouse_control::DriveSource,
+        disk: &Path,
+        remove: bool,
+        card: &guesthouse_host_windows::settings::GpuChoice,
+        sink: &dyn Sink,
+    ) -> Result<(), String> {
+        let choice = drive_setup::Choice { drive: source.drive, partitions: source.partitions.clone() };
+        let card = guesthouse_host_windows::windows::chosen_card(card)?;
+        drive_setup::arm(&choice, disk, remove, card.as_ref(), sink)
+    }
+
+    fn kept_drive_manifest(&self, disk: &Path) -> Option<String> {
+        std::fs::read_to_string(drive_setup::kept_manifest(disk)).ok()
     }
 
     fn boot(

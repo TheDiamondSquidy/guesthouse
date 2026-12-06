@@ -22,6 +22,8 @@ fn requests_are_tagged_by_what_they_ask() {
         network: true,
         shares: Vec::new(),
         desktop: Some(Desktop::Plasma),
+        drive: None,
+        distro: None,
     };
     let value = serde_json::to_value(Request::Create { machine: new }).unwrap();
     assert_eq!(value["machine"]["card"], json!({"card": "named", "name": "NVIDIA GeForce RTX 5090"}));
@@ -31,6 +33,13 @@ fn requests_are_tagged_by_what_they_ask() {
         "processors": 4, "size_gb": 128, "card": {"card": "default"}}))
     .unwrap();
     assert_eq!(older.desktop, None);
+    assert_eq!(older.distro, None);
+    // A fetched distribution: no image, the distribution named.
+    let fetched: NewMachine = serde_json::from_value(json!({"name": "a", "memory_mb": 8192, "processors": 4,
+        "size_gb": 64, "card": {"card": "default"}, "distro": "arch", "desktop": "sway"}))
+    .unwrap();
+    assert_eq!((fetched.distro, fetched.desktop), (Some(Distro::Arch), Some(Desktop::Sway)));
+    assert!(fetched.image.as_os_str().is_empty());
     let older: Request = serde_json::from_value(json!({"ask": "change", "name": "win", "settings": {
         "memory_mb": 16384, "processors": 8, "card": {"card": "none"}, "nvapi_wrapper": true
     }}))
@@ -422,4 +431,47 @@ fn a_machine_that_needs_an_owner_is_listed_so_and_assigned_by_name_and_account()
         serde_json::to_value(&assign).unwrap(),
         json!({"ask": "assign", "name": "win", "owner": "S-1-5-21-1-2-3-1001"})
     );
+}
+
+#[test]
+fn a_drive_check_is_asked_for_by_its_partitions_and_answered_in_a_line() {
+    let ask = Request::DriveCheck { source: DriveSource { drive: 1, partitions: vec![1, 2] } };
+    assert_eq!(
+        serde_json::to_value(&ask).unwrap(),
+        json!({"ask": "drive_check", "source": {"drive": 1, "partitions": [1, 2]}})
+    );
+    // An app that leaves out `remove` asks to set up.
+    let setup: Request = serde_json::from_value(json!({"ask": "drive_setup", "name": "arch"})).unwrap();
+    assert_eq!(setup, Request::DriveSetup { name: "arch".into(), remove: false });
+    let check = DriveCheck {
+        system: "Arch Linux".into(),
+        family: "arch".into(),
+        loader: "systemd-boot".into(),
+        file_system: "ext4".into(),
+        support: Support::Supported,
+        reason: String::new(),
+    };
+    assert_eq!(check.line(), "Arch Linux, systemd-boot, ext4: Guesthouse can set it up");
+    let answer = serde_json::to_value(Answer::DriveCheck { check: check.clone() }).unwrap();
+    assert_eq!(answer["check"]["support"], json!("supported"));
+    let luks = DriveCheck {
+        file_system: "LUKS".into(),
+        support: Support::NotSupported,
+        reason: "Its system is encrypted, which Guesthouse can't set up yet.".into(),
+        ..check.clone()
+    };
+    assert_eq!(
+        luks.line(),
+        "Arch Linux, systemd-boot, LUKS: Guesthouse can't set it up. Its system is encrypted, which Guesthouse can't set up yet."
+    );
+    let nothing = DriveCheck {
+        system: String::new(),
+        family: "other".into(),
+        loader: String::new(),
+        file_system: String::new(),
+        support: Support::Unknown,
+        reason: String::new(),
+    };
+    assert_eq!(nothing.line(), "Nothing known: Guesthouse doesn't know whether it can set it up");
+    assert_eq!(nothing.badge(), "Not known");
 }

@@ -30,6 +30,14 @@ usage: guesthouse-hcs-boot COMMAND [OPTIONS]
                            machine, gives it the card, and prints what the guest says on COM1
                            until it stops. Ctrl+C asks the guest to shut down, and a second
                            Ctrl+C stops it at once. Needs an elevated prompt.
+  drive-boot --drive N --partitions A,B --state-folder DIR
+                           Boots a Linux machine from partitions A and B of the host's drive N
+                           (Windows' numbers, as Get-Partition shows them), which Windows mustn't
+                           have mounted, with no card and no network, as a disk made around them;
+                           the drive's other partitions stay the host's. Prints COM1. Its firmware
+                           settings are kept in DIR. Needs an elevated prompt. --console SID
+                           (again for more) lets that account open its console, whose pipe it
+                           prints; --no-network leaves its network card out.
 
 options:
   --name NAME              The machine's name in HCS (guesthouse-windows).
@@ -50,7 +58,9 @@ options:
   --size-gb N              prepare: the disk's largest size (128).
   --edition NAME           prepare: the edition in the image (Pro if it has it, else its first).
   --user NAME              prepare: the guest's administrator (guesthouse). Its password goes in a file
-                           beside the disk.";
+                           beside the disk.
+  --desktop WORD           prepare: a Linux guest's desktop: gnome, plasma, sway or hyprland.
+  --ssh-port N             boot: an installed Linux guest's SSH on 127.0.0.1:N, through its socket.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
@@ -71,6 +81,14 @@ pub struct Options {
     pub size_gb: u64,
     pub edition: String,
     pub user: String,
+    /// prepare: a Linux guest's desktop, by its word (gnome, plasma, sway, hyprland).
+    pub desktop: Option<guesthouse_host_windows::machine::Desktop>,
+    pub ssh_port: Option<u16>,
+    pub drive: Option<u32>,
+    pub partitions: Vec<u32>,
+    pub state_folder: Option<PathBuf>,
+    /// Accounts, by SID, that may open a drive-boot machine's console.
+    pub console: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +97,7 @@ pub enum Command {
     Document,
     Prepare,
     Boot,
+    DriveBoot,
 }
 
 impl Default for Options {
@@ -101,12 +120,18 @@ impl Default for Options {
             size_gb: 128,
             edition: String::new(),
             user: "guesthouse".into(),
+            desktop: None,
+            ssh_port: None,
+            drive: None,
+            partitions: Vec::new(),
+            state_folder: None,
+            console: Vec::new(),
         }
     }
 }
 
 impl Options {
-    fn gpu_choice(&self) -> GpuChoice {
+    pub fn gpu_choice(&self) -> GpuChoice {
         match (&self.gpu, self.no_gpu) {
             (_, true) => GpuChoice::None,
             (Some(text), false) => GpuChoice::Matching(text.clone()),
@@ -122,8 +147,7 @@ impl Options {
             edition: self.edition.clone(),
             size_gb: self.size_gb,
             gpu: self.gpu_choice(),
-            // A Linux guest's desktop is the service's to ask for; this tool makes plain machines.
-            desktop: None,
+            desktop: self.desktop,
         }
     }
 
@@ -149,9 +173,11 @@ impl Options {
             shares: Vec::new(),
             bridge: None,
             // The loopback's port for SSH is the service's, as it keeps each machine's.
-            ssh_port: None,
+            ssh_port: self.ssh_port,
             // A machine booted by hand keeps its guest's rules as they are.
             host_addresses: None,
+            // drive-boot runs apart, with its own settings.
+            drive: None,
         }
     }
 }
@@ -163,6 +189,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
         Some("document") => Command::Document,
         Some("prepare") => Command::Prepare,
         Some("boot") => Command::Boot,
+        Some("drive-boot") => Command::DriveBoot,
         Some(other) => return Err(format!("{other} is not a command")),
         None => return Err("no command".into()),
     };
@@ -179,6 +206,10 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
             "--size-gb" => options.size_gb = number(&flag, &value()?)?,
             "--edition" => options.edition = value()?,
             "--user" => options.user = value()?,
+            "--desktop" => options.desktop = Some(desktop(&value()?)?),
+            "--ssh-port" => {
+                options.ssh_port = Some(value()?.parse().map_err(|_| "--ssh-port takes a port number")?)
+            }
             "--no-gpu" => options.no_gpu = true,
             "--no-network" => options.network = false,
             "--no-tpm" => options.tpm = false,
@@ -186,10 +217,22 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
             "--no-jail" => options.jail = false,
             "--for-minutes" => options.for_minutes = Some(number(&flag, &value()?)?),
             "--until-report" => options.until_report = true,
+            "--drive" => options.drive = Some(number(&flag, &value()?)?),
+            "--partitions" => {
+                options.partitions =
+                    value()?.split(',').map(|part| number(&flag, part)).collect::<Result<_, _>>()?
+            }
+            "--state-folder" => options.state_folder = Some(PathBuf::from(value()?)),
+            "--console" => options.console.push(value()?),
             _ => return Err(format!("{flag} is not an option")),
         }
     }
-    let needs_disk = command != Command::Gpus;
+    if command == Command::DriveBoot
+        && (options.drive.is_none() || options.partitions.is_empty() || options.state_folder.is_none())
+    {
+        return Err("drive-boot needs --drive, --partitions and --state-folder".into());
+    }
+    let needs_disk = !matches!(command, Command::Gpus | Command::DriveBoot);
     if needs_disk && options.disk.is_none() {
         return Err("--disk is needed".into());
     }
@@ -236,12 +279,30 @@ fn run(_options: &Options) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// A desktop by the word the guest's scripts take.
+fn desktop(word: &str) -> Result<guesthouse_host_windows::machine::Desktop, String> {
+    use guesthouse_host_windows::machine::Desktop;
+    [Desktop::Gnome, Desktop::Plasma, Desktop::Sway, Desktop::Hyprland]
+        .into_iter()
+        .find(|desktop| desktop.word() == word)
+        .ok_or_else(|| format!("--desktop takes gnome, plasma, sway or hyprland, not {word}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn parsed(text: &str) -> Result<Options, String> {
         parse(text.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn drive_boot_takes_a_drive_and_its_partitions() {
+        let options =
+            parsed("drive-boot --drive 1 --partitions 1,2 --state-folder C:/s --name arch").unwrap();
+        assert_eq!(options.command, Command::DriveBoot);
+        assert_eq!((options.drive, options.partitions.clone()), (Some(1), vec![1, 2]));
+        assert!(parsed("drive-boot --drive 1 --state-folder C:/s").is_err());
     }
 
     #[test]

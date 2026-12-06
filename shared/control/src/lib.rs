@@ -12,12 +12,14 @@
 //! tested anywhere.
 
 pub mod client;
+pub mod drive_setup;
 pub mod events;
 pub mod protocol;
 pub mod report;
 pub mod screen;
 pub mod updates;
 
+pub use drive_setup::{DriveCheck, DriveSetupPlan, Support};
 pub use events::{Event, State};
 pub use guesthouse_remote_view_core::share::ShareInfo;
 
@@ -44,6 +46,32 @@ pub enum Request {
     Create { machine: NewMachine },
     /// Boots a machine. The answer comes once it's begun; `Watch` follows it.
     Start { name: String },
+    /// This PC's own GPT drives and their partitions, for a machine started from some of them.
+    /// Answered with `Drives`, to administrators only.
+    Drives,
+    /// What the system on `source`'s partitions is and whether Guesthouse can set it up, read from
+    /// its EFI partition and its file systems' first blocks. Answered with `DriveCheck`, to
+    /// administrators only; refused while a machine started from them runs. A service from before
+    /// this answers it with `protocol::NOT_A_REQUEST`.
+    DriveCheck { source: DriveSource },
+    /// What `DriveSetup` would change in the system machine `name` starts from, answered with
+    /// `DriveSetupPlan`. Administrators only.
+    DriveSetupPlan {
+        name: String,
+        #[serde(default)]
+        remove: bool,
+    },
+    /// Readies machine `name`, which starts from a drive and is off, to set up the system on its
+    /// partitions at its next start (or with `remove`, to take Guesthouse's changes back out): a
+    /// small disk with a copy of the system's boot files and the setup's, which that start boots
+    /// from; the EFI partition is only read. That start runs the setup as root and turns the machine
+    /// off; the service then reads how it went and takes the disk away.
+    /// Answered with `Done`. Administrators only.
+    DriveSetup {
+        name: String,
+        #[serde(default)]
+        remove: bool,
+    },
     /// Asks a running machine's guest to shut down. Asked again, the machine is stopped at once.
     Stop { name: String },
     /// Stops a running machine at once, as pulling its power would, with no shutdown in the guest.
@@ -168,7 +196,9 @@ pub struct MachineSettings {
 pub struct NewMachine {
     /// Letters, digits, - and _. It names the machine's folder and its VM.
     pub name: String,
-    /// A Windows ISO, or its install.wim or install.esd, or an Ubuntu Server ISO.
+    /// A Windows ISO, or its install.wim or install.esd, or an Ubuntu or Fedora installer ISO. Empty
+    /// with `distro` set: the service fetches that distribution's own image.
+    #[serde(default)]
     pub image: PathBuf,
     pub memory_mb: u64,
     pub processors: u32,
@@ -197,6 +227,71 @@ pub struct NewMachine {
     /// An Ubuntu guest's desktop, or none for a server. An older app sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<Desktop>,
+    /// Started from some of this PC's own partitions, with no disk of its own and no image: the
+    /// system installed on them boots as the guest. Only an administrator may make one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveSource>,
+    /// A Linux the service fetches and checks itself, in place of an image of the user's. An older
+    /// app sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distro: Option<Distro>,
+}
+
+/// A Linux distribution the service fetches, checks against the distribution's signed checksums,
+/// and installs with no questions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Distro {
+    Ubuntu,
+    Fedora,
+    Debian,
+    Arch,
+}
+
+impl Distro {
+    pub const ALL: [Distro; 4] = [Distro::Ubuntu, Distro::Fedora, Distro::Debian, Distro::Arch];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Distro::Ubuntu => "Ubuntu",
+            Distro::Fedora => "Fedora",
+            Distro::Debian => "Debian",
+            Distro::Arch => "Arch Linux",
+        }
+    }
+}
+
+/// Some of the partitions of one of this PC's drives, by Windows' numbers for them, which a Linux
+/// machine starts from in place of a disk of its own. The drive's other partitions stay this PC's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveSource {
+    pub drive: u32,
+    pub partitions: Vec<u32>,
+}
+
+/// One of this PC's GPT drives, as `Drives` lists them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDrive {
+    pub number: u32,
+    pub name: String,
+    pub size: u64,
+    pub partitions: Vec<HostPartition>,
+    /// Whether Windows runs from it: none of its partitions can be given to a machine, as its EFI
+    /// partition is the one this PC boots from.
+    #[serde(default)]
+    pub windows: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPartition {
+    pub number: u32,
+    pub size: u64,
+    /// What its GPT type says it is, in words: "EFI system", "Linux root", "Windows data" and so on.
+    pub kind: String,
+    /// Its GPT name, which may be empty.
+    pub name: String,
+    /// Where Windows has it mounted. A mounted partition can't be given to a machine.
+    pub mounted: Vec<String>,
 }
 
 /// How a machine's network card reaches the network.
@@ -406,6 +501,18 @@ pub enum Answer {
     },
     /// Done as asked.
     Ok,
+    /// This PC's drives, for `Drives`.
+    Drives {
+        drives: Vec<HostDrive>,
+    },
+    /// What `DriveCheck` found.
+    DriveCheck {
+        check: DriveCheck,
+    },
+    /// What `DriveSetupPlan` would change.
+    DriveSetupPlan {
+        plan: DriveSetupPlan,
+    },
     /// Not done, and why, in words for the person.
     Refused {
         reason: String,
@@ -502,6 +609,9 @@ pub struct Machine {
     /// service's own any more. It can't be started, snapshotted or moved until it's put right.
     #[serde(default)]
     pub problem: Option<String>,
+    /// The partitions it starts from, for a machine with no disk of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveSource>,
     /// Its snapshots, oldest first.
     #[serde(default)]
     pub snapshots: Vec<SnapshotInfo>,
@@ -557,6 +667,9 @@ pub enum System {
 pub enum Desktop {
     Gnome,
     Plasma,
+    /// Sway, the wlroots compositor.
+    Sway,
+    Hyprland,
 }
 
 /// A card that can be shared with a guest.

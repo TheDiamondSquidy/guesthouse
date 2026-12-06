@@ -54,7 +54,29 @@ static void ghkms_crtc_flush(struct drm_crtc *crtc, ghkms_atomic *state)
 	drm_crtc_vblank_atomic_flush(crtc, state);
 }
 
+/*
+ * While a viewer's window has asked for a mode, that one alone, listed or not: KWin sets a mode it
+ * saved for this screen even when it isn't offered (seen: 3200x2400@120, saved for another virtual
+ * screen, while the window asked for 2587x1590), and takes the offered one only once its own is
+ * refused. CVT's timings put the refresh a hertz either side of the one asked for.
+ */
+static enum drm_mode_status ghkms_crtc_mode_valid(struct drm_crtc *crtc,
+						  const struct drm_display_mode *mode)
+{
+	struct ghkms_device *gh = to_ghkms(crtc->dev);
+	enum drm_mode_status status = MODE_OK;
+
+	mutex_lock(&gh->lock);
+	if (gh->mode_asked &&
+	    (mode->hdisplay != gh->mode_width || mode->vdisplay != gh->mode_height ||
+	     abs(drm_mode_vrefresh(mode) - (int)gh->mode_refresh) > 1))
+		status = MODE_BAD;
+	mutex_unlock(&gh->lock);
+	return status;
+}
+
 static const struct drm_crtc_helper_funcs ghkms_crtc_helpers = {
+	.mode_valid = ghkms_crtc_mode_valid,
 	.atomic_enable = drm_crtc_vblank_atomic_enable,
 	.atomic_disable = drm_crtc_vblank_atomic_disable,
 	.atomic_flush = ghkms_crtc_flush,
@@ -132,6 +154,57 @@ static const struct drm_plane_funcs ghkms_cursor_funcs = {
  * Without a viewer, the preferred size first, then the usual ones.
  */
 
+/*
+ * Its EDID: an identity of its own, "GHS" "Guesthouse", so a compositor keeps this screen's settings
+ * apart from every other screen with no EDID (seen: KWin gave it the 3200x2400@120 it had saved for
+ * a remote desktop's virtual screen). Only identity: no size, so no scale is guessed from it, and its
+ * one timing isn't offered, as the modes are the window's. Unchanging, so the screen stays the same
+ * screen whatever size the window is.
+ */
+static u8 ghkms_edid[EDID_LENGTH] = {
+	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+	0x1d, 0x13,		/* "GHS" */
+	0x01, 0x00,		/* product 1 */
+	0x01, 0x00, 0x00, 0x00,	/* serial 1 */
+	0x01, 0x24,		/* week 1 of 2026 */
+	0x01, 0x04,		/* EDID 1.4 */
+	0xa0,			/* digital, 8 bits a colour */
+	0x00, 0x00,		/* no size */
+	0x78,			/* gamma 2.2 */
+	0x06,			/* sRGB, the first timing preferred */
+	0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54,	/* sRGB's primaries */
+	0x00, 0x00, 0x00,
+	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+	/* 1920x1080@60, with no size */
+	0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x1e,
+	/* its name */
+	0x00, 0x00, 0x00, 0xfc, 0x00,
+	'G', 'u', 'e', 's', 't', 'h', 'o', 'u', 's', 'e', 0x0a, 0x20, 0x20,
+	/* two unused descriptors */
+	0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00,			/* no extensions */
+	0x00,			/* checksum, set at the first probe */
+};
+
+static void ghkms_set_edid(struct drm_connector *connector)
+{
+	const struct drm_edid *edid;
+	u8 sum = 0;
+	int i;
+
+	for (i = 0; i < EDID_LENGTH - 1; i++)
+		sum += ghkms_edid[i];
+	ghkms_edid[EDID_LENGTH - 1] = (u8)(0x100 - sum);
+	edid = drm_edid_alloc(ghkms_edid, sizeof(ghkms_edid));
+	drm_edid_connector_update(connector, edid);
+	drm_edid_free(edid);
+}
+
 static int ghkms_get_modes(struct drm_connector *connector)
 {
 	struct ghkms_device *gh = to_ghkms(connector->dev);
@@ -139,6 +212,8 @@ static int ghkms_get_modes(struct drm_connector *connector)
 	u32 width, height, refresh;
 	bool asked;
 	int count = 0;
+
+	ghkms_set_edid(connector);
 
 	mutex_lock(&gh->lock);
 	width = gh->mode_width;
@@ -251,6 +326,8 @@ int ghkms_kms_init(struct ghkms_device *gh)
 	if (ret)
 		return ret;
 	drm_connector_helper_add(&gh->connector, &ghkms_connector_helpers);
+	/* The core gives a virtual connector no EDID property; ghkms has an EDID (ghkms_set_edid). */
+	drm_connector_attach_edid_property(&gh->connector);
 	ret = ghkms_hotplug_mode_update(drm, &gh->connector);
 	if (ret)
 		return ret;

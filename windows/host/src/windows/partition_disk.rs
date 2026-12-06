@@ -1,0 +1,367 @@
+//! A guest's disk made from some of a host drive's partitions, so a guest can start the system
+//! installed on them while the host keeps the drive's other partitions, as Hyper-V passes through
+//! only whole disks. The partitions are locked for the run; Guesthouse's iSCSI target serves the
+//! disk made around them (`guesthouse_drive_layout`) on 127.0.0.1 only, to Windows' initiator
+//! only (the connection's owner is its service's process, or the kernel), with a CHAP secret made
+//! for the run; Windows' own initiator logs in, so the disk becomes one
+//! Windows has; it's set offline, and only then does it show its partitions, so the host never
+//! finds anything on it to mount. HCS passes that disk through. All of it goes when this is dropped.
+
+use guesthouse_drive_layout::{DeviceError, Layout, LayoutDevice, PartIo, Partition};
+use guesthouse_hcs::iscsi::{self, SYSTEM_PROCESS};
+use guesthouse_hcs::partitions::{self, Drive, Locked};
+use guesthouse_iscsi_target::{BlockDevice, BlockError, Chap, Config, Ended};
+use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/// The start of every target's name; the machine's name ends it.
+const TARGET_PREFIX: &str = "iqn.2026-12.com.ruxn.guesthouse:";
+const CHAP_USER: &str = "guesthouse";
+/// Windows takes a CHAP secret of 12 to 16 bytes without IPsec.
+const SECRET_CHARACTERS: usize = 16;
+/// How long Windows may take to show the disk once logged in.
+const DISK_WAIT: Duration = Duration::from_secs(20);
+
+/// Which partitions of which drive, by Windows' numbers for them.
+pub use crate::settings::DriveChoice as Choice;
+
+/// The most drives looked at for `host_drives`.
+const MOST_DRIVES: u32 = 32;
+
+/// What a partition's GPT type says it is, in words.
+pub fn kind(type_guid: &[u8; 16]) -> &'static str {
+    // The first four bytes as a GPT stores them (little-endian), which tell the common types apart.
+    match u32::from_le_bytes([type_guid[0], type_guid[1], type_guid[2], type_guid[3]]) {
+        0xC12A_7328 => "EFI system",
+        0x4F68_BCE3 => "Linux root",
+        0x0FC6_3DAF => "Linux data",
+        0x933A_C7E1 => "Linux home",
+        0x0657_FD6D => "Linux swap",
+        0xBC13_C2FF => "Linux boot",
+        0xEBD0_A0A2 => "Windows data",
+        0xE3C9_E316 => "Microsoft reserved",
+        0xDE94_BBA4 => "Windows recovery",
+        _ => "Other",
+    }
+}
+
+/// This host's GPT drives and their partitions, for the app to choose from.
+pub fn host_drives() -> Vec<guesthouse_control::HostDrive> {
+    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+    let system =
+        format!("{}{}", system.trim_end_matches(std::path::MAIN_SEPARATOR), std::path::MAIN_SEPARATOR);
+    let mut drives: Vec<guesthouse_control::HostDrive> = (0..MOST_DRIVES)
+        .filter_map(|number| partitions::drive(number).ok())
+        .map(|drive| guesthouse_control::HostDrive {
+            number: drive.number,
+            name: partitions::drive_name(drive.number).unwrap_or_else(|| format!("Drive {}", drive.number)),
+            size: drive.size,
+            partitions: drive
+                .partitions
+                .iter()
+                .map(|part| guesthouse_control::HostPartition {
+                    number: part.number,
+                    size: part.length,
+                    kind: kind(&part.type_guid).to_owned(),
+                    name: part.name.clone(),
+                    mounted: guesthouse_hcs::disk::partition_mount_points(drive.number, part.number)
+                        .iter()
+                        .map(|point| point.display().to_string())
+                        .collect(),
+                })
+                .collect(),
+            windows: false,
+        })
+        .collect();
+    for drive in &mut drives {
+        drive.windows = drive
+            .partitions
+            .iter()
+            .any(|part| part.mounted.iter().any(|point| point.eq_ignore_ascii_case(&system)));
+    }
+    drives
+}
+
+/// The chosen partitions, locked, as the layout reads and writes them.
+struct Parts(Vec<Locked>);
+
+impl PartIo for Parts {
+    fn read(&self, index: usize, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        self.0[index].read_at(offset, buffer)
+    }
+
+    fn write(&self, index: usize, offset: u64, buffer: &[u8]) -> std::io::Result<()> {
+        self.0[index].write_at(offset, buffer)
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        self.0.iter().try_for_each(Locked::flush)
+    }
+}
+
+/// The made disk as the target serves it.
+struct Served {
+    device: LayoutDevice<Parts>,
+    physical_exponent: u8,
+}
+
+impl BlockDevice for Served {
+    fn block_size(&self) -> u32 {
+        self.device.layout().block_size()
+    }
+
+    fn blocks(&self) -> u64 {
+        self.device.layout().blocks()
+    }
+
+    fn physical_exponent(&self) -> u8 {
+        self.physical_exponent
+    }
+
+    fn read(&self, lba: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        self.device.read(lba, buffer).map_err(block_error)
+    }
+
+    fn write(&self, lba: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        self.device.write(lba, buffer).map_err(block_error)
+    }
+
+    fn flush(&self) -> Result<(), BlockError> {
+        self.device.flush().map_err(block_error)
+    }
+}
+
+fn block_error(error: DeviceError) -> BlockError {
+    match error {
+        DeviceError::OutOfRange => BlockError::OutOfRange,
+        DeviceError::Refused => BlockError::Refused,
+        DeviceError::Io(error) => BlockError::Failed(error.to_string()),
+    }
+}
+
+/// A disk made from partitions, served and passed to Windows, until dropped.
+pub struct PartitionDisk {
+    /// The disk Windows has, as `\\.\PhysicalDrive3`, for HCS.
+    pub path: String,
+    session: Option<iscsi::Session>,
+    started_service: bool,
+    stop: Arc<AtomicBool>,
+    address: SocketAddr,
+    listener: Option<JoinHandle<()>>,
+}
+
+/// Random bytes from the system's generator.
+fn random(buffer: &mut [u8]) {
+    guesthouse_hcs::host::random_bytes(buffer);
+}
+
+/// Letters and digits only, as an iSCSI name's last part takes.
+fn target_name(machine: &str) -> String {
+    let tail: String = machine
+        .chars()
+        .map(|character| if character.is_ascii_alphanumeric() { character.to_ascii_lowercase() } else { '-' })
+        .collect();
+    format!("{TARGET_PREFIX}{tail}")
+}
+
+fn secret() -> Vec<u8> {
+    const LETTERS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    let mut bytes = [0u8; SECRET_CHARACTERS];
+    random(&mut bytes);
+    bytes.iter().map(|byte| LETTERS[*byte as usize % LETTERS.len()]).collect()
+}
+
+/// The layout around `chosen` of `drive`, in the drive's own blocks, and the new disk's GUID.
+fn layout(drive: &Drive, chosen: &[&partitions::DrivePartition]) -> Result<(Layout, [u8; 16]), String> {
+    let block = drive.block_size as u64;
+    let parts = chosen
+        .iter()
+        .map(|part| Partition {
+            start: part.offset / block,
+            blocks: part.length / block,
+            type_guid: part.type_guid,
+            guid: part.guid,
+            attributes: part.attributes,
+            name: part.name.clone(),
+        })
+        .collect();
+    let mut disk_guid = [0u8; 16];
+    random(&mut disk_guid);
+    // A random GUID's version and variant, as RFC 9562 has them.
+    disk_guid[7] = (disk_guid[7] & 0x0F) | 0x40;
+    disk_guid[8] = (disk_guid[8] & 0x3F) | 0x80;
+    let layout = Layout::new(drive.block_size, disk_guid, parts).map_err(|error| error.to_string())?;
+    Ok((layout, disk_guid))
+}
+
+/// Serves the partitions `choice` names as a disk of their own, for the machine `machine`, and
+/// gives Windows that disk. `note` hears each step.
+pub fn serve(choice: &Choice, machine: &str, note: &dyn Fn(String)) -> Result<PartitionDisk, String> {
+    let drive = partitions::drive(choice.drive).map_err(|error| error.to_string())?;
+    let mut chosen = Vec::new();
+    for number in &choice.partitions {
+        let part = drive
+            .partitions
+            .iter()
+            .find(|part| part.number == *number)
+            .ok_or_else(|| format!("Drive {} has no partition {number}.", choice.drive))?;
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let windows_here = drive.partitions.iter().any(|other| {
+            guesthouse_hcs::disk::partition_mount_points(choice.drive, other.number).iter().any(|point| {
+                point.to_string_lossy().to_ascii_uppercase().starts_with(&system.to_ascii_uppercase())
+            })
+        });
+        if windows_here {
+            return Err(format!(
+                "Windows runs from drive {}, so none of its partitions can be given to a guest.",
+                choice.drive
+            ));
+        }
+        let mounted = guesthouse_hcs::disk::partition_mount_points(choice.drive, *number);
+        if !mounted.is_empty() {
+            return Err(format!(
+                "Partition {number} of drive {} is mounted at {}, so Windows uses it. Only partitions Windows \
+                 doesn't mount can be given to a guest.",
+                choice.drive,
+                mounted.iter().map(|point| point.display().to_string()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        chosen.push(part);
+    }
+    let (layout, disk_guid) = layout(&drive, &chosen)?;
+    let locked = chosen
+        .iter()
+        .map(|part| Locked::open(choice.drive, part).map_err(|error| error.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    note(format!(
+        "Partitions {:?} of drive {} are locked for this run: {} blocks of {} bytes in the guest's disk.",
+        choice.partitions,
+        choice.drive,
+        layout.blocks(),
+        layout.block_size()
+    ));
+    let exponent = (drive.physical_block_size / drive.block_size).max(1).trailing_zeros() as u8;
+    let served =
+        Arc::new(Served { device: LayoutDevice::new(layout, Parts(locked)), physical_exponent: exponent });
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|error| format!("The disk's target can't listen: {error}"))?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let secret = secret();
+    let config = Config {
+        target_name: target_name(machine),
+        address: address.to_string(),
+        serial: format!("gh{:08x}", address.port()),
+        id: u64::from_le_bytes(disk_guid[..8].try_into().unwrap_or_default()),
+        chap: Some(Chap { user: CHAP_USER.to_owned(), secret: secret.clone() }),
+        random,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut disk = PartitionDisk {
+        path: String::new(),
+        session: None,
+        started_service: false,
+        stop: Arc::clone(&stop),
+        address,
+        listener: None,
+    };
+    disk.started_service = iscsi::start_service().map_err(|error| error.to_string())?;
+    let initiator = iscsi::service_process()
+        .ok_or_else(|| format!("{}, Windows' iSCSI initiator, isn't running.", iscsi::SERVICE))?;
+    disk.listener = Some({
+        let (served, config) = (Arc::clone(&served), config.clone());
+        thread::spawn(move || accept(listener, served, config, stop, initiator))
+    });
+    let session = iscsi::log_in(&config.target_name, address.port(), CHAP_USER, &secret)
+        .map_err(|error| error.to_string())?;
+    let session = disk.session.insert(session);
+    let number = session.disk_number(DISK_WAIT).map_err(|error| error.to_string())?;
+    iscsi::set_offline(number, true).map_err(|error| error.to_string())?;
+    served.device.show();
+    disk.path = format!(r"\\.\PhysicalDrive{number}");
+    note(format!("Windows has the guest's disk as {}, offline, for the machine alone.", disk.path));
+    Ok(disk)
+}
+
+/// Takes connections until stopped, each served on a thread of its own: only those of Windows'
+/// initiator, whose service runs in process `initiator`.
+fn accept(listener: TcpListener, served: Arc<Served>, config: Config, stop: Arc<AtomicBool>, initiator: u32) {
+    for stream in listener.incoming() {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(stream) = stream else { continue };
+        match owner(&stream) {
+            Some(process) if process == initiator || process == SYSTEM_PROCESS => {}
+            other => {
+                eprintln!(
+                    "The guest's disk turned away a connection from process {other:?}: only Windows' initiator \
+                     (process {initiator}) or the kernel may connect."
+                );
+                continue;
+            }
+        }
+        let (served, config) = (Arc::clone(&served), config.clone());
+        thread::spawn(move || {
+            let _ = stream.set_nodelay(true);
+            let Ok(reader) = stream.try_clone() else { return };
+            if let Ok(Ended::Refused(why)) =
+                guesthouse_iscsi_target::serve(reader, stream, served.as_ref(), &config)
+            {
+                eprintln!("The guest's disk refused a login: {why}");
+            }
+        });
+    }
+}
+
+/// The process holding the connection's other end.
+fn owner(stream: &TcpStream) -> Option<u32> {
+    match (stream.peer_addr(), stream.local_addr()) {
+        (Ok(SocketAddr::V4(peer)), Ok(SocketAddr::V4(local))) => {
+            iscsi::connection_owner(SocketAddrV4::new(*peer.ip(), peer.port()), local)
+        }
+        _ => None,
+    }
+}
+
+impl Drop for PartitionDisk {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take()
+            && let Err(error) = session.log_out()
+        {
+            eprintln!("{error}");
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        // The listener waits in accept; a connection of our own wakes it to see the stop.
+        let _ = TcpStream::connect(self.address);
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+        if self.started_service
+            && let Err(error) = iscsi::stop_service()
+        {
+            eprintln!("{error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_name_takes_only_letters_digits_and_dashes() {
+        assert_eq!(target_name("Arch on Disk 1"), "iqn.2026-12.com.ruxn.guesthouse:arch-on-disk-1");
+    }
+
+    #[test]
+    fn a_secret_is_sixteen_plain_characters() {
+        let made = secret();
+        assert_eq!(made.len(), 16);
+        assert!(made.iter().all(u8::is_ascii_alphanumeric));
+        assert_ne!(made, secret());
+    }
+}

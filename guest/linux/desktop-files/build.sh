@@ -1,6 +1,6 @@
 #!/bin/bash
-# Builds a Linux release's desktop files for the Windows host, in a guest of that release (Ubuntu or
-# Fedora), as root: Guesthouse's Mesa (upstream Mesa with the ghkms patches, d3d12 and Dozen) packed
+# Builds a Linux release's desktop files for the Windows host, in a guest of that release (Ubuntu,
+# Fedora, Debian or Arch), as root: Guesthouse's Mesa (upstream Mesa with the ghkms patches, d3d12 and Dozen) packed
 # as ghkms-mesa.tar.gz, beside the presenter if one is given. They go in OUT/DISTRO-RELEASE, the
 # folder windows-setup.ps1 -DesktopFiles packs and the service looks in for a machine made with a
 # desktop on that release (guest\linux-desktop\DISTRO-RELEASE beside it).
@@ -20,7 +20,8 @@ mesa_tag=mesa-26.2.6
 src=/opt/src/ghkms-mesa
 
 . /etc/os-release
-release="$ID-$VERSION_ID"
+# A rolling release (Arch) has no VERSION_ID.
+release="$ID-${VERSION_ID:-rolling}"
 case $ID in
 ubuntu)
     export DEBIAN_FRONTEND=noninteractive
@@ -35,8 +36,37 @@ fedora)
     dnf builddep -y mesa
     libdir=lib64
     ;;
+debian)
+    # Debian has no build of it beside the service: a Debian guest's desktop.sh runs this as it installs.
+    export DEBIAN_FRONTEND=noninteractive
+    sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources 2> /dev/null || true
+    # Debian's installer writes deb-src lines already (seen: apt warns of each twice once more are added).
+    if [ -f /etc/apt/sources.list ] && ! grep -q '^deb-src ' /etc/apt/sources.list; then
+        sed -i 's/^deb \(.*\)$/deb \1\ndeb-src \1/' /etc/apt/sources.list
+    fi
+    apt-get update -q
+    # With backports' kernel, libelf comes from backports and stable's libelf-dev can't go beside it
+    # (seen on Debian 13): backports' libelf-dev first. Backports has no Mesa source, so build-dep
+    # can't be pointed at it (seen: "Unable to find a source package for mesa").
+    codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+    if grep -rqs "$codename-backports" /etc/apt/sources.list /etc/apt/sources.list.d; then
+        apt-get install -y -q -t "$codename-backports" libelf-dev
+    fi
+    apt-get build-dep -y -q mesa
+    apt-get install -y -q git meson ninja-build
+    libdir=lib/x86_64-linux-gnu
+    ;;
+arch)
+    # A rolling release: its Mesa is built on the guest as it installs, against its own LLVM, as a
+    # build made ahead would stop loading at Arch's next LLVM.
+    pacman -S --needed --noconfirm base-devel git meson ninja python-mako python-packaging python-yaml \
+        glslang libclc llvm clang spirv-llvm-translator spirv-tools wayland wayland-protocols libdrm \
+        libglvnd libx11 libxcb libxext libxfixes libxrandr libxshmfence libxxf86vm libxdamage expat zstd \
+        elfutils lm_sensors libdisplay-info
+    libdir=lib
+    ;;
 *)
-    echo "build.sh: $ID isn't a release Guesthouse's desktops are made for (Ubuntu, Fedora)." >&2
+    echo "build.sh: $ID isn't a release Guesthouse's desktops are made for (Ubuntu, Fedora, Debian, Arch)." >&2
     exit 1
     ;;
 esac
@@ -61,6 +91,19 @@ ninja -C build
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 DESTDIR=$stage ninja -C build install
+
+# ghkms is on the faux bus, which libdrm knows from 2.4.126 on (its d870a12c): with an older one,
+# drmGetDevice2 refuses its node and wlroots can't start (seen on Debian 13, which has 2.4.124).
+# A newer libdrm then goes beside Mesa, first in the loader's cache with it.
+if ! pkg-config --atleast-version=2.4.126 libdrm; then
+    drm_src=$(dirname "$src")/libdrm
+    [ -d "$drm_src/.git" ] || git clone -q --depth 1 -b libdrm-2.4.134 https://gitlab.freedesktop.org/mesa/libdrm.git "$drm_src"
+    rm -rf "$drm_src/build"
+    meson setup --prefix=/opt/ghkms-mesa --libdir="$libdir" --buildtype=release -D tests=false \
+        -D man-pages=disabled -D valgrind=disabled -D cairo-tests=disabled "$drm_src/build" "$drm_src"
+    ninja -C "$drm_src/build"
+    DESTDIR=$stage ninja -C "$drm_src/build" install
+fi
 
 mkdir -p "$out/$release"
 tar -czf "$out/$release/ghkms-mesa.tar.gz" -C "$stage/opt" ghkms-mesa

@@ -2,7 +2,11 @@
 # script with a carriage return after its first line won't run.
 windows/host/guest/linux/** text eol=lf
 windows/host/guest/fedora/** text eol=lf
+windows/host/guest/debian/** text eol=lf
+windows/host/guest/arch/** text eol=lf
 guest/linux/desktop-files/** text eol=lf
+# Mesa's patches go to git am byte for byte.
+guest/linux/desktop-files/mesa-patches/** -text
 # Golden copies of what a report holds, compared byte for byte, so a checkout keeps them as they are.
 linux/app-core/tests/report-golden/** -text
 shared/control/tests/report-golden/** -text
@@ -21,3 +25,6 @@ guest/linux/setup/seed/** text eol=lf
 shared/answers/data/** text eol=lf
 # The remote-view sentences as data, compared byte for byte with what the Rust wording makes.
 shared/remote-view/wording.json -text
+# Pinned signing keys are key packets, byte for byte.
+shared/catalog/src/*.bin -text
+linux/app-core/tests/catalog/** -text

@@ -12,14 +12,16 @@
 //! so light and dark both follow Windows, and the accent is the system's.
 //!
 //! `home.rs` is Home, `machine.rs` a machine's page and its Overview, `settings.rs` its Hardware,
-//! Network and Storage, `remote_view.rs` its Remote View, `forms.rs` New machine and Report a
+//! Network and Storage, `remote_view.rs` its Remote View, `new_machine.rs` New machine, `forms.rs` Report a
 //! problem, `app_settings.rs` the app's own Settings, from the gear in the title bar,
 //! `palette.rs` the command palette, Ctrl+K, and `parts.rs` the pieces they're all made of.
 
 mod app_settings;
+mod drive_support;
 mod forms;
 mod home;
 mod machine;
+mod new_machine;
 mod palette;
 mod parts;
 mod remote_view;
@@ -72,7 +74,7 @@ pub fn view(main: &Main, context: &mut ViewContext<Main>) -> View {
             Some(machine) => machine::page(main, machine, context),
             None => home::page(main, context),
         },
-        (Ok(_), Page::New) => forms::new_page(main, context),
+        (Ok(_), Page::New) => new_machine::page(main, context),
         (Ok(_), Page::Report) => forms::report_page(main, context),
     };
     let news = InfoBar::new()
@@ -98,8 +100,18 @@ pub fn view(main: &Main, context: &mut ViewContext<Main>) -> View {
     let content = keys(main, context, content);
     let removing = main.viewing.as_ref().and_then(|viewing| viewing.removing.as_ref());
     match (&main.deleting, &main.snapshot_ask) {
-        (Some(name), _) => content.content_dialog(delete_dialog(name, context)),
+        (Some(name), _) => {
+            let from_drive = main
+                .status()
+                .and_then(|status| status.machines.iter().find(|machine| &machine.name == name))
+                .is_some_and(|machine| machine.drive.is_some());
+            content.content_dialog(delete_dialog(name, from_drive, context))
+        }
         (None, Some(ask)) => content.content_dialog(snapshot_dialog(ask, context)),
+        (None, None) if main.drive_ask.is_some() => content.content_dialog(drive_support::setup_dialog(
+            main.drive_ask.as_ref().expect("just seen"),
+            context,
+        )),
         (None, None) if main.bridge_ask => content.content_dialog(bridge_dialog(main, context)),
         (None, None) if main.install_ask => content.content_dialog(install_dialog(main, context)),
         (None, None) if main.hyper_v_ask => content.content_dialog(hyper_v_dialog(context)),
@@ -449,12 +461,16 @@ fn install_dialog(main: &Main, context: &ViewContext<Main>) -> ContentDialog {
         .on_closed(context.callback(Message::InstallAnswered))
 }
 
-fn delete_dialog(name: &str, context: &ViewContext<Main>) -> ContentDialog {
+fn delete_dialog(name: &str, from_drive: bool, context: &ViewContext<Main>) -> ContentDialog {
     ContentDialog::new()
         .title(format!("Delete {name}?"))
         .content(
             TextBlock::new()
-                .text("Its disks are deleted with it, and that can't be undone.")
+                .text(if from_drive {
+                    "Only Guesthouse's record of it goes: the partitions it starts from, and the system on them, stay as they are."
+                } else {
+                    "Its disks are deleted with it, and that can't be undone."
+                })
                 .text_wrapping(TextWrapping::Wrap),
         )
         .primary_button_text("Delete")
