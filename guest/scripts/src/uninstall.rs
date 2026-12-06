@@ -4,7 +4,8 @@
 use crate::{Scratch, guest_script, quote, run, shell};
 use std::fs;
 
-/// Everything of Guesthouse's goes, and nothing that isn't: a task of someone else's, a process
+/// Everything of Guesthouse's goes, and nothing that isn't: the session helper's Run value, where the
+/// service named its pipes, the helpers' keys and the helpers running in people's sessions, but not the Mac host's value; a task of someone else's, a process
 /// that runs from elsewhere or only names a file in the folders, even after -File as another
 /// script's argument, a firewall rule Guesthouse didn't
 /// make, and what the Mac host keeps in the same folders, with its task and its running helper. The
@@ -15,11 +16,14 @@ fn guesthouses_part_goes_and_nothing_else() {
     let scratch = Scratch::new();
     let (program, data, old, key) =
         (scratch.path("pf/Guesthouse"), scratch.path("data"), scratch.path("gpupv"), scratch.path("key"));
-    for folder in [&program, &data, &old.join("cap"), &key] {
+    let session = scratch.path("session");
+    for folder in [&program, &data, &old.join("cap"), &key, &session, &data.join("keys")] {
         fs::create_dir_all(folder).unwrap();
     }
     fs::write(program.join("agent.ps1"), "agent").unwrap();
     fs::write(data.join("token.txt"), "token").unwrap();
+    fs::write(data.join("keys/files.key"), "key").unwrap();
+    fs::write(session.join("Pipe"), "Guesthouse-0123").unwrap();
     fs::write(old.join("cap/setmode.txt"), "mode").unwrap();
     fs::write(program.join("guesthouse-clipboard.exe"), "the Mac's helper").unwrap();
     fs::write(data.join("guesthouse-start.ps1"), "the Mac's start task").unwrap();
@@ -60,6 +64,7 @@ fn guesthouses_part_goes_and_nothing_else() {
                 [pscustomobject]@{{ ProcessId = 46; ParentProcessId = 1; CommandLine = 'powershell.exe -File C:\\Tools\\copy.ps1 -File \"' + {program_in} + '\\agent.ps1\"' }}
                 [pscustomobject]@{{ ProcessId = 44; ParentProcessId = 1; ExecutablePath = {program_in} + '\\guesthouse-clipboard.exe' }}
                 [pscustomobject]@{{ ProcessId = 45; ParentProcessId = 1; ExecutablePath = {program_in} + '\\app-windows.exe' }}
+                [pscustomobject]@{{ ProcessId = 47; ParentProcessId = 9; ExecutablePath = {program_in} + '\\guesthouse-session-0123456789ab.exe' }}
                 [pscustomobject]@{{ ProcessId = 42; ParentProcessId = 1; CommandLine = $null }}
                 [pscustomobject]@{{ ProcessId = $PID; ParentProcessId = 39; CommandLine = 'powershell.exe -File \"' + {program_in} + '\\uninstall.ps1\" -Quiet' }}
                 [pscustomobject]@{{ ProcessId = 39; ParentProcessId = 1; CommandLine = 'cmd.exe /c powershell.exe -File \"' + {program_in} + '\\uninstall.ps1\" -Quiet' }}
@@ -67,7 +72,12 @@ fn guesthouses_part_goes_and_nothing_else() {
             function Stop-Process {{ [CmdletBinding()] param($Id, [switch]$Force) Note \"end process $Id\" }}
             function Get-NetFirewallRule {{ [CmdletBinding()] param($DisplayName) if ($DisplayName -ne 'gpupv-files') {{ 'rule' }} }}
             function Remove-NetFirewallRule {{ [CmdletBinding()] param($DisplayName) Note \"remove rule $DisplayName\" }}
-            & {script} -Quiet -Program {program} -Data {data}, {old} -UninstallKey {key}
+            function Get-ItemProperty {{
+                [CmdletBinding()] param($LiteralPath, $Name)
+                if ($LiteralPath -eq 'run key' -and $Name -in 'GuesthouseSession', 'GuesthouseClipboard') {{ [pscustomobject]@{{ $Name = 'a program' }} }}
+            }}
+            function Remove-ItemProperty {{ [CmdletBinding()] param($LiteralPath, $Name, [switch]$Force) Note \"remove value $Name\" }}
+            & {script} -Quiet -Program {program} -Data {data}, {old} -UninstallKey {key} -RunKey 'run key' -SessionKey {session}
             $global:did | ForEach-Object {{ \"did: $_\" }}",
             root = quote(&scratch.path("")),
             old_in = quote(&old),
@@ -78,6 +88,7 @@ fn guesthouses_part_goes_and_nothing_else() {
             data = quote(&data),
             old = quote(&old),
             key = quote(&key),
+            session = quote(&session),
         ),
     );
     let lines = said.lines();
@@ -89,17 +100,19 @@ fn guesthouses_part_goes_and_nothing_else() {
             "sc delete GuesthouseAgent",
             "stop service GuesthouseAgentTrial",
             "sc delete GuesthouseAgentTrial",
+            "remove value GuesthouseSession",
             "unregister gpupv-agent",
             "unregister guesthouse-display",
             "unregister ghsetmode",
             "end process 40",
             "end process 45",
+            "end process 47",
             "remove rule gpupv-agent",
             "remove rule gpupv-app-windows",
         ],
         "{said}"
     );
-    for folder in [&old, &key] {
+    for folder in [&old, &key, &session] {
         assert!(!folder.exists(), "{} is still there: {said}", folder.display());
     }
     for (folder, left) in [(&program, "guesthouse-clipboard.exe"), (&data, "guesthouse-start.ps1")] {

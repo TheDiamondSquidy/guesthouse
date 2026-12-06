@@ -6,7 +6,7 @@ use guesthouse_app_core::app_windows::source::{SOURCE_PARTS, read_source};
 use std::fs;
 use std::path::PathBuf;
 
-const SENT_TO_THE_GUEST: [&str; 42] = [
+const SENT_TO_THE_GUEST: [&str; 51] = [
     "SetupComplete.cmd",
     "agent-service.cs",
     "agent.ps1",
@@ -18,6 +18,7 @@ const SENT_TO_THE_GUEST: [&str; 42] = [
     "clipboard-ask.ps1",
     "clipboard-start.ps1",
     "clipboard.ps1",
+    "console.ps1",
     "display-remove.ps1",
     "display-name.ps1",
     "display.ps1",
@@ -27,6 +28,8 @@ const SENT_TO_THE_GUEST: [&str; 42] = [
     "guest-rights.ps1",
     "guest-tools.ps1",
     "handover.ps1",
+    "helper-link.ps1",
+    "helper-proof.cs",
     "helper-stop.ps1",
     "idle-input.ps1",
     "idle.ps1",
@@ -41,6 +44,12 @@ const SENT_TO_THE_GUEST: [&str; 42] = [
     "nvme-ready.ps1",
     "scan-exclusions.ps1",
     "serial-driver.ps1",
+    "serial-controller.cs",
+    "session-broker.cs",
+    "session-helper.cs",
+    "session-pipes.cs",
+    "session-windows.cs",
+    "session.ps1",
     "setmode.ps1",
     "setup.ps1",
     "share-start.ps1",
@@ -60,18 +69,42 @@ fn app_windows_source() -> String {
     read_source(&guest_file("")).unwrap()
 }
 
-/// The token is for SYSTEM and administrators alone, so every helper that reads it in the user's
-/// session has its start let that account read it first.
+/// The token is for SYSTEM and administrators alone, and nothing in a user's session reads it: each
+/// helper there is started by the session's helper and reads the key its start writes it, which the
+/// guest makes anew for each start, so no script has it written in. Callers and helpers show each
+/// other they have it, and never send it (helper-link.ps1).
 #[test]
-fn each_helper_that_reads_the_token_is_let_read_it() {
-    let grant = "icacls C:\\ProgramData\\Guesthouse\\token.txt /grant \"${user}:(R)\" | Out-Null";
+fn no_helper_in_the_users_session_is_given_the_token() {
     for helper in ["clipboard", "files", "app-windows", "window-size"] {
         let start = fs::read_to_string(guest_file(&format!("{helper}-start.ps1"))).unwrap();
-        let granted =
-            start.find(grant).unwrap_or_else(|| panic!("{helper}-start.ps1 doesn't let it read the token"));
-        let started = start.find("Start-ScheduledTask").unwrap();
-        assert!(granted < started, "{helper}-start.ps1 starts the helper first");
-        assert!(fs::read_to_string(guest_file(&format!("{helper}.ps1"))).unwrap().contains("token.txt"));
+        assert!(!start.contains("icacls") && !start.contains("token"), "{helper}-start.ps1: {start}");
+        let started = format!("Start-ViewerHelper -Name {helper} -Port ");
+        assert!(start.contains(&started), "{helper}-start.ps1: {start}");
+        let text = fs::read_to_string(guest_file(&format!("{helper}.ps1"))).unwrap();
+        assert!(!text.contains("token.txt"), "{helper}.ps1");
+        assert!(text.contains("\"$([Console]::In.ReadLine())\".Trim()"), "{helper}.ps1 reads its key");
+        assert!(text.contains(".Length -lt 32) { exit 1 }"), "{helper}.ps1 listens with no empty key");
+    }
+    for ask in ["clipboard-ask.ps1", "window-size-ask.ps1"] {
+        let text = fs::read_to_string(guest_file(ask)).unwrap();
+        assert!(text.contains("$helper = Connect-ViewerHelper 87"), "{ask}");
+        assert!(!text.contains("token.txt") && !text.contains("WriteLine($key"), "{ask}");
+    }
+    for helper in ["clipboard.ps1", "window-size.ps1"] {
+        let text = fs::read_to_string(guest_file(helper)).unwrap();
+        assert!(text.contains("if (Confirm-HelperCaller $link $key) {"), "{helper}");
+    }
+    let session = fs::read_to_string(guest_file("session.ps1")).unwrap();
+    assert!(session.contains("[Security.Cryptography.RandomNumberGenerator]::Create()"));
+    assert!(session.contains(
+        "$run = ConvertFrom-SessionAnswer (Start-SessionScript -Name $Name -File $file -Text $key -Sta:$Sta -Within $within)"
+    ));
+    for name in SENT_TO_THE_GUEST {
+        let text = fs::read(guest_file(name)).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&text).contains("token.txt /grant"),
+            "{name} lets someone read the token"
+        );
     }
     let rights = fs::read_to_string(guest_file("guest-rights.ps1")).unwrap();
     assert!(
@@ -150,13 +183,15 @@ fn the_files_helper_only_answers_the_host() {
     let helper = fs::read_to_string(guest_file("files.ps1")).unwrap();
     assert!(helper.contains("const string HostAddress = \"10.0.2.2\";"));
     assert!(helper.contains("RemoteEndPoint).Address.ToString() != HostAddress) return;"));
-    assert!(helper.contains("words[0] != token) return;"));
+    assert!(helper.contains(
+        "if (HelperProof.Answer(stream, key, delegate { return Wire.ReadLine(stream); }) == null) return;"
+    ));
 }
 
 /// The helper for app windows listens on the guest's network too, so the firewall rule and the helper
-/// keep it to the host's end of QEMU's private link, and only a caller that sends the token gets in.
-/// Nothing else gets in, not a program on the guest itself, whatever token it has read. A caller that is
-/// not the host is closed before it is read from, and only a few that have not sent their token wait at once.
+/// keep it to the host's end of QEMU's private link, and only a caller that shows it has the key gets
+/// in. Nothing else gets in, not a program on the guest itself. A caller that is not the host is closed
+/// before it is read from, and only a few that have not shown their key wait at once.
 #[test]
 fn the_app_windows_helper_only_answers_the_host() {
     let start = fs::read_to_string(guest_file("app-windows-start.ps1")).unwrap();
@@ -168,24 +203,24 @@ fn the_app_windows_helper_only_answers_the_host() {
     assert!(helper.contains("if (from.ToString() != HostAddress) return;"));
     assert!(!helper.contains("IsLoopback"), "a program in the guest is not let in");
     assert!(
-        helper.contains("ReadLine(stream, TokenMaxBytes, TokenWaitMs)"),
-        "the token line has one deadline"
+        helper.contains("ReadLine(stream, ProofMaxBytes, ProofWaitMs)"),
+        "the proof's line has one deadline"
     );
-    assert!(helper.contains("> UnauthenticatedMax"), "connections that have not sent the token are capped");
-    assert!(helper.contains("if (first != token) return;"));
+    assert!(helper.contains("> UnauthenticatedMax"), "connections that have not shown the key are capped");
+    assert!(helper.contains("string[] more = HelperProof.Answer(stream, key, "));
     let runner = fs::read_to_string(guest_file("app-windows.ps1")).unwrap();
-    assert!(runner.contains("Get-Content C:\\ProgramData\\Guesthouse\\token.txt"));
+    assert!(runner.contains("[Guesthouse.AppWindows]::Run($key)"));
 }
 
-/// A helper's task runs conhost, and stopping the task leaves the PowerShell under it holding the
-/// helper's port. The next helper then can't listen, and a loop that went on would keep a core busy.
+/// A helper is started under its name by the helper of the user's session, which ends it by that name
+/// in whichever session it runs, PowerShell and all, so nothing is left holding the helper's port. A
+/// helper that can't listen ends, as the next one couldn't either, and a loop that went on would keep a
+/// core busy.
 #[test]
 fn a_stopped_helper_leaves_no_powershell_and_one_that_cannot_listen_leaves() {
     let stop = fs::read_to_string(guest_file("helper-stop.ps1")).unwrap();
-    assert!(stop.contains("Stop-ScheduledTask -TaskName \"gpupv-$helperName\""), "{stop}");
-    let scripts =
-        "$scripts = \"C:\\Program Files\\Guesthouse\\$helperName.ps1\", \"C:\\gpupv\\$helperName.ps1\"";
-    assert!(stop.contains(scripts) && stop.contains("Stop-Process"), "{stop}");
+    assert!(stop.contains("Stop-ViewerHelper $helperName 2000 $helperDeadline"), "{stop}");
+    assert!(stop.contains("Stop-ViewerHelper $helperName 0 $helperDeadline"), "{stop}");
     for helper in ["clipboard.ps1", "window-size.ps1"] {
         let text = fs::read_to_string(guest_file(helper)).unwrap();
         assert!(text.contains("try { $listener.Start() } catch { exit 1 }"), "{helper}");
@@ -204,7 +239,7 @@ fn a_stopped_helper_leaves_no_powershell_and_one_that_cannot_listen_leaves() {
     for name in ["clipboard", "files", "window-size", "app-windows"] {
         let start = fs::read_to_string(guest_file(&format!("{name}-start.ps1"))).unwrap();
         assert!(
-            start.contains(&format!("-File \"C:\\Program Files\\Guesthouse\\{name}.ps1\"")),
+            start.contains(&format!("Start-ViewerHelper -Name {name} ")),
             "the stop finds it by this: {name}"
         );
     }
@@ -242,31 +277,30 @@ fn the_account_is_named_by_the_host_everywhere_the_scripts_need_it() {
 
 /// The tasks the guest runs at each sign-in run for whoever signs in, as the users' group: the
 /// install's account may be gone, or never be the one used. guest-rights.ps1 moves older guests' too.
+/// The console's work runs from the helper Windows starts in every session, not from tasks for one
+/// account or group, and writes nothing a user may change: what it says goes back to the helper, and
+/// the agent's service keeps it.
 #[test]
-fn the_logon_tasks_run_for_whoever_signs_in() {
+fn the_consoles_work_is_the_session_helpers() {
     let take_over = guest_file("../drivers/windows-display/setup/install-take-over.ps1");
-    for path in [guest_file("finish.ps1"), take_over] {
+    for path in [guest_file("finish.ps1"), take_over.clone()] {
         let script = fs::read_to_string(&path).unwrap();
-        let name = path.display();
-        assert!(script.contains("New-ScheduledTaskTrigger -AtLogOn\n"), "{name} names whose logon");
-        assert!(script.contains("New-ScheduledTaskPrincipal -GroupId $users"), "{name}");
-        assert!(script.contains("SecurityIdentifier 'S-1-5-32-545'"), "{name} finds the group by its number");
+        assert!(!script.contains("Register-ScheduledTask"), "{} makes a task", path.display());
     }
+    let install = fs::read_to_string(take_over).unwrap();
+    assert!(install.contains("take-over.txt"), "the take-over's size is kept for console.ps1");
+    let console = fs::read_to_string(guest_file("console.ps1")).unwrap();
+    assert!(console.contains("take-over.txt") && console.contains("setmode.ps1"), "{console}");
     let rights = fs::read_to_string(guest_file("guest-rights.ps1")).unwrap();
     assert!(!rights.contains("@USER@"), "the rights name no account");
-    assert!(rights.contains("foreach ($name in 'gpupv-setmode', 'guesthouse-display')"));
-    assert!(rights.contains("Grant-SessionFile (Join-Path $data 'cap\\display.log') $interactive"));
-    let take_over =
+    for gone in ["Grant-SessionFile", "Set-LogonTaskForEveryone", "S-1-5-4"] {
+        assert!(!rights.contains(gone), "the rights still have {gone}");
+    }
+    let shown =
         fs::read_to_string(guest_file("../drivers/windows-display/setup/take-over-display.ps1")).unwrap();
-    assert!(
-        take_over.contains("[string]$Log = 'C:\\ProgramData\\Guesthouse\\cap\\display.log'"),
-        "its log is the one made for it"
-    );
+    assert!(!shown.contains("$Log") && !shown.contains("Out-File"), "the take-over writes no file");
     let report = fs::read_to_string(guest_file("report.ps1")).unwrap();
-    assert!(report.contains("'display.log' = 'C:\\ProgramData\\Guesthouse\\cap\\display.log'"));
-    // Windows refuses a task changed with -Principal: it keeps the account beside the group.
-    assert!(rights.contains("Set-ScheduledTask -InputObject $task -ErrorAction Stop"));
-    assert!(!rights.contains("Set-ScheduledTask -TaskName"));
+    assert!(report.contains("'console.log' = 'C:\\ProgramData\\Guesthouse\\cap\\console.log'"));
 }
 
 /// Windows names its groups in its own language, so a script that asks for one by its English
@@ -329,7 +363,8 @@ fn no_token_is_kept_in_the_folder() {
 /// terminal, which is Windows Terminal on Windows 11, and Windows Terminal doesn't hide it for
 /// -WindowStyle Hidden: an empty PowerShell window stays open as long as the helper runs. Each one
 /// starts PowerShell in a console with no window instead. The agent and the hand-over to its service
-/// run as SYSTEM, with no desktop.
+/// run as SYSTEM, with no desktop, and the task that starts a session's helper late runs the helper,
+/// a Windows program with no window.
 #[test]
 fn no_task_in_the_user_s_session_opens_a_window() {
     for name in SENT_TO_THE_GUEST.iter().filter(|name| name.ends_with(".ps1")) {

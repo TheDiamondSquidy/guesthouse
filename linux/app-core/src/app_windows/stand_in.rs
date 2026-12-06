@@ -1,5 +1,5 @@
 //! A pretend helper for tests: a TCP server on loopback that speaks the guest's side of the contract
-//! from what a test tells it. It checks the token the way the real one does, says hello and the layout,
+//! from what a test tells it. It checks the key the way the real one does, says hello and the layout,
 //! answers requests, and can be made to do what a real one does when things go wrong: close without a
 //! word, say nothing, speak another version, drop the connection, or be replaced by a second client.
 
@@ -7,7 +7,8 @@ use super::message::{
     Layout, PROTOCOL_VERSION, SIDE_WORD, Size, answer_line, desktop_line, hello_line, layout_line,
 };
 use crate::guest_end::GuestEnd;
-use crate::testing::QemuStandIn;
+use crate::helper_key::HelperKey;
+use crate::testing::{QemuStandIn, Scratch};
 use guesthouse_basics::capped_line::read_capped_line;
 use serde_json::Value;
 use std::io::{BufReader, Write};
@@ -55,7 +56,11 @@ pub struct FakeHelper {
     inner: Arc<Mutex<Inner>>,
     responder: Arc<Mutex<Responder>>,
     stop: Arc<AtomicBool>,
+    /// Where the key it was started with is kept, as the host keeps a start's.
+    kept: Scratch,
 }
+
+const KEY_FILE: &str = "app-windows.key";
 
 /// Answers every request that has an `n` with `ok`, and a `layout` request with the layout too.
 fn answer_all(request: &Value, inner: &Mutex<Inner>) -> Vec<String> {
@@ -71,6 +76,11 @@ impl FakeHelper {
     /// The helper's port as a machine's guest is reached at it.
     pub fn end(&self) -> GuestEnd {
         self.qemu.end()
+    }
+
+    /// The key it was started with, as the host keeps it.
+    pub fn key(&self) -> HelperKey {
+        HelperKey::in_file(self.kept.path(KEY_FILE))
     }
 
     pub fn start(token: &str) -> Self {
@@ -95,8 +105,10 @@ impl FakeHelper {
         let responder: Arc<Mutex<Responder>> = Arc::new(Mutex::new(Box::new(answer_all)));
         let stop = Arc::new(AtomicBool::new(false));
         let qemu = QemuStandIn::forwarding(crate::network::GUEST_APP_WINDOWS_PORT, port);
+        let kept = Scratch::new();
+        kept.write(KEY_FILE, token);
         let helper =
-            Self { port, qemu, inner: inner.clone(), responder: responder.clone(), stop: stop.clone() };
+            Self { port, qemu, inner: inner.clone(), responder: responder.clone(), stop: stop.clone(), kept };
         let token = token.to_owned();
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -183,20 +195,15 @@ impl Drop for FakeHelper {
 /// The longest line a connection is read for.
 const MOST_LINE: usize = 1 << 16;
 
-fn serve(stream: TcpStream, token: &str, inner: &Mutex<Inner>, responder: &Mutex<Responder>) {
-    let Ok(reading) = stream.try_clone() else { return };
-    let mut reader = BufReader::new(reading);
-    let read = read_capped_line(&mut reader, MOST_LINE);
-    let first = read.as_ref().ok().cloned().flatten().unwrap_or_default();
-    let (given, side) = match first.trim_end().split_once(' ') {
-        Some((given, word)) if word == SIDE_WORD => (given, true),
-        _ => (first.trim_end(), false),
-    };
-    if read.is_err() || given != token {
+fn serve(mut stream: TcpStream, token: &str, inner: &Mutex<Inner>, responder: &Mutex<Responder>) {
+    let Some(more) = crate::helper_key::stand_in::answer(&mut stream, token) else {
         inner.lock().unwrap().tokens_refused += 1;
         let _ = stream.shutdown(Shutdown::Both);
         return;
-    }
+    };
+    let side = more == [SIDE_WORD];
+    let Ok(reading) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(reading);
     let mut writer = stream.try_clone().unwrap();
     let welcome = {
         let mut inner = inner.lock().unwrap();
