@@ -40,6 +40,27 @@ It shows each change and how to undo it, and waits for yes; `--yes` doesn't ask 
 
 The hookscript and `setup-vm.sh` take the package's Guesthouse, in `/usr/libexec/guesthouse`, when the user has none in their home.
 
+## Making a VM
+
+```
+packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID --iso WINDOWS.iso --amd-driver ADRENALIN.exe --card PCI [--user NAME] [--prepare|--finish] [--dry-run] [--yes]
+```
+
+It runs as root, on a host that `host` has set up, and makes a Proxmox VM of a new Guesthouse machine, the way [the guest](#the-guest) below was made by hand. It has two parts, as Guesthouse installs Windows in its jail, which needs Landlock, and that may wait for a reboot after `host`. Without `--prepare` or `--finish` it does what's left of both.
+
+- `--prepare`, as the user: a recipe of its own, `~/.config/guesthouse/recipes/proxmox-sata.toml`, then `guesthouse-vm new NAME --kind windows --amd-card PCI --amd-driver EXE --remote-desktop on --set-up-for proxmox-sata`, which unpacks AMD's driver. An ISO or a driver the user can't read is copied to `~/guesthouse-pve` first. The driver's copy goes once it's unpacked, and the ISO's once Windows is installed.
+- `--finish`: `guesthouse-vm install NAME`. Once the recipe has said it's done, `guesthouse-vm stop NAME`, and a wait for its QEMU to let go of the disk. Then `qm create` with the machine's disk imported as `sata0`, `setup-vm.sh` and `qm start`. Before the install, the `local` storage gets `snippets` added to what it holds, if it hasn't it, as a fresh Proxmox VE 9.3 hasn't, since `setup-vm.sh` puts the hookscript there.
+
+Guesthouse installs Windows on NVMe, and Proxmox has no NVMe disk to give it. Windows keeps its SATA driver from loading at boot with a `StartOverride` key, which it puts back at each boot from another disk, so the recipe's one step sets `storahci` to start at boot and takes the key out, just before the machine shuts down. Recipe steps run as the guest's administrator once Windows is up, as [recipes](recipes.md) says.
+
+The VM has what [its config](#the-vms-config) below has, with `onboot: 0` and two lines in its notes: that it needs Guesthouse, and that on a host without it, it starts only once `args` and `hookscript` are taken out. The network is QEMU's own by default, as Guesthouse has it, with `-netdev user` and an e1000e card at `addr=0x7` in `args:`, and Remote Desktop forwarded to `127.0.0.1:PORT` on the host, the first port from 3389 that no VM forwards, or `--rdp-port`. `--agent-port PORT` forwards Guesthouse's agent in Windows as well. `--network bridge --bridge vmbr0` puts the card on a bridge instead, where Remote Desktop is shut until a rule in Windows lets it in, as [Remote Desktop on a bridge](#things-to-know) says.
+
+The RAM is what the host can spare now, beside 2 GiB for itself, and 8 GiB at most, unless `--ram` says. Proxmox doesn't count it, so a host with other VMs needs room for it at each start, and the hookscript checks that. `--cores` is 4 and `--disk` 64 GiB unless they say. It says how full the storage for the disk is, `local-lvm` unless `--storage` says, and stops at 85 % unless `--pool-full-ok`. Other VMs with the GPU may run, as the card is shared, and it names them.
+
+It shows its plan, each step with its undo, and goes on as `host` does. What's done is read from the machine and the VM and skipped, so after a stop it goes on from there. It leaves a VM of that ID that it didn't make alone. The machine stays in Guesthouse, off. Don't start it while the VM runs, as it's the same Windows.
+
+An earlier form of it made one VM on the host here, from a Windows 11 machine of Guesthouse 0.16.2's package: Windows booted from `sata0`, with the GPU working.
+
 ## Why its own pve-qemu-kvm
 
 Proxmox starts every VM with `/usr/bin/qemu-system-x86_64` from its package `pve-qemu-kvm`, and a VM can't name another one. Proxmox's QEMU knows nothing of GPU-PV. Guesthouse's own QEMU has the devices, but none of Proxmox's patches: its backup, its machine types and the rest that `qemu-server` expects. And the devices can't be added from outside, as a VMBus device has to be inside QEMU's process, and Proxmox builds QEMU without modules.
@@ -125,8 +146,9 @@ It runs as root on the host, with the VM stopped, for a VM whose disk is a Guest
 
 - The slot is the lowest of 1 to 3 that no other VM's file names. Guesthouse's own machines take 0 first. `--slot` names one.
 - The render device goes at `bus=pcie.0,addr=0x6`, which is where Guesthouse had it for the machine here. `--render-address` names another slot, and `none` leaves it to QEMU.
+- Since 0.16, Guesthouse's agent in Windows, and its service's work at the console, run only while Windows sees the agent's virtio serial controller. `guesthouse-vm command` prints it at `addr=0x1d`, where Proxmox's q35 has USB, so it goes at `bus=pcie.0,addr=0x8`, which Proxmox leaves free. `--agent-address` names another slot, and `none` leaves it to QEMU. The port on it isn't taken: its socket would be made by QEMU, as root, in the user's run folder. The agent answers on QEMU's own network, so for a VM on a bridge the controller only lets the service do its work.
 - `--ram` gives the guest other RAM than the machine's, and `--storage` another storage for the snippet.
-- The rest of `args:` stays as it was. Run it again after an update of Guesthouse, or for another slot or RAM, and it only replaces the GPU's words.
+- The rest of `args:` stays as it was. Run it again after an update of Guesthouse, or for another slot or RAM, and it only replaces the GPU's words and the agent's controller.
 - It stops if the VM hasn't `bios: ovmf` and a q35 machine type, and notes an `ostype` other than `win10` or `win11` and a `cpu` other than `host`. The disks, the TPM, the network and the rest of the config below are yours.
 - Root runs what it writes, as QEMU's words and the daemon's environment, and those come from a program in the user's home. So it takes only words of the shapes `guesthouse-vm command` prints today, with this VM's paths, and stops at anything else. A newer Guesthouse that prints other words needs a newer script.
 - If `qm set` fails, the VM and its file stay as they were.
@@ -153,10 +175,10 @@ balloon: 0
 vga: std,memory=8
 efidisk0: ...,efitype=4m
 tpmstate0: ...,version=v2.0
-args: -device vmbus-bridge,mmio-base=0x10000000000,mmio-size=0x1000000000 -device hv-timesync -chardev socket,id=gpg,path=/run/user/1000/guesthouse/run-1/global.sock,reconnect-ms=500 -object memory-backend-file,id=gpio,size=64G,mem-path=/dev/shm/gpupv-window.101,share=on -device gpupv-global,chardev=gpg,instanceid=711dad3a-73ce-468b-90a9-ede6906841b2,iomem=gpio,iomem-base=0x10000000000 -chardev socket,id=gpv,path=/run/user/1000/guesthouse/run-1/vgpu.sock,reconnect-ms=500 -device gpupv-vgpu,chardev=gpv,instanceid=7a1e2f30-4c55-4d6e-9f10-0123456789ab -object memory-backend-file,id=ram0,size=8G,mem-path=/dev/shm/gpupv-ram.101,share=on -machine memory-backend=ram0 -device gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1,bus=pcie.0,addr=0x6
+args: -device vmbus-bridge,mmio-base=0x10000000000,mmio-size=0x1000000000 -device hv-timesync -chardev socket,id=gpg,path=/run/user/1000/guesthouse/run-1/global.sock,reconnect-ms=500 -object memory-backend-file,id=gpio,size=64G,mem-path=/dev/shm/gpupv-window.101,share=on -device gpupv-global,chardev=gpg,instanceid=711dad3a-73ce-468b-90a9-ede6906841b2,iomem=gpio,iomem-base=0x10000000000 -chardev socket,id=gpv,path=/run/user/1000/guesthouse/run-1/vgpu.sock,reconnect-ms=500 -device gpupv-vgpu,chardev=gpv,instanceid=7a1e2f30-4c55-4d6e-9f10-0123456789ab -object memory-backend-file,id=ram0,size=8G,mem-path=/dev/shm/gpupv-ram.101,share=on -machine memory-backend=ram0 -device gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1,bus=pcie.0,addr=0x6 -device virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x8
 ```
 
-- `args:` holds the GPU's words from `guesthouse-vm command NAME`, in its order: the bridge, the clock's service, the two sockets, the two memory files and the three GPU devices. By hand, copy `mmio-base` and `iomem-base` from what it prints for your PC, and `vendor-id` and `device-id` on `gpupv-render` if it prints them. `bus=pcie.0,addr=` puts the render device where Guesthouse had it. Without it, Windows found the device at a new address and installed its driver again by itself.
+- `args:` holds the GPU's words from `guesthouse-vm command NAME`, in its order: the bridge, the clock's service, the two sockets, the two memory files and the three GPU devices. With Guesthouse 0.16 or later, the agent's serial controller follows. By hand, copy `mmio-base` and `iomem-base` from what it prints for your PC, and `vendor-id` and `device-id` on `gpupv-render` if it prints them. `bus=pcie.0,addr=` puts the render device where Guesthouse had it. Without it, Windows found the device at a new address and installed its driver again by itself.
 - `memory:` is in MiB, and has to match the RAM backend's `size=` and the daemon's `GUESTHOUSE_RAM`. Proxmox passes `-m` from it, and `-machine memory-backend=ram0` makes the file the guest's RAM.
 - `balloon: 0`, as the RAM file is taken whole at the start. A balloon wasn't tried.
 - `vga: std` shows the firmware and the boot. After that, Windows draws its desktop on Guesthouse's display driver, and Proxmox's console stays black. Use Remote Desktop or another remote desktop program.
@@ -213,7 +235,7 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - **Proxmox doesn't count the guest's RAM.** It's a file in `/dev/shm`, so Proxmox shows a VM using under 100 MiB, while the whole of its RAM is taken from the start. Leave room for it yourself, and in `/dev/shm`, which is half the RAM by default.
 - **The three RAM sizes go together.** `memory:`, the `size=` of the RAM backend and `GUESTHOUSE_RAM`. `setup-vm.sh` sets all three, and the hookscript refuses to start a VM when they differ, so what QEMU does then wasn't seen.
 - **A restore to another VM ID** keeps the old ID wherever `args:` has it, as in the memory files' names above, and has no file in `/etc/guesthouse/proxmox`. `setup-vm.sh` for the new ID should put both right, which hasn't been tried.
-- **A start that QEMU refuses** ends with an error in Proxmox's task, after the hookscript has started the daemon. When that happened here, on a wrong device word in `args:`, the daemon saw QEMU go and ended by itself 5 seconds later, and the memory files were gone. A daemon that's left is stopped by the VM's next start, or by `systemctl stop guesthouse-daemon-VMID`.
+- **A start that QEMU refuses** ends with an error in Proxmox's task, after the hookscript has started the daemon. When that happened here, on a wrong device word in `args:`, the daemon saw QEMU go and ended by itself 5 seconds later, and the memory files were gone. A daemon that's left is stopped by the VM's next start, or by `systemctl stop guesthouse-daemon-VMID`. A start cut off before QEMU, as when `qm start` itself was ended, leaves the daemon and both memory files, which hold the guest's RAM, the same way. That happened here once, and the next start took over.
 - **Remote Desktop on a bridge.** Guesthouse sets Windows' firewall up for its own network, and lets port 3389 in only from 10.0.2.2, the host there. A VM on a Proxmox bridge has no such host, so Remote Desktop from the LAN stays shut until a rule in Windows lets it in. A tester on Proxmox ran into this after `--remote-desktop on`. Proxmox's console is black after the boot, and Windows+P with Duplicate put the desktop there for him.
 - **Removing a VM** leaves its file in `/etc/guesthouse/proxmox`, and `setup-vm.sh` counts its slot as taken until the file goes.
 - **Four daemons at most** for one user at a time, one in each slot, and Guesthouse's own machines use the same slots.
@@ -222,7 +244,7 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 ## Not tried
 
 - `hookscript.sh` itself at a reboot of the host, and for a backup. Both ran with the hookscript it was written from.
-- `setup-vm.sh` for more than one VM, for a VM that isn't a copy of a Guesthouse machine, and for a machine that Guesthouse put on NVMe, whose render device may have been at another address.
+- `setup-vm.sh` for more than one VM, and for a VM that isn't a copy of a Guesthouse machine.
 - NVIDIA and Intel cards, and AMD cards other than the 780M.
 - Live migration, HA and clusters, snapshots with or without RAM, suspend to disk, memory hotplug and the balloon.
 - Linux guests this way.
