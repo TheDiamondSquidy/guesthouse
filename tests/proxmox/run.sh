@@ -1,10 +1,12 @@
 #!/bin/bash
-# Tests packaging/proxmox/guesthouse-pve.sh check on made-up hosts, with no root and no Proxmox.
+# Tests packaging/proxmox/guesthouse-pve.sh check and host on made-up hosts, with no root and no Proxmox.
 #
 # Each test gets a folder with a host of its own in it: the files under /sys, /proc and /etc that the script
 # reads, and stand-ins for the programs it runs (pveversion, dpkg-query, apt-cache, apt-mark, QEMU, runuser
-# and df), which answer from files in the folder. The host starts as one that has run, and each test changes
-# the one thing it's about.
+# and df, and for host useradd, usermod, loginctl, curl, gpg, apt-get, update-grub and proxmox-boot-tool),
+# which answer from files in the folder. Those that would change the host write what they were asked to
+# calls, and change the made-up host as the real one would. The host starts as one that has run, and each
+# test changes the one thing it's about.
 #
 # Usage: tests/proxmox/run.sh [TEST...]. SHELL_UNDER_TEST names the shell, sh if not, as Proxmox's sh is dash.
 set -u
@@ -140,7 +142,18 @@ EOF
 [ "$1" = --compare-versions ] && [ "$3" = lt ] || exit 2
 [ "$2" != "$4" ] && [ "$(printf '%s\n%s\n' "$2" "$4" | sort -V | head -n 1)" = "$2" ]
 EOF
-    printf '#!/bin/sh\ncat "%s/policy"\n' "$S" >"$b/apt-cache"
+    cat >"$b/apt-cache" <<EOF
+#!/bin/sh
+# show --no-all-versions NAME=VERSION...: each 2 MB to fetch and 5 MB on disk. Anything else: the policy.
+if [ "\$1" = show ]; then
+    for p; do
+        case \$p in -* | show) continue ;; esac
+        printf 'Package: %s\nSize: 2000000\nInstalled-Size: 4883\n\n' "\${p%%=*}"
+    done
+    exit 0
+fi
+cat "$S/policy"
+EOF
     printf '#!/bin/sh\ncat "%s/devices"\n' "$S" >"$R/usr/bin/qemu-system-x86_64"
     chmod +x "$R/usr/bin/qemu-system-x86_64"
     printf '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted on\\ntmpfs 31777252 40560 31736692 1%% /dev/shm\\n"\n' >"$b/df"
@@ -150,12 +163,103 @@ EOF
 shift 3
 exec "$@"
 EOF
+    make_host_stand_ins
     chmod +x "$b"/*
+}
+
+# For host: each writes its words to calls, and does to the made-up host what the real one would.
+make_host_stand_ins() {
+    b=$T/bin
+    : >"$T/calls"
+    echo 80BE19F31995110352B875E22425E7C41C3ACA45 >"$S/key"
+    printf 'Inst guesthouse (0.11.0-1 pkg.ruxn.com:stable [amd64])\n' >"$S/apt-sim"
+    echo 0 >"$S/apt-sim-status"
+    cat >"$b/useradd" <<EOF
+#!/bin/sh
+echo "useradd \$*" >>"$T/calls"
+for u; do user=\$u; done
+uid=\$(awk -F: '\$3 >= 1000 && \$3 < 65534 { if (\$3 > m) m = \$3 } END { print (m ? m : 999) + 1 }' "$R/etc/passwd")
+echo "\$user:x:\$uid:\$uid::/home/\$user:/bin/bash" >>"$R/etc/passwd"
+mkdir -p "$R/home/\$user"
+EOF
+    cat >"$b/usermod" <<EOF
+#!/bin/sh
+# usermod -aG GROUP,GROUP -- USER
+echo "usermod \$*" >>"$T/calls"
+for u; do user=\$u; done
+for g in \$(echo "\$2" | tr , ' '); do
+    awk -F: -v OFS=: -v g="\$g" -v u="\$user" '\$1 == g { \$4 = \$4 == "" ? u : \$4 "," u } { print }' "$R/etc/group" >"$R/etc/group.new"
+    mv "$R/etc/group.new" "$R/etc/group"
+done
+EOF
+    printf '#!/bin/sh\necho "chown $*" >>"%s"\n' "$T/calls" >"$b/chown"
+    cat >"$b/loginctl" <<EOF
+#!/bin/sh
+echo "loginctl \$*" >>"$T/calls"
+touch "$R/var/lib/systemd/linger/\$2"
+EOF
+    cat >"$b/curl" <<EOF
+#!/bin/sh
+echo "curl \$*" >>"$T/calls"
+while [ \$# -gt 0 ]; do [ "\$1" = -o ] && out=\$2; shift; done
+printf 'made-up key %s\\n' "\$(cat "$S/key")" >"\$out"
+EOF
+    cat >"$b/gpg" <<'EOF'
+#!/bin/sh
+# --show-keys FILE: the made-up key's fingerprint.
+for f; do file=$f; done
+sed -n 's/^made-up key \(.*\)$/pub:-:255:22:0000000000000000:1795000000:::-:::scESC::::::23::0:\nfpr:::::::::\1:/p' "$file"
+EOF
+    # apt knows guesthouse once an update has read its repository, or when apt-known is there. Its dry runs
+    # change nothing, and go in a file of their own.
+    cat >"$b/apt-get" <<EOF
+#!/bin/sh
+if [ "\$1" = -s ]; then
+    echo "apt-get \$*" >>"$T/dry-runs"
+    if [ ! -e "$S/apt-known" ]; then
+        echo "E: Unable to locate package guesthouse"
+        exit 100
+    fi
+    cat "$S/apt-sim"
+    exit \$(cat "$S/apt-sim-status")
+fi
+echo "apt-get \$*" >>"$T/calls"
+case "\$1" in
+    update) [ ! -e "$R/etc/apt/sources.list.d/guesthouse.sources" ] || touch "$S/apt-known" ;;
+    install) echo "guesthouse ii 0.11.0-1" >>"$S/packages" ;;
+esac
+EOF
+    printf '#!/bin/sh\necho "update-grub $*" >>"%s"\n' "$T/calls" >"$b/update-grub"
+    printf '#!/bin/sh\necho "proxmox-boot-tool $*" >>"%s"\n' "$T/calls" >"$b/proxmox-boot-tool"
 }
 
 run_check() {
     status=0
     PATH="$T/bin:$PATH" GUESTHOUSE_PVE_ROOT="$T/root" "$SHELL_UNDER_TEST" "$SCRIPT" check "$@" >"$T/said" 2>&1 || status=$?
+}
+
+run_host() {
+    status=0
+    PATH="$T/bin:$PATH" GUESTHOUSE_PVE_ROOT="$T/root" "$SHELL_UNDER_TEST" "$SCRIPT" host "$@" >"$T/said" 2>&1 </dev/null || status=$?
+}
+
+called() {
+    grep -qF -- "$1" "$T/calls" || fail "it didn't run: $1"
+}
+
+not_called() {
+    ! grep -qF -- "$1" "$T/calls" || fail "it shouldn't have run: $1"
+}
+
+# A fresh Proxmox VE: no ordinary user, no Guesthouse, Landlock off, GRUB without proxmox-boot-tool.
+make_fresh_host() {
+    printf 'root:x:0:0::/root:/bin/bash\n' >"$R/etc/passwd"
+    printf 'kvm:x:103:\nrender:x:104:\n' >"$R/etc/group"
+    rm -rf "$R/home/alice" "$R/var/lib/systemd/linger/alice"
+    echo 'lockdown,capability,yama,apparmor' >"$R/sys/kernel/security/lsm"
+    echo 'BOOT_IMAGE=/boot/vmlinuz-7.0.14-30-pve root=/dev/mapper/pve-root ro quiet' >"$R/proc/cmdline"
+    mkdir -p "$R/etc/default" "$R/var/log"
+    printf 'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\nGRUB_CMDLINE_LINUX=""\n' >"$R/etc/default/grub"
 }
 
 # --- The tests ---
@@ -612,6 +716,35 @@ test_not_proxmox_stops_at_once() {
     exit_was 2
     said "this isn't a Proxmox VE host"
 }
+
+test_check_finds_guesthouse_from_its_package() {
+    rm -r "$R/home/alice/.local"
+    mkdir -p "$R/usr/libexec/guesthouse/guest"
+    printf '#!/bin/sh\n' >"$R/usr/libexec/guesthouse/guesthouse-vm"
+    printf 'version=0.11.0\n' >"$R/usr/libexec/guesthouse/RELEASE"
+    printf '#!/bin/sh\nprintf "check\\tok\\tVirtualization\\t/dev/kvm can be opened.\\t\\n"\n' >"$R/usr/libexec/guesthouse/guesthouse-check"
+    chmod +x "$R/usr/libexec/guesthouse/guesthouse-vm" "$R/usr/libexec/guesthouse/guesthouse-check"
+    run_check
+    exit_was 0
+    said "ok       Guesthouse, alice: 0.11.0, in /usr/libexec/guesthouse."
+    said "guesthouse-check: Virtualization"
+}
+
+test_check_says_a_package_wants_a_user() {
+    rm -r "$R/home/alice/.local"
+    printf 'kvm:x:103:\nrender:x:104:\n' >"$R/etc/group"
+    mkdir -p "$R/usr/libexec/guesthouse"
+    printf '#!/bin/sh\n' >"$R/usr/libexec/guesthouse/guesthouse-vm"
+    chmod +x "$R/usr/libexec/guesthouse/guesthouse-vm"
+    run_check
+    exit_was 1
+    said "Its package is installed, and no ordinary user is in the group kvm to use it."
+    said "guesthouse-pve.sh host --user NAME"
+}
+
+# host's tests, on the same made-up hosts.
+# shellcheck source=tests/proxmox/host-tests.sh
+. "$HERE/host-tests.sh"
 
 # --- Running them ---
 

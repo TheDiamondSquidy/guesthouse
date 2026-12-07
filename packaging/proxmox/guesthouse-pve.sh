@@ -1,21 +1,39 @@
 #!/bin/sh
-# Says what a Proxmox VE host has and lacks for Windows guests with Guesthouse's GPU, in the order to put it
-# right. It only reads: it changes nothing and opens no device, and of other programs it runs only
-# guesthouse-check, as its user, and QEMU, to list its devices. docs/proxmox.md says what each part is for.
+# Sets a Proxmox VE host up for Windows guests with Guesthouse's GPU, and says what it has and lacks.
+# docs/proxmox.md says what each part is for.
 #
 # Usage: packaging/proxmox/guesthouse-pve.sh check [--report]
+#        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--no-subscription] [--dry-run] [--yes]
 #
-# It runs as root on the host, as /etc/pve and the users' homes are root's to read. --report prints the same
-# without the names of users, the host and VMs, and without users' paths, for pasting into an issue. It ends
-# with 1 if something stops a VM from starting with the GPU, or stops Guesthouse from making the guest, with 0
-# if not, and with 2 if it can't tell.
+# Both run as root on the host, as /etc/pve and the users' homes are root's to read.
 #
-# GUESTHOUSE_PVE_ROOT puts a folder in front of every file it reads and of QEMU, so the tests can give it a
-# host of their own. The other programs it runs come from PATH.
+# check only reads: it changes nothing and opens no device, and of other programs it runs only
+# guesthouse-check, as its user, and QEMU, to list its devices. It says what the host has and lacks, in the
+# order to put it right. --report prints the same without the names of users, the host and VMs, and without
+# users' paths, for pasting into an issue. It ends with 1 if something stops a VM from starting with the GPU,
+# or stops Guesthouse from making the guest, with 0 if not, and with 2 if it can't tell.
+#
+# host does what check would say for the host itself, and only what isn't done yet: an ordinary user (NAME,
+# guesthouse if not given) in the groups kvm and render, with lingering on; Guesthouse's signed apt
+# repository and its package, unless the user has an install of install.sh's already; and Landlock on the
+# kernel's line. It shows each change and how to undo it, waits for yes, and writes what it did to
+# /var/log/guesthouse-pve.log. --dry-run shows the plan and stops, and --yes doesn't ask. It never reboots:
+# a new kernel line counts from the next boot, and it says so. It leaves pve-qemu-kvm and the VMs alone. It
+# stops before changing anything on a host in a cluster or with HA, or with Proxmox's enterprise repository
+# on and no subscription, as apt can't update then. With --no-subscription it turns that repository off
+# instead (Enabled: no), with the same as no-subscription in a file beside it, and keeps the old file. It
+# leaves a kernel line it can't change safely to be changed by hand. It ends with 0 when the host has everything or
+# got it, with 1 when a change failed or something is left to do by hand, and with 2 when it was a dry run
+# or the answer was no.
+#
+# GUESTHOUSE_PVE_ROOT puts a folder in front of every file it reads or writes and of QEMU, so the tests can
+# give it a host of their own. The other programs it runs come from PATH.
 set -u
 export LC_ALL=C
 
 ROOT=${GUESTHOUSE_PVE_ROOT:-}
+# The folder of this script, where its parts are. A link to it leads there too.
+HERE=$(CDPATH='' cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
 # The cards Windows has run on with GPU-PV under Proxmox, as docs/proxmox.md has them. Which cards Guesthouse
 # itself knows is guesthouse-check's to say, and this asks it.
 PROXMOX_RAN_CARDS='1002:15bf'
@@ -28,6 +46,9 @@ SWTPM_RULE='owner /run/user/[0-9]*/guesthouse/** rwk,'
 SWTPM_SOCKET_RULE='unix (send, receive) type=stream addr=none,'
 # How long guesthouse-check may take. It reads files and asks no one, so it's done in a second.
 CHECK_SECONDS=60
+# Where Guesthouse's Debian package puts the release, for every user. An install of install.sh's is in a
+# user's home and comes first for that user, as the app has it.
+PACKAGE_PROGRAM=/usr/libexec/guesthouse
 
 # The results are kept split by the unit separator, as a tab would let read join empty fields.
 sep=$(printf '\037')
@@ -153,15 +174,22 @@ enterprise_sources() {
     done
 }
 
+# Whether the host has an active subscription, with which the enterprise repositories work.
+subscribed() {
+    pvesubscription get 2>/dev/null | grep -qix 'status: *active'
+}
+
 # A fresh Proxmox VE has its enterprise repositories on. Without a subscription apt update fails at them,
 # and nothing can be installed until they're off.
 check_sources() {
     enterprise=$(enterprise_sources | tr '\n' ' ' | sed 's/ $//')
-    if [ -n "$enterprise" ]; then
-        warning "Package sources" "Proxmox's enterprise repository is on, in $enterprise." \
-            "Without a subscription apt update fails at it. Turn it off (Enabled: no) and add pve-no-subscription, as Proxmox's docs on package repositories say."
-    else
+    if [ -z "$enterprise" ]; then
         ok "Package sources" "No enterprise repository is on."
+    elif subscribed; then
+        ok "Package sources" "Proxmox's enterprise repository is on, in $enterprise, with a subscription."
+    else
+        warning "Package sources" "Proxmox's enterprise repository is on, in $enterprise." \
+            "Without a subscription apt update fails at it. host --no-subscription turns it off (Enabled: no) and adds the no-subscription one, as Proxmox's docs on package repositories say."
     fi
 }
 
@@ -281,19 +309,30 @@ EOF
 
 # How the kernel's line is changed. proxmox-boot-tool keeps the boot partitions of a ZFS root in step, with
 # systemd-boot on UEFI, which reads /etc/kernel/cmdline, or with GRUB, which reads /etc/default/grub.
-boot_loader() {
+# boot_kind says which: systemd-boot, pbt-grub (GRUB through proxmox-boot-tool) or grub.
+boot_kind() {
     uuids=$(file /etc/kernel/proxmox-boot-uuids)
     if [ -s "$uuids" ] && [ -d "$(file /sys/firmware/efi)" ] && [ -f "$(file /etc/kernel/cmdline)" ] &&
         ! grep -qw grub "$uuids"; then
-        printf 'Add %s to /etc/kernel/cmdline, run proxmox-boot-tool refresh' "$1"
+        printf 'systemd-boot'
     elif [ -s "$uuids" ]; then
-        printf 'Add %s to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run proxmox-boot-tool refresh' "$1"
+        printf 'pbt-grub'
     else
-        printf 'Add %s to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run update-grub' "$1"
+        printf 'grub'
     fi
 }
 
+boot_loader() {
+    case $(boot_kind) in
+        systemd-boot) printf 'Add %s to /etc/kernel/cmdline, run proxmox-boot-tool refresh' "$1" ;;
+        pbt-grub) printf 'Add %s to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run proxmox-boot-tool refresh' "$1" ;;
+        *) printf 'Add %s to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run update-grub' "$1" ;;
+    esac
+}
+
 # The list for lsm=: the modules running now, with Landlock first. capability is always on and isn't named.
+# It's the running list and not the kernel's CONFIG_LSM, which on Proxmox's kernel 7.0 still names integrity,
+# a module it no longer has: it runs ima and evm instead.
 lsm_line() {
     printf 'lsm=landlock'
     printf '%s\n' "$1" | tr ',' '\n' | grep -vx -e capability -e landlock -e '' | while IFS= read -r name; do
@@ -391,10 +430,16 @@ check_qemu() {
 
 # --- Guesthouse ---
 
-# The users with a Guesthouse in their home, one "name uid home" on each line.
+# The users with a Guesthouse, one "name uid home program" on each line: those with an install of
+# install.sh's in their home, and, when Guesthouse's package is installed, those in the group kvm, as
+# host sets them up. A user's own install comes first for them.
 guesthouse_users() {
     awk -F: '$3 >= 1000 && $3 < 65534 { print $1, $3, $6 }' "$(file /etc/passwd)" 2>/dev/null | while read -r name uid home; do
-        [ -x "$(file "$home/.local/lib/guesthouse/current/guesthouse-vm")" ] && printf '%s %s %s\n' "$name" "$uid" "$home"
+        if [ -x "$(file "$home/.local/lib/guesthouse/current/guesthouse-vm")" ]; then
+            printf '%s %s %s %s\n' "$name" "$uid" "$home" "$home/.local/lib/guesthouse/current"
+        elif [ -x "$(file "$PACKAGE_PROGRAM/guesthouse-vm")" ] && in_group "$name" kvm; then
+            printf '%s %s %s %s\n' "$name" "$uid" "$home" "$PACKAGE_PROGRAM"
+        fi
     done
 }
 
@@ -406,12 +451,17 @@ in_group() {
 check_guesthouse() {
     users=$(guesthouse_users)
     if [ -z "$users" ]; then
-        fail "Guesthouse" "No user here has it installed." \
-            "It's installed by an ordinary user, with lingering on and in the groups kvm and render, as docs/headless.md says."
+        if [ -x "$(file "$PACKAGE_PROGRAM/guesthouse-vm")" ]; then
+            fail "Guesthouse" "Its package is installed, and no ordinary user is in the group kvm to use it." \
+                "packaging/proxmox/guesthouse-pve.sh host --user NAME sets one up."
+        else
+            fail "Guesthouse" "No user here has it installed." \
+                "packaging/proxmox/guesthouse-pve.sh host sets up a user and installs it. By hand: an ordinary user, with lingering on and in the groups kvm and render, as docs/headless.md says."
+        fi
         return
     fi
-    while read -r name uid home; do
-        one_user "$name" "$uid" "$home"
+    while read -r name uid home program; do
+        one_user "$name" "$uid" "$home" "$program"
     done <<EOF
 $users
 EOF
@@ -419,9 +469,8 @@ EOF
 
 # What a user's Guesthouse has, and what its own guesthouse-check says, run as the user.
 one_user() {
-    name=$1 uid=$2 home=$3
+    name=$1 uid=$2 home=$3 program=$4
     who=$(shown "$name")
-    program=$home/.local/lib/guesthouse/current
     release=$(sed -n 's/^version=//p' "$(file "$program/RELEASE")" 2>/dev/null)
     ok "Guesthouse, $who" "${release:-an unnamed version}, in $program."
     missing=''
@@ -479,7 +528,7 @@ check_swtpm_rule() {
         ok "swtpm's AppArmor rules" "Both of Guesthouse's lines are there."
     else
         fail "swtpm's AppArmor rules" "/etc/apparmor.d/local/usr.bin.swtpm lacks Guesthouse's lines." \
-            "Guesthouse's installer adds them only when swtpm is there before it runs. Run install.sh again."
+            "Guesthouse's installer adds them only when swtpm is there before it runs. Run install.sh again, or reinstall Guesthouse's package."
     fi
 }
 
@@ -748,13 +797,14 @@ check() {
 }
 
 main() {
-    [ $# -gt 0 ] || die "name what to do: check."
+    [ $# -gt 0 ] || die "name what to do: check or host."
     command=$1
     shift
     case $command in
         check) check "$@" ;;
+        host) . "$HERE/guesthouse-pve-host.sh" && host "$@" ;;
         -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" ;;
-        *) die "there's no $command. There's check." ;;
+        *) die "there's no $command. There are check and host." ;;
     esac
 }
 
