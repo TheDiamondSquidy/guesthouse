@@ -18,12 +18,25 @@
 //! What is left here is a frame that found no free slot: the newest picture is then owed to the
 //! readers, and handed out as soon as a slot is free again, [`LOOK_EVERY`] at most, even if the
 //! guest shows nothing new.
+//!
+//! Kosmodrom's display (Mesa's `bridge/remote/PROTOCOL.md` section 7, protocol 1.7): a guest may
+//! show a surface without telling the device's display ([`Shown::Surface`], from the dylib's ring
+//! thread). The picture is then that surface's, copied on the GPU into a slot as the display's own
+//! frame is drawn into one, and each such word is answered ([`Show::told`]) once its copy is
+//! committed, or at once if nothing can be shown for it. The device's display takes over again
+//! with its next frame.
+//!
+//! Since protocol 1.8 a guest may make Kosmodrom all of its display. Such a surface may then be of
+//! any size: the slots are made anew for it here, as they are when the device's display tells of a
+//! new size. The cursor comes the same way ([`Shown::Cursor`], with [`Shown::CursorGlyph`] for its
+//! picture), and a surface the guest gives up is let go of ([`Shown::Forget`]), so that the mapper
+//! can unmap it without a frame of the device's.
 
-use guesthouse_pvg_sys::{FrameSource, Glyph};
+use guesthouse_pvg_sys::{FrameSource, Glyph, Showing, ShownSurface};
 use std::ffi::{CString, c_char, c_void};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How often the thread tries again to hand out a picture that found no free slot, while the
@@ -33,6 +46,9 @@ pub const LOOK_EVERY: Duration = Duration::from_millis(20);
 /// starving readers of the 8-slot pool.
 const MAX_IN_FLIGHT: usize = 2;
 const ERROR_ROOM: usize = 256;
+/// The format of a surface shown through Kosmodrom's display, as the device's display names it:
+/// four bytes a pixel, blue first.
+const FORMAT_BGRA: u32 = 0x4247_5241;
 
 unsafe extern "C" {
     fn pvg_export_open(name: *const c_char, error: *mut c_char, room: usize) -> *mut c_void;
@@ -75,13 +91,40 @@ unsafe extern "C" {
     fn pvg_export_cursor_state(export: *mut c_void, x: i32, y: i32, shown: bool);
     fn pvg_export_counts(export: *mut c_void, sent: *mut u64, dropped: *mut u64);
     fn pvg_export_readers(export: *mut c_void) -> u32;
+    fn pvg_export_copy_slot(
+        export: *mut c_void,
+        slot: i32,
+        pixels: *mut u8,
+        room: usize,
+        width: *mut u32,
+        height: *mut u32,
+    ) -> bool;
     fn pvg_export_close(export: *mut c_void);
 }
+
+/// The answer to a guest's word that a surface is shown: its `seq`, and whether its picture went
+/// out. Called once for the newest word at least, from the export's thread.
+pub type ShowTold = Arc<dyn Fn(u64, bool) + Send + Sync>;
+
+/// A surface Kosmodrom's display shows from now on. Every field is the guest's word.
+pub struct Show {
+    pub surface: ShownSurface,
+    /// Counts the guest's shows; the answer names it.
+    pub seq: u64,
+    pub told: ShowTold,
+}
+
+/// A picture copied out of a slot: width, height, and four bytes a pixel, blue first.
+pub type Copied = Option<(u32, u32, Vec<u8>)>;
 
 /// What the device tells the export, from its own threads.
 pub enum Shown {
     /// The guest showed a new picture.
     Frame,
+    /// The guest showed a surface through Kosmodrom's display.
+    Surface(Show),
+    /// The control socket asks for the picture last copied from such a surface.
+    Copy(Sender<Copied>),
     /// An async export command buffer finished on the GPU.
     Completed,
     /// The guest's picture has this size and format from now on.
@@ -92,6 +135,10 @@ pub enum Shown {
     CursorVisible(bool),
     /// The guest moved its cursor.
     CursorMoved,
+    /// Kosmodrom's display: where the cursor's hot spot is and whether the cursor shows.
+    Cursor { x: i32, y: i32, shown: bool },
+    /// Kosmodrom's display: the guest gives up the surface with this mapping id.
+    Forget(u32),
     /// The process is ending: the thread lets go of the display's picture and ends.
     Stop,
 }
@@ -204,6 +251,25 @@ impl Publisher {
 
     /// Frame messages sent to readers, those a reader's queue had no room for, and how many
     /// readers there are.
+    /// The slot's picture, copied out.
+    fn copy_slot(&self, index: i32, width: u32, height: u32) -> Copied {
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let (mut wide, mut high) = (0, 0);
+        // SAFETY: the publisher is live, the buffer is as long as it says, and both numbers are
+        // the call's to write.
+        let copied = unsafe {
+            pvg_export_copy_slot(
+                self.0,
+                index,
+                pixels.as_mut_ptr(),
+                pixels.len(),
+                &raw mut wide,
+                &raw mut high,
+            )
+        };
+        (copied && (wide, high) == (width, height)).then_some((wide, high, pixels))
+    }
+
     fn counts(&self) -> (u64, u64, u32) {
         let (mut sent, mut dropped) = (0, 0);
         // SAFETY: the publisher is live, and both numbers are the call's to write.
@@ -235,18 +301,32 @@ pub struct Counts {
     pub dropped: AtomicU64,
     /// Frames the display would not draw into a slot, such as one of the size before.
     pub failed: AtomicU64,
+    /// Surfaces shown through Kosmodrom's display, and those of them that were not: no such
+    /// surface, or not of the picture's size.
+    pub shown: AtomicU64,
+    pub show_refused: AtomicU64,
+    /// Whether the picture is now such a surface's, not the device's display's.
+    pub by_kosm: AtomicBool,
+    /// The slots' size, width above height; 0 before there are slots.
+    pub size: AtomicU64,
+    /// Words of the cursor that came through Kosmodrom's display.
+    pub cursors: AtomicU64,
 }
 
 impl Counts {
     /// The counts as the `status` line shows them.
     pub fn line(&self) -> String {
         format!(
-            " readers {} published {} skipped {} dropped {} failed {}",
+            " readers {} published {} skipped {} dropped {} failed {} kosm {} shown {} refused {} cursor {}",
             self.readers.load(Ordering::Relaxed),
             self.published.load(Ordering::Relaxed),
             self.skipped.load(Ordering::Relaxed),
             self.dropped.load(Ordering::Relaxed),
             self.failed.load(Ordering::Relaxed),
+            if self.by_kosm.load(Ordering::Relaxed) { "on" } else { "off" },
+            self.shown.load(Ordering::Relaxed),
+            self.show_refused.load(Ordering::Relaxed),
+            self.cursors.load(Ordering::Relaxed),
         )
     }
 }
@@ -260,6 +340,8 @@ enum Outcome {
     NoSlot,
     /// The display drew nothing: the picture changed size, or there is none yet.
     NotDrawn,
+    /// The surface Kosmodrom's display was to show is not there, or not of the slots' size.
+    Refused,
 }
 
 /// When the newest picture is owed to the readers. No calls in it, so it can be tested alone.
@@ -291,7 +373,7 @@ impl Plan {
         match outcome {
             Outcome::Published => self.owed = false,
             Outcome::NoSlot => self.owed = true,
-            Outcome::NotDrawn => {
+            Outcome::NotDrawn | Outcome::Refused => {
                 // Not again until the guest shows something: the display would say no again.
                 self.picture = false;
                 self.owed = false;
@@ -310,6 +392,24 @@ struct Export {
     plan: Plan,
     cursor_shown: bool,
     cursor_dirty: bool,
+    /// Where the cursor is, while Kosmodrom's display says so and not the device's.
+    kosm_cursor: Option<(i32, i32)>,
+    /// The slots' size, if there are slots.
+    size: Option<(u32, u32)>,
+    /// The surface Kosmodrom's display shows, while the picture is not the device's display's.
+    surface: Option<ShownSurface>,
+    /// The guest's newest word of such a surface that has no answer yet.
+    untold: Option<(u64, ShowTold)>,
+    /// The slot the last surface's copy went into and its picture's size, once the GPU is done
+    /// with it: (index, width, height), or none. For the control socket's `frame`.
+    copied: Arc<Mutex<Option<(i32, u32, u32)>>>,
+}
+
+impl Drop for Export {
+    fn drop(&mut self) {
+        // The thread ends: no texture stays over a guest's surface.
+        self.source.forget_shown();
+    }
 }
 
 impl Export {
@@ -319,6 +419,17 @@ impl Export {
         if self.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
             return Outcome::NoSlot;
         }
+        if let Some(surface) = self.surface
+            && self.size != Some((surface.width, surface.height))
+        {
+            // A surface of another size than the slots: the display is all Kosmodrom's, and the
+            // device's display tells of no size. The slots are made anew once no copy is on its
+            // way into the old ones; until then the picture is owed.
+            if self.in_flight.load(Ordering::Acquire) > 0 {
+                return Outcome::NoSlot;
+            }
+            self.new_slots(surface.width, surface.height, FORMAT_BGRA);
+        }
         let Some(slot) = self.publisher.acquire() else {
             return Outcome::NoSlot;
         };
@@ -326,12 +437,14 @@ impl Export {
         let in_flight = Arc::clone(&self.in_flight);
         in_flight.fetch_add(1, Ordering::AcqRel);
 
-        let committed = if let Some((event, signal_value)) = self.publisher.next_gpu_event() {
+        let surface = self.surface;
+        let copied = Arc::clone(&self.copied);
+        let drawn = if let Some((event, signal_value)) = self.publisher.next_gpu_event() {
             let host_time = Publisher::now();
             let seq_cell = Arc::new(AtomicU64::new(0));
             let ready_publisher = Arc::clone(&self.publisher);
             let ready_seq = Arc::clone(&seq_cell);
-            let ready = Box::new(move || {
+            let ready: Box<dyn FnOnce() + Send> = Box::new(move || {
                 let seq = ready_publisher.publish_gpu(index, generation, host_time, signal_value);
                 ready_seq.store(seq, Ordering::Release);
             });
@@ -345,13 +458,31 @@ impl Export {
                 done_publisher.complete_gpu(index, generation, host_time, seq, completed);
                 if !completed {
                     done_counts.failed.fetch_add(1, Ordering::Relaxed);
+                } else if let Some(surface) = surface {
+                    note_copied(&copied, index, surface);
                 }
                 done_flight.fetch_sub(1, Ordering::Release);
                 let _ = done_wake.send(Shown::Completed);
             });
             // SAFETY: `slot.texture` and `event` stay alive on `Publisher` until `drain_in_flight`
             // finishes after `done` runs.
-            unsafe { self.source.draw_into_async_event(slot.texture, event, signal_value, ready, done) }
+            unsafe {
+                match surface {
+                    Some(surface) => self.source.show_surface_async(
+                        surface,
+                        slot.texture,
+                        Some((event, signal_value, ready)),
+                        done,
+                    ),
+                    None => {
+                        if self.source.draw_into_async_event(slot.texture, event, signal_value, ready, done) {
+                            Showing::Committed
+                        } else {
+                            Showing::Failed
+                        }
+                    }
+                }
+            }
         } else {
             let publisher = Arc::clone(&self.publisher);
             let counts = Arc::clone(&self.counts);
@@ -359,6 +490,9 @@ impl Export {
             let done = Box::new(move |completed: bool| {
                 if completed {
                     publisher.publish_slot(index, generation);
+                    if let Some(surface) = surface {
+                        note_copied(&copied, index, surface);
+                    }
                 } else {
                     publisher.cancel_slot(index, generation);
                     counts.failed.fetch_add(1, Ordering::Relaxed);
@@ -368,15 +502,103 @@ impl Export {
             });
             // SAFETY: the texture is the slot's, made on the display's device with the usage it
             // asked for, BGRA, and stays alive until all in-flight work drains before `resize` or drop.
-            unsafe { self.source.draw_into_async(slot.texture, done) }
+            unsafe {
+                match surface {
+                    Some(surface) => self.source.show_surface_async(surface, slot.texture, None, done),
+                    None => {
+                        if self.source.draw_into_async(slot.texture, done) {
+                            Showing::Committed
+                        } else {
+                            Showing::Failed
+                        }
+                    }
+                }
+            }
         };
 
-        if committed {
-            Outcome::Published
-        } else {
-            self.in_flight.fetch_sub(1, Ordering::Release);
-            self.publisher.cancel(slot);
-            Outcome::NotDrawn
+        if drawn == Showing::Committed {
+            return Outcome::Published;
+        }
+        self.in_flight.fetch_sub(1, Ordering::Release);
+        self.publisher.cancel(slot);
+        // A surface Metal gave no command buffer for is refused too: the device shows the next.
+        if surface.is_some() { Outcome::Refused } else { Outcome::NotDrawn }
+    }
+
+    /// The picture is the device's display's again: its frame, a new size, or a surface that was
+    /// refused. A word of a surface still without an answer gets it, so no flip waits for one.
+    fn display_takes_over(&mut self, shown: bool) {
+        if self.surface.take().is_some() {
+            self.source.forget_shown();
+        }
+        *self.copied.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.counts.by_kosm.store(false, Ordering::Relaxed);
+        if let Some((seq, told)) = self.untold.take() {
+            told(seq, shown);
+        }
+    }
+
+    /// Takes a word that the guest shows a new picture: the device's display's frame, or a
+    /// surface through Kosmodrom's display. Of several, the last says whose picture it is, and
+    /// only the last surface's word is answered.
+    fn take(&mut self, event: Shown) {
+        match event {
+            Shown::Surface(show) => {
+                self.surface = Some(show.surface);
+                self.untold = Some((show.seq, show.told));
+                self.counts.by_kosm.store(true, Ordering::Relaxed);
+            }
+            _ => self.display_takes_over(true),
+        }
+        self.plan.frame();
+    }
+
+    /// New slots of this size, and no copy of a surface in any of them.
+    fn new_slots(&mut self, width: u32, height: u32, format: u32) {
+        *self.copied.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let made = self.publisher.resize(&self.source, width, height, format);
+        eprintln!("pvg-host: {made} slots of {width} by {height} (format {format:#x}) for the frame export");
+        self.size = (made > 0).then_some((width, height));
+        self.counts.size.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
+    }
+
+    /// The guest gives up a surface: nothing more is read from it, and the texture kept over it
+    /// is let go of. If it is the one on show, its picture stays the one last handed out.
+    fn forget(&mut self, mapping: u32) {
+        if self.surface.is_some_and(|surface| surface.mapping == mapping) {
+            self.surface = None;
+            self.plan.tried(&Outcome::NotDrawn);
+        }
+        self.source.forget_surface(mapping);
+    }
+
+    /// Answers the control socket's `frame`: the last surface's picture, out of its slot.
+    fn copy(&self, to: &Sender<Copied>) {
+        let last = *self.copied.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let picture = last.and_then(|(index, width, height)| self.publisher.copy_slot(index, width, height));
+        let _ = to.send(picture);
+    }
+
+    /// The next word for the thread, within `LOOK_EVERY`. A `frame` of the control socket's is
+    /// answered on the way, and a surface given up is let go of.
+    fn next(&mut self, shown: &Receiver<Shown>) -> Result<Shown, RecvTimeoutError> {
+        loop {
+            match shown.recv_timeout(LOOK_EVERY) {
+                Ok(Shown::Copy(to)) => self.copy(&to),
+                Ok(Shown::Forget(mapping)) => self.forget(mapping),
+                other => return other,
+            }
+        }
+    }
+
+    /// The next word if one waits.
+    fn next_now(&mut self, shown: &Receiver<Shown>) -> Option<Shown> {
+        loop {
+            match shown.try_recv() {
+                Ok(Shown::Copy(to)) => self.copy(&to),
+                Ok(Shown::Forget(mapping)) => self.forget(mapping),
+                other => return other.ok(),
+            }
         }
     }
 
@@ -385,9 +607,19 @@ impl Export {
         match outcome {
             Outcome::NoSlot if from_guest => self.counts.skipped.fetch_add(1, Ordering::Relaxed),
             Outcome::NotDrawn => self.counts.failed.fetch_add(1, Ordering::Relaxed),
+            Outcome::Refused => self.counts.show_refused.fetch_add(1, Ordering::Relaxed),
             _ => 0,
         };
         self.plan.tried(&outcome);
+        if outcome == Outcome::Refused {
+            // The guest hears of it and sends its next frame through the device.
+            self.display_takes_over(false);
+        } else if let Some((seq, told)) = self.untold.take() {
+            // Its copy is committed, or the readers hold every slot and it is owed to them: the
+            // guest's flip waits for neither the GPU nor a reader.
+            self.counts.shown.fetch_add(1, Ordering::Relaxed);
+            told(seq, true);
+        }
     }
 
     /// Takes rmframes' own counts, which its queue moves on after a frame is published.
@@ -402,10 +634,20 @@ impl Export {
         match event {
             Shown::CursorGlyph(glyph) => self.publisher.set_cursor_glyph(&glyph),
             Shown::CursorVisible(shown) => {
+                self.kosm_cursor = None;
                 self.cursor_shown = shown;
                 self.cursor_dirty = true;
             }
-            Shown::CursorMoved => self.cursor_dirty = true,
+            Shown::CursorMoved => {
+                self.kosm_cursor = None;
+                self.cursor_dirty = true;
+            }
+            Shown::Cursor { x, y, shown } => {
+                self.counts.cursors.fetch_add(1, Ordering::Relaxed);
+                self.kosm_cursor = Some((x, y));
+                self.cursor_shown = shown;
+                self.cursor_dirty = true;
+            }
             _ => {}
         }
     }
@@ -413,7 +655,8 @@ impl Export {
     fn flush_cursor(&mut self) {
         if self.cursor_dirty {
             self.cursor_dirty = false;
-            let (x, y) = self.source.cursor();
+            // Whoever told last says where it is: Kosmodrom's display, or the device's.
+            let (x, y) = self.kosm_cursor.unwrap_or_else(|| self.source.cursor());
             self.publisher.set_cursor_state(x, y, self.cursor_shown);
         }
     }
@@ -427,11 +670,17 @@ impl Export {
     ) -> bool {
         let mut stopped = false;
         while self.in_flight.load(Ordering::Acquire) > 0 {
-            match shown.recv_timeout(LOOK_EVERY) {
+            match self.next(shown) {
                 Ok(Shown::Completed) => self.count(),
-                Ok(Shown::Frame) => self.plan.frame(),
+                Ok(ev @ (Shown::Frame | Shown::Surface(_))) => self.take(ev),
+                Ok(Shown::Copy(_) | Shown::Forget(_)) => {}
                 Ok(Shown::Size(width, height, format)) => *pending_size = Some((width, height, format)),
-                Ok(ev @ (Shown::CursorGlyph(_) | Shown::CursorVisible(_) | Shown::CursorMoved)) => {
+                Ok(
+                    ev @ (Shown::CursorGlyph(_)
+                    | Shown::CursorVisible(_)
+                    | Shown::CursorMoved
+                    | Shown::Cursor { .. }),
+                ) => {
                     self.note_cursor(ev);
                     self.flush_cursor();
                 }
@@ -453,8 +702,10 @@ impl Export {
             height = h;
             format = fmt;
         }
-        let made = self.publisher.resize(&self.source, width, height, format);
-        eprintln!("pvg-host: {made} slots of {width} by {height} (format {format:#x}) for the frame export");
+        // A surface of the size before is not shown in the new slots: the device's display has
+        // the picture, as it is the device that told of the size.
+        self.display_takes_over(false);
+        self.new_slots(width, height, format);
         self.plan.resized();
         false
     }
@@ -463,7 +714,8 @@ impl Export {
     fn run(mut self, shown: &Receiver<Shown>) {
         let mut unused_size = None;
         loop {
-            match shown.recv_timeout(LOOK_EVERY) {
+            match self.next(shown) {
+                Ok(Shown::Copy(_) | Shown::Forget(_)) => {}
                 Ok(Shown::Size(width, height, format)) => {
                     if self.resize(shown, width, height, format) {
                         self.drain_in_flight(shown, &mut unused_size);
@@ -479,12 +731,17 @@ impl Export {
                         self.try_now(false);
                     }
                 }
-                Ok(ev @ (Shown::CursorGlyph(_) | Shown::CursorVisible(_) | Shown::CursorMoved)) => {
+                Ok(
+                    ev @ (Shown::CursorGlyph(_)
+                    | Shown::CursorVisible(_)
+                    | Shown::CursorMoved
+                    | Shown::Cursor { .. }),
+                ) => {
                     self.note_cursor(ev);
-                    while let Ok(queued) = shown.try_recv() {
+                    while let Some(queued) = self.next_now(shown) {
                         match queued {
-                            Shown::Frame => {
-                                self.plan.frame();
+                            ev @ (Shown::Frame | Shown::Surface(_)) => {
+                                self.take(ev);
                                 self.try_now(true);
                                 break;
                             }
@@ -511,17 +768,23 @@ impl Export {
                     }
                     self.flush_cursor();
                 }
-                Ok(Shown::Frame) => {
+                Ok(first @ (Shown::Frame | Shown::Surface(_))) => {
                     // Of frames that piled up only the newest matters: they are all the
-                    // display's current picture by now.
+                    // display's current picture by now, and of surfaces the last is the one on
+                    // show.
+                    self.take(first);
                     let mut next = None;
-                    while let Ok(event) = shown.try_recv() {
+                    while let Some(event) = self.next_now(shown) {
                         match event {
                             Shown::Size(..) | Shown::Stop => {
                                 next = Some(event);
                                 break;
                             }
-                            ev @ (Shown::CursorGlyph(_) | Shown::CursorVisible(_) | Shown::CursorMoved) => {
+                            ev @ (Shown::Frame | Shown::Surface(_)) => self.take(ev),
+                            ev @ (Shown::CursorGlyph(_)
+                            | Shown::CursorVisible(_)
+                            | Shown::CursorMoved
+                            | Shown::Cursor { .. }) => {
                                 self.note_cursor(ev);
                             }
                             _ => {}
@@ -534,17 +797,13 @@ impl Export {
                             return;
                         }
                         Some(Shown::Size(width, height, format)) => {
-                            self.plan.frame();
                             self.try_now(true);
                             if self.resize(shown, width, height, format) {
                                 self.drain_in_flight(shown, &mut unused_size);
                                 return;
                             }
                         }
-                        _ => {
-                            self.plan.frame();
-                            self.try_now(true);
-                        }
+                        _ => self.try_now(true),
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -561,6 +820,12 @@ impl Export {
             self.count();
         }
     }
+}
+
+/// Remembers the slot a surface's copy is in, once the GPU is done with it.
+fn note_copied(copied: &Mutex<Option<(i32, u32, u32)>>, index: i32, surface: ShownSurface) {
+    *copied.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some((index, surface.width, surface.height));
 }
 
 /// Starts the export's thread over the display's picture. It ends when it is told
@@ -582,6 +847,11 @@ pub fn start(
         plan: Plan::default(),
         cursor_shown: false,
         cursor_dirty: false,
+        kosm_cursor: None,
+        size: None,
+        surface: None,
+        untold: None,
+        copied: Arc::new(Mutex::new(None)),
     };
     let thread = std::thread::spawn(move || export.run(&shown));
     (counts, thread)
@@ -643,6 +913,9 @@ mod tests {
         counts.readers.store(2, Ordering::Relaxed);
         counts.published.store(3, Ordering::Relaxed);
         counts.skipped.store(2, Ordering::Relaxed);
-        assert_eq!(counts.line(), " readers 2 published 3 skipped 2 dropped 0 failed 0");
+        assert_eq!(
+            counts.line(),
+            " readers 2 published 3 skipped 2 dropped 0 failed 0 kosm off shown 0 refused 0 cursor 0"
+        );
     }
 }

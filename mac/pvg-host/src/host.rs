@@ -286,6 +286,49 @@ fn offer(
     }
 }
 
+/// Hands the guest a mode list, and keeps it as the one wanted: through Kosmodrom's kernel block
+/// to a guest that made Kosmodrom all of its display (protocol 1.8), and then the device's display
+/// is handed nothing, so no mode event and no acknowledgement pass through the device; else to the
+/// device's display, as [`offer`] does. `then` hears `ok N modes: LIST...` or `error WHY`.
+fn tell_modes(
+    device: &mut Device,
+    kosm: Option<&Bypass>,
+    list: Vec<Mode>,
+    (offered, wanted): (&Offered, &mut Option<Vec<Mode>>),
+    then: impl FnOnce(String) + Send + 'static,
+) {
+    *wanted = Some(list.clone());
+    if kosm.is_some_and(|kosm| kosm.modes(&list)) {
+        return then(format!("ok {} modes: {}, through Kosmodrom", list.len(), modes_text(&list)));
+    }
+    offer(device, list, offered, then);
+}
+
+/// The guest took the whole display on Kosmodrom or gave it back: the list wanted goes where the
+/// guest now reads its modes, which may not be where it last went.
+fn display_changed(
+    device: &mut Device,
+    kosm: &Bypass,
+    started: &[ModeText],
+    (offered, wanted): (&Offered, &Option<Vec<Mode>>),
+) {
+    let taken = kosm.display_taken();
+    let last = offered.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let list = wanted.clone().or(last).unwrap_or_else(|| modes(started));
+    if taken {
+        let told = kosm.modes(&list);
+        eprintln!(
+            "pvg-host: kosm: the guest's display is all Kosmodrom's: {} modes {}",
+            list.len(),
+            if told { "written for it" } else { "NOT written" }
+        );
+    } else {
+        offer(device, list, offered, |answer| {
+            eprintln!("pvg-host: kosm: the guest's display is the device's again: {answer}");
+        });
+    }
+}
+
 fn send(to_qemu: &Mutex<UnixStream>, answer: Answer) -> io::Result<()> {
     let mut stream = to_qemu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     stream.write_all(&answer.write())
@@ -361,7 +404,9 @@ fn greet(
             let _ = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).send(event);
         }
     };
-    // The frame export's thread hears of pictures and their size, the same way.
+    // The frame export's thread hears of pictures and their size, the same way. Kosmodrom tells it
+    // of the surfaces a guest shows without the device's display.
+    let to_show = export.clone();
     let export = export.map(Mutex::new);
     let publish = move |event: Shown| {
         if let Some(export) = &export {
@@ -436,6 +481,7 @@ fn greet(
             let _ = send(&raising, Answer::Interrupt(bypass::transport::VECTOR));
         }),
         device.frame_source(),
+        to_show,
     );
     kosm.doorbell(file);
     eprintln!("pvg-host: kosm is offered, with a doorbell");
@@ -478,8 +524,21 @@ fn save_pixels(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<()
     written.map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Writes the display's picture to a file, whole or not at all.
-fn save_picture(device: &mut Device, path: &Path) -> Result<String, String> {
+/// Writes the guest's picture to a file, whole or not at all: the display's, or while a guest
+/// shows its frames through Kosmodrom the one last copied for the frame export, since the display
+/// then still has the picture before them.
+fn save_picture(device: &mut Device, extras: Extras, path: &Path) -> Result<String, String> {
+    if let (Some(counts), Some(export)) = (extras.export, extras.to_export)
+        && counts.by_kosm.load(Ordering::Relaxed)
+    {
+        let (answer, copied) = mpsc::channel();
+        if export.send(Shown::Copy(answer)).is_ok()
+            && let Ok(Some((width, height, pixels))) = copied.recv_timeout(CONTROL_PATIENCE)
+        {
+            save_pixels(path, width, height, &pixels)?;
+            return Ok(format!("ok {width} {height}"));
+        }
+    }
     let frame = device.frame().map_err(|error| error.to_string())?;
     let Some(frame) = frame else {
         return Ok("none: the guest has shown no picture yet".to_owned());
@@ -495,6 +554,7 @@ struct Extras<'a> {
     window: Option<&'a window::Handle>,
     view: Option<&'a Sender<View>>,
     export: Option<&'a export::Counts>,
+    to_export: Option<&'a Sender<Shown>>,
     control: &'a Path,
 }
 
@@ -503,7 +563,7 @@ fn control(device: &mut Device, told: &Told, extras: Extras, line: &str) -> Stri
     let (window, view) = (extras.window, extras.view);
     let (word, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
     let answer = match word {
-        "frame" if !rest.is_empty() => save_picture(device, Path::new(rest)),
+        "frame" if !rest.is_empty() => save_picture(device, extras, Path::new(rest)),
         // What the window shows, from its own layer, written by the thread that draws into it a
         // moment later.
         "shown" if !rest.is_empty() => match view {
@@ -548,7 +608,13 @@ fn control(device: &mut Device, told: &Told, extras: Extras, line: &str) -> Stri
             }
         },
         "status" => {
-            let size = told.size.load(Ordering::Relaxed);
+            // While surfaces are shown through Kosmodrom the picture's size is theirs.
+            let size = extras
+                .export
+                .filter(|export| export.by_kosm.load(Ordering::Relaxed))
+                .map(|export| export.size.load(Ordering::Relaxed))
+                .filter(|&size| size != 0)
+                .unwrap_or_else(|| told.size.load(Ordering::Relaxed));
             let (by_guest, by_host) = device.presents();
             let window = window.map_or(String::new(), |window| {
                 SERVING.set(Step::WindowState);
@@ -627,6 +693,8 @@ fn serve_control(
     extras: Extras,
     listener: &UnixListener,
     (started, offered): (&[ModeText], &Offered),
+    kosm: Option<&Bypass>,
+    wanted: &mut Option<Vec<Mode>>,
 ) {
     let Ok((stream, _)) = listener.accept() else {
         return;
@@ -641,7 +709,7 @@ fn serve_control(
     match line.trim().split_once(' ').unwrap_or((line.trim(), "")) {
         // The answer comes once the framework has taken the list, from the queue it is set on.
         ("modes", rest) => match modes_asked(rest, started) {
-            Ok(list) => offer(device, list, offered, move |answer| {
+            Ok(list) => tell_modes(device, kosm, list, (offered, wanted), move |answer| {
                 let _ = writeln!(&stream, "{answer}");
             }),
             Err(why) => {
@@ -675,6 +743,7 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
     let (to_export, exported) = mpsc::channel();
     let stop_export = to_export.clone();
     let wake_export = to_export.clone();
+    let ask_export = to_export.clone();
     let (mut from_qemu, to_qemu, mut device, mut kosm) =
         greet(options, &told, window.map(|_| view), publisher.as_ref().map(|_| to_export))?;
     eprintln!("pvg-host: the device is made, {} bytes of registers", device.register_bytes());
@@ -718,6 +787,8 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
     let odd_writes = AtomicU64::new(0);
     // The list the device was made with is the one it has.
     let offered: Offered = Arc::new(Mutex::new(Some(modes(&options.modes))));
+    // The list last asked for, by the window or the control socket: none yet.
+    let mut wanted: Option<Vec<Mode>> = None;
     let mut window_sized = false;
     // A size the window has had since `Instant`, not given to the guest yet.
     let mut settling: Option<((u32, u32), Instant)> = None;
@@ -733,6 +804,8 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
             events: libc::POLLIN,
             revents: 0,
         },
+        // The guest took the whole display on Kosmodrom, or gave it back.
+        libc::pollfd { fd: kosm.as_ref().map_or(-1, Bypass::display_fd), events: libc::POLLIN, revents: 0 },
     ];
     loop {
         let timeout = settling.map_or(-1, |(_, since)| {
@@ -756,10 +829,16 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
                 window: window.map(|window| &**window),
                 view: to_view.as_ref(),
                 export: export_counts.as_deref(),
+                to_export: export_counts.as_ref().map(|_| &ask_export),
                 control,
             };
             let modes = (options.modes.as_slice(), &offered);
-            serve_control(&mut device, &told, extras, listener, modes);
+            serve_control(&mut device, &told, extras, listener, modes, kosm.as_ref(), &mut wanted);
+        }
+        if waiting[3].revents != 0
+            && let Some(kosm) = &kosm
+        {
+            display_changed(&mut device, kosm, &options.modes, (&offered, &wanted));
         }
         if waiting[2].revents != 0
             && let Some(size) = window.and_then(|window| window.take_size())
@@ -779,7 +858,7 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
             // A window that ends at a size whose list the guest has, as when it opens on a
             // screen and is then told of that screen, changes nothing for the guest.
             let (count, largest) = (list.len(), list[0]);
-            offer(&mut device, list, &offered, move |answer| {
+            tell_modes(&mut device, kosm.as_ref(), list, (&offered, &mut wanted), move |answer| {
                 if !answer.ends_with("offered already") {
                     let size = format!(
                         "the window is {width} by {height}: {count} modes, the largest {} by {}",

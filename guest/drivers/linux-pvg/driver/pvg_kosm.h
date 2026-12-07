@@ -153,6 +153,43 @@ struct pvg_kosm {
 	spinlock_t counts_lock;
 	struct pvg_kosm_counts counts;
 
+	/*
+	 * The display (pvg_kosm_display.c). The helper said at probe that it
+	 * shows surfaces (KOSM_FEATURE_DISPLAY). show_seq is the last K_SHOW's
+	 * seq, written under the scanout path's lock and read by the handler;
+	 * show_done the last seq a flip was ended for, the handler's alone;
+	 * show_refused the helper's count as the sender last saw it.
+	 */
+	bool display;
+	u64 show_seq;
+	u64 show_done;
+	u64 show_refused;
+	u64 shows;		/* records sent */
+	u64 shown;		/* of them, answered while their flip waited */
+	u64 shows_failed;	/* not sent: no room in the ring, or the helper gone */
+	u64 shows_refused;	/* records the helper showed nothing for */
+	/*
+	 * The whole display (protocol 1.8). The helper said at probe that it
+	 * can be all of it (KOSM_FEATURE_DISPLAY_ALL); taken says the helper
+	 * was told so with K_DISPLAY, under the display's lock
+	 * (pvg_kosm_display.c). refused_run counts refusals in a row, under
+	 * the scanout path's lock. The cursor's page holds its picture for
+	 * the helper to read; cursor_lock is for it and the records' order.
+	 * modes_seq is the kernel block's as the list was last read.
+	 */
+	bool display_all;
+	bool taken;
+	unsigned int refused_run;
+	u64 shows_device;	/* frames left to the device after refusals */
+	struct page *cursor_page;
+	struct mutex cursor_lock;
+	u64 cursor_glyphs;
+	u64 cursor_records;
+	u64 unshows;
+	struct work_struct modes_work;
+	u32 modes_seq;
+	u64 mode_lists;
+
 	/* A round of tries failed at alloc_full_at (kosm_alloc_pages). */
 	bool alloc_full;
 	unsigned long alloc_full_at;
@@ -271,6 +308,12 @@ bool kosm_helper_gone(struct pvg_kosm *kosm);
 void kosm_ring_doorbell(struct pvg_kosm *kosm);
 int kosm_kring_put(struct pvg_kosm *kosm, const void *record, u32 bytes, u64 *end);
 void kosm_reap_add(struct pvg_kosm *kosm, struct kosm_reap *entry);
+
+/* pvg_kosm_display.c: the display over the kernel ring. */
+void pvg_kosm_display_init(struct pvg_kosm *kosm);
+void pvg_kosm_display_exit(struct pvg_kosm *kosm);
+void pvg_kosm_display_irq(struct pvg_kosm *kosm);
+void pvg_kosm_display_debug(struct seq_file *m, struct pvg_kosm *kosm);
 
 /* pvg_kosm_file.c: the lifetimes of contexts and regions. */
 void kosm_ctx_free(struct kref *ref);
