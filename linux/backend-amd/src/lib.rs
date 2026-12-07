@@ -19,6 +19,7 @@
 // Linux only: it talks to amdgpu through ioctl. Other systems get an empty crate.
 #![cfg(target_os = "linux")]
 
+mod always_valid;
 mod buffer_list;
 mod card_name;
 mod channel_order;
@@ -50,6 +51,7 @@ mod video;
 mod video_close;
 mod video_ib;
 mod video_runs;
+mod video_work;
 mod wake;
 mod watch;
 
@@ -77,6 +79,10 @@ pub use video_close::{
     REST_VARIABLE as VIDEO_REST_VARIABLE,
 };
 
+/// The daemon's switch that makes memory one space alone uses always valid in that space, see
+/// [`AmdBackend::make_always_valid`]. Off without it.
+pub const ALWAYS_VALID_VARIABLE: &str = "GUESTHOUSE_AMD_ALWAYS_VALID";
+
 // The buffer calls under harness-facing names, so a proof binary can drive the card without the
 // trait. They are the same functions the trait methods use.
 pub use memory::{
@@ -84,6 +90,7 @@ pub use memory::{
     import as import_buffer, map as map_buffer, unmap as unmap_buffer,
 };
 
+use always_valid::AlwaysValidBuffer;
 use channel_order::WrittenRows;
 use copy_ib::CopyIb;
 use facts::facts_from;
@@ -151,6 +158,11 @@ pub struct AmdBackend {
     gives_way: bool,
     /// OpenGL in a window keeps the blt present and its copies, see [`gl_present`].
     gl_copies: bool,
+    /// Whether memory one space alone uses is made always valid in that space's own open, see
+    /// [`Self::make_always_valid`].
+    always_valid: bool,
+    /// The always-valid buffers, by memory id.
+    always_valid_buffers: HashMap<MemoryId, AlwaysValidBuffer>,
     /// When the guest's runs ended on each engine, over all its spaces, for giving way.
     own_ends: share::OwnEnds,
     /// When runs were last judged for giving way.
@@ -262,6 +274,8 @@ impl AmdBackend {
             patience: Patience::RUN,
             gives_way: false,
             gl_copies: false,
+            always_valid: false,
+            always_valid_buffers: HashMap::new(),
             own_ends: share::OwnEnds::default(),
             judged_at: None,
             prepared: HashMap::new(),
@@ -310,6 +324,18 @@ impl AmdBackend {
     pub fn keep_gl_copies(&mut self) {
         log::info!("{GL_COPY_VARIABLE} is on: OpenGL in a window is copied, not presented through DXGI");
         self.gl_copies = true;
+    }
+
+    /// Makes memory that one process's space alone is expected to use always valid in that space's
+    /// own open of the card, so its submissions needn't list it: amdgpu walks every listed buffer at
+    /// each submission, and a game lists hundreds. The daemon calls this when it was started with
+    /// [`ALWAYS_VALID_VARIABLE`] on. Such a buffer can't be exported or reached from another open, so
+    /// the first time anything else needs it (another space maps it, the CPU reads or moves it, or it
+    /// is exported) it is copied by the DMA engine into a plain buffer on the first open, and its
+    /// mappings are made again at the same addresses.
+    pub fn make_always_valid(&mut self) {
+        log::info!("{ALWAYS_VALID_VARIABLE} is on: memory one space alone uses is made always valid there");
+        self.always_valid = true;
     }
 
     /// Offers the guest the card's video engine, where it can be: see [`video`]. The daemon calls
@@ -553,7 +579,7 @@ impl AmdBackend {
         if !reaches.iter().all(|&(address, bytes)| space_vm.holds(address, bytes)) {
             return Err("a surface isn't mapped in the daemon's space".into());
         }
-        if ib.mapped_in != Some(space) {
+        if !ib.mapped_in.contains(&space) {
             let flags = MapFlags {
                 readable: true,
                 writable: false,
@@ -563,230 +589,10 @@ impl AmdBackend {
             space_vm
                 .map(&self.device, ib.handle(), Origin::Made, None, copy_ib::ADDRESS, 0, ib.size(), flags)
                 .map_err(|error| format!("mapping its commands: {error}"))?;
-            ib.mapped_in = Some(space);
+            ib.mapped_in.insert(space);
         }
         let bytes = ib.write(commands).map_err(|error| error.to_string())?;
         Ok(Ib { address: copy_ib::ADDRESS, bytes })
-    }
-
-    /// Reads a video command buffer's dwords from either guest RAM or a CPU-accessible VRAM buffer.
-    fn read_video_commands(&mut self, space: SpaceId, ib: &Ib, room: &mut [u32]) -> Option<()> {
-        let at = self.cpu_address(space, ib.address, u64::from(ib.bytes)).ok()?;
-        let bytes = size_of_val(room);
-        if bytes > ib.bytes as usize {
-            return None;
-        }
-        // SAFETY: `cpu_address` gave an address good for `ib.bytes`, and `bytes <= ib.bytes`.
-        // The guest can write them meanwhile, which a copy of bytes takes as it finds them.
-        unsafe { std::ptr::copy_nonoverlapping(at, room.as_mut_ptr().cast::<u8>(), bytes) };
-        Some(())
-    }
-
-    /// Gets a guest's video work ready for the card's video ring, without waiting for anything: its
-    /// command buffers are copied into a free place of the space's video buffer, as the ring is
-    /// never given the guest's own (see [`video_ib`] for why), and its doorbell sends them. The
-    /// host writes the queue's fence once the kernel says the run has retired: see
-    /// [`Self::write_video_fences`].
-    fn start_video(&mut self, work: &Work<'_>, ibs: &[Ib]) -> WorkStart {
-        let card = self.device.info();
-        let (start_alignment, alignment) = (card.ib_alignment.video.start, card.va_alignment);
-        if !self.spaces.contains_key(&work.space) {
-            log::warn!("video work for a space that isn't here");
-            return WorkStart::QueueFailed;
-        }
-        let mut copied = std::mem::take(&mut self.video_commands);
-        let copy_result = copy_video_commands(ibs, start_alignment, &mut copied, |ib, room| {
-            self.read_video_commands(work.space, ib, room)
-        });
-        self.video_commands = copied;
-        let run =
-            traffic::VideoRun { queue: work.queue, fence_value: Some(work.fence_value), space: work.space };
-        if let Err(error) = copy_result {
-            log::warn!("video work on queue {:#x} not run: {error}", work.queue);
-            traffic::video_sent(run, &[], &Err(error));
-            return WorkStart::QueueFailed;
-        }
-        let copied = &self.video_commands;
-        traffic::video_commands(work, copied);
-        let space = self.spaces.get_mut(&work.space).expect("checked above");
-        let slot = match space.vm.place_video(alignment, copied) {
-            Ok(Some(slot)) => slot,
-            // Every place's run is still on the card, so the submission comes again shortly.
-            Ok(None) => return WorkStart::Busy,
-            Err(error) => {
-                log::warn!("video work on queue {:#x} not run: {error}", work.queue);
-                traffic::video_sent(run, &[], &Err(error));
-                return WorkStart::QueueFailed;
-            }
-        };
-        let seen = video_close::Seen::of(work.queue, work.space, copied);
-        let fence = GuestFence { queue: work.queue, address: work.fence, value: work.fence_value };
-        let prepared = PreparedVideo {
-            space: work.space,
-            slot,
-            runs: copied.runs_in(slot),
-            fence,
-            seen,
-            rest_said: false,
-        };
-        let doorbell = self.new_id();
-        self.prepared_video.insert(doorbell, prepared);
-        WorkStart::Started { doorbell, work: 1 }
-    }
-
-    /// Sends a prepared video run, unless the engine is to rest before it: see [`video_close`].
-    /// Resting, the doorbell is refused until the rest is over, and the core rings it again then,
-    /// holding back only the queue's later work. The rest is worked out again at that ring, as the
-    /// engine may have had work meanwhile.
-    fn ring_video(&mut self, doorbell: u64, mut run: PreparedVideo) -> Result<Doorbell, BackendError> {
-        let now = Instant::now();
-        let queue = run.fence.queue;
-        if let (Some(seen), Some(watch)) = (&run.seen, &mut self.video_close)
-            && seen.starts()
-        {
-            let mut busy = false;
-            for space in self.spaces.values_mut() {
-                let (on_card, last_retired) = space.vm.video_state(now);
-                busy |= on_card;
-                if let Some(at) = last_retired {
-                    watch.worked(at);
-                }
-            }
-            let rest = watch.rest_before(seen, now, busy);
-            if !rest.is_zero() {
-                if !std::mem::replace(&mut run.rest_said, true) {
-                    log::info!("amd video: resting {rest:?} before the session of queue {queue:#x}");
-                }
-                self.prepared_video.insert(doorbell, run);
-                return Ok(Doorbell::NotBefore(now + rest));
-            }
-        }
-        let Some(space) = self.spaces.get_mut(&run.space) else {
-            return Err(BackendError::new("the run's address space has closed"));
-        };
-        let wake = self.video_wake.as_ref().map(AsRawFd::as_raw_fd);
-        let sent = space.vm.send_video(run.slot, &run.runs, queue, Some(run.fence), wake, now);
-        let named = traffic::VideoRun { queue, fence_value: Some(run.fence.value), space: run.space };
-        match sent {
-            Ok(()) => {
-                traffic::video_sent(named, &run.runs, &Ok(()));
-                if let Some(start) = run.seen.as_ref().and_then(|seen| self.video_starts.sent(seen)) {
-                    log::info!(
-                        "amd video session queue={queue:#x} session_info={:#x} context={:#x} context_before={} \
-                         same_context={}",
-                        start.session,
-                        start.context,
-                        start.before.map_or_else(|| "-".to_string(), |before| format!("{before:#x}")),
-                        if start.same_as_before() { "yes" } else { "no" },
-                    );
-                }
-                if let Some(watch) = &mut self.video_close {
-                    watch.reached(run.seen, now);
-                }
-                Ok(Doorbell::Rung)
-            }
-            // amdgpu refuses a submission while pages it lists are moving, and takes it later.
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                self.prepared_video.insert(doorbell, run);
-                Ok(Doorbell::NotYet)
-            }
-            Err(error) => {
-                space.vm.drop_video_slot(run.slot);
-                let why = format!("video: {error}");
-                traffic::video_sent(named, &run.runs, &Err(error));
-                Err(BackendError::new(why))
-            }
-        }
-    }
-
-    /// Writes the fence of each video run the kernel has retired, as the video ring writes none.
-    /// A fence already past the run's value, as when the core gave up waiting for it, is left.
-    fn write_video_fences(&mut self, host: &mut dyn HostServices, now: Instant) {
-        for space in self.spaces.values_mut() {
-            let retired = space.vm.take_retired_video(now);
-            if retired.is_empty() {
-                continue;
-            }
-            if let Some(watch) = &mut self.video_close {
-                watch.worked(now);
-            }
-            write_retired_video_fences(host, &retired);
-        }
-    }
-
-    /// Closes the encode session a queue has left open in the firmware, if the daemon was asked to:
-    /// see [`video_close`]. The firmware reads the session's buffer to close it, so one that is no
-    /// longer mapped is left alone: a fault there would cost every program on the card a reset. The
-    /// closing commands are sent and not waited for.
-    fn close_video_session(&mut self, queue: u32) {
-        let Some(watch) = &mut self.video_close else { return };
-        let Some((space_id, session)) = watch.take(queue) else { return };
-        if !watch.closes() {
-            return;
-        }
-        let Some(space) = self.spaces.get_mut(&space_id) else { return };
-        if !space.vm.covers(session.address(), video_close::SESSION_BYTES) {
-            log::warn!(
-                "amd video: queue {queue:#x} left a session open whose buffer at {:#x} is no longer mapped, so \
-                 it isn't closed",
-                session.address()
-            );
-            return;
-        }
-        let card = self.device.info();
-        let commands = video_close::close_commands(&session);
-        let copied = &mut self.video_commands;
-        copied.clear();
-        let Ok(room) = copied.place(size_of_val(&commands) as u32, card.ib_alignment.video.start) else {
-            return;
-        };
-        room.copy_from_slice(&commands);
-        let slot = match space.vm.place_video(card.va_alignment, copied) {
-            Ok(Some(slot)) => slot,
-            Ok(None) => {
-                log::warn!(
-                    "amd video: the session of queue {queue:#x} isn't closed, as every place for video \
-                     commands in its space is still on the card"
-                );
-                return;
-            }
-            Err(error) => {
-                log::warn!("amd video: the session of queue {queue:#x} isn't closed: {error}");
-                return;
-            }
-        };
-        let now = Instant::now();
-        let runs = copied.runs_in(slot);
-        let wake = self.video_wake.as_ref().map(AsRawFd::as_raw_fd);
-        let sent = space.vm.send_video(slot, &runs, queue, None, wake, now);
-        log::info!(
-            "amd video close queue={queue:#x} session_info={:#x} context={} task={} {}",
-            session.address(),
-            session.context.map_or_else(|| "-".to_string(), |context| format!("{context:#x}")),
-            session.task.wrapping_add(1),
-            match &sent {
-                Ok(()) => "sent".to_string(),
-                Err(error) => format!("not-sent why=\"{error}\""),
-            }
-        );
-        match sent {
-            Ok(()) => watch.reached(None, now),
-            Err(_) => space.vm.drop_video_slot(slot),
-        }
-    }
-
-    /// Takes as ended every session whose context buffer the guest has freed, and closes it if the
-    /// daemon was asked to. Called when a guest's driver says a video session is over, which it
-    /// says after freeing that buffer and without saying which of the firmware's sessions it was.
-    fn end_video_sessions_without_context(&mut self) {
-        let Some(watch) = &self.video_close else { return };
-        let spaces = &self.spaces;
-        let mapped =
-            |space: SpaceId, context: u64| spaces.get(&space).is_some_and(|space| space.vm.holds(context, 1));
-        for queue in watch.ended(mapped) {
-            log::debug!("amd video: the session of queue {queue:#x} has ended");
-            self.close_video_session(queue);
-        }
     }
 
     /// What the core is told of work that was waited for, by how it ran.
@@ -924,12 +730,21 @@ impl AmdBackend {
 
     /// Where the CPU reaches `bytes` bytes at a GPU address of a space.
     fn cpu_address(&mut self, space: SpaceId, address: u64, bytes: u64) -> Result<*mut u8, String> {
-        let space = self.spaces.get(&space).ok_or("no such space")?;
-        let (buffer, offset) =
-            space.vm.locate(address).ok_or_else(|| format!("nothing mapped at {address:#x}"))?;
-        let bo = self.memory.values().find(|bo| bo.handle == buffer).ok_or("the buffer has gone")?;
-        let (handle, origin) = (bo.handle, bo.origin);
-        self.cpu_reach(handle, origin, offset, bytes)
+        let vm = &self.spaces.get(&space).ok_or("no such space")?.vm;
+        let (buffer, offset) = vm.locate(address).ok_or_else(|| format!("nothing mapped at {address:#x}"))?;
+        let (id, bo) = self
+            .memory
+            .iter()
+            .find(|(_, bo)| bo.handle == buffer)
+            .map(|(id, bo)| (*id, *bo))
+            .ok_or("the buffer has gone")?;
+        // The CPU can't reach an always-valid buffer, so it is made plain first, at the same
+        // addresses.
+        if bo.origin == Origin::AlwaysValid {
+            self.make_plain(id, "read by the CPU")?;
+        }
+        let bo = self.memory.get(&id).copied().ok_or("the buffer has gone")?;
+        self.cpu_reach(bo.handle, bo.origin, offset, bytes)
     }
 
     /// Where the CPU reaches `bytes` bytes at `offset` into a buffer, mapping it on first use.
@@ -941,6 +756,9 @@ impl AmdBackend {
         bytes: u64,
     ) -> Result<*mut u8, String> {
         let end = offset.checked_add(bytes).ok_or("too long")?;
+        if origin == Origin::AlwaysValid {
+            return Err("an always-valid buffer isn't reached by the CPU".into());
+        }
         if let Origin::HostPages { address: host, size, .. } = origin {
             if end > size {
                 return Err(format!("{bytes:#x} bytes at {offset:#x} run past the pages"));
@@ -1350,6 +1168,18 @@ impl Backend for AmdBackend {
         Ok((id, size))
     }
 
+    /// With [`Self::make_always_valid`] on, memory only `space` uses is made always valid on that
+    /// space's own open, so its submissions needn't name it. Anything else uses the first open as
+    /// before.
+    fn allocate_video_memory_in(
+        &mut self,
+        size: u64,
+        kind: MemoryKind,
+        space: SpaceId,
+    ) -> Result<(MemoryId, u64), BackendError> {
+        self.allocate_always_valid(size, kind, space)
+    }
+
     fn adopt_host_pages(&mut self, host_address: u64, size: u64) -> Result<MemoryId, BackendError> {
         let handle = memory::adopt_userptr(&self.device, host_address, size, false)
             .map_err(|error| BackendError::new(format!("GEM_USERPTR: {error}")))?;
@@ -1401,6 +1231,17 @@ impl Backend for AmdBackend {
     }
 
     fn release_memory(&mut self, memory: MemoryId) {
+        if let Some(made) = self.always_valid_buffers.remove(&memory) {
+            if let Some(bo) = self.memory.remove(&memory)
+                && let Some(space) = self.spaces.get_mut(&made.space)
+            {
+                for address in space.vm.own_mappings(bo.handle).iter().map(|mapping| mapping.0) {
+                    space.mappings.remove(&address);
+                }
+                space.vm.close_own(bo.handle);
+            }
+            return;
+        }
         if let Some(bo) = self.memory.remove(&memory) {
             self.pages_for_each_space.remove(&bo.handle);
             self.cpu_views.remove(&bo.handle);
@@ -1422,6 +1263,9 @@ impl Backend for AmdBackend {
         to: MemoryId,
         size: u64,
     ) -> Result<(), BackendError> {
+        for id in [from, to] {
+            self.make_plain(id, "moved at a first CPU lock").map_err(BackendError::new)?;
+        }
         let buffer = |id| self.memory.get(&id).copied().ok_or_else(|| BackendError::new("no such memory"));
         let (from, to) = (buffer(from)?, buffer(to)?);
         // Once the daemon's own space has faulted nothing more is run there, so the CPU moves it.
@@ -1451,6 +1295,7 @@ impl Backend for AmdBackend {
         if out.len() > PAGE_BYTES {
             return Err(BackendError::new("more than a page asked for"));
         }
+        self.make_plain(memory, "read by the CPU").map_err(BackendError::new)?;
         let bo = self.memory.get(&memory).ok_or_else(|| BackendError::new("no such memory"))?;
         let (handle, origin) = (bo.handle, bo.origin);
         let start = self.cpu_reach(handle, origin, 0, out.len() as u64).map_err(BackendError::new)?;
@@ -1482,12 +1327,26 @@ impl Backend for AmdBackend {
     }
 
     fn destroy_address_space(&mut self, space: SpaceId) {
+        // An always-valid buffer goes with its space's open.
+        let gone: Vec<MemoryId> = self
+            .always_valid_buffers
+            .iter()
+            .filter(|(_, made)| made.space == space)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in gone {
+            self.always_valid_buffers.remove(&id);
+            self.memory.remove(&id);
+        }
         // Closing the space's open takes its VM, and all that was mapped in it, with it. While a run
         // of it is still on the card the open is kept, so that run keeps counting.
         if let Some(mut gone) = self.spaces.remove(&space)
             && gone.vm.oldest_on_card().is_some()
         {
             self.closing_vms.push(gone.vm);
+        }
+        if let Some(ib) = &mut self.copy_ib {
+            ib.mapped_in.remove(&space);
         }
         self.prepared.retain(|_, run| run.space != space);
         self.prepared_video.retain(|_, run| run.space != space);
@@ -1499,6 +1358,9 @@ impl Backend for AmdBackend {
     }
 
     fn map(&mut self, request: &MapRequest) -> Result<(), BackendError> {
+        if self.always_valid_buffers.get(&request.memory).is_some_and(|made| made.space != request.space) {
+            self.make_plain(request.memory, "mapped in another space").map_err(BackendError::new)?;
+        }
         let Some(space) = self.spaces.get_mut(&request.space) else {
             return Err(BackendError::new("this address space is closed"));
         };
@@ -1630,6 +1492,7 @@ impl Backend for AmdBackend {
     }
 
     fn export_memory(&mut self, memory: MemoryId, _size: u64) -> Result<OwnedFd, BackendError> {
+        self.make_plain(memory, "exported").map_err(BackendError::new)?;
         let bo = self
             .memory
             .get(&memory)

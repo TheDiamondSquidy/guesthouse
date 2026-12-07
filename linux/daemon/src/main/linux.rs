@@ -144,6 +144,9 @@ fn serve_amd(
         if on(guesthouse_backend_amd::GL_COPY_VARIABLE) {
             backend.keep_gl_copies();
         }
+        if on(guesthouse_backend_amd::ALWAYS_VALID_VARIABLE) {
+            backend.make_always_valid();
+        }
         if guesthouse_backend_amd::video_is_on(env::var_os(guesthouse_backend_amd::VIDEO_VARIABLE).as_deref())
         {
             backend.offer_video();

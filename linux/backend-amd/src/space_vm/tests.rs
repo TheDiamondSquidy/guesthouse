@@ -1,4 +1,5 @@
 use super::*;
+use crate::video_ib::Copied;
 
 const BUFFER: GemHandle = GemHandle(7);
 const HERE: GemHandle = GemHandle(3);
@@ -13,7 +14,7 @@ fn a_fence_no_run_here_writes_has_nothing_to_wait_on() {
     assert!(space.sync_files_reaching(0x1000, 1).unwrap().is_none());
 }
 
-fn space_without_a_card() -> SpaceVm {
+pub(super) fn space_without_a_card() -> SpaceVm {
     SpaceVm {
         file: File::open("/dev/null").unwrap(),
         books: Books::default(),
@@ -34,6 +35,8 @@ fn space_without_a_card() -> SpaceVm {
         finished: Vec::new(),
         clock_khz: 100_000,
         lists: BufferList::default(),
+        own_handles: Default::default(),
+        own_flags: Default::default(),
     }
 }
 
