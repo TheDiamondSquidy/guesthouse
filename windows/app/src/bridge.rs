@@ -20,7 +20,6 @@ use guesthouse_control::updates::Latest;
 use guesthouse_control::{
     Answer, Bridging, CardInfo, Event, Machine, MachineSettings, NewMachine, Request, ShareInfo,
 };
-use windows_reactor::ComponentCompletion;
 
 use crate::app::Message;
 use crate::pace::{Batch, Changes};
@@ -70,6 +69,8 @@ pub enum Job {
     Move(String, PathBuf),
     /// Turn local MCP control (`ruxn-mcp`) on or off for this machine.
     SetAllowMcp(String, bool),
+    /// Capture one overwriting guest screen preview JPEG when no live viewer is open.
+    CapturePreview(String),
 }
 
 impl Job {
@@ -87,18 +88,19 @@ impl Job {
             Job::DeleteSnapshot(name, id) => Request::DeleteSnapshot { name, id },
             Job::Move(name, folder) => Request::Move { name, folder },
             Job::SetAllowMcp(name, on) => Request::SetAllowMcp { name, on },
+            Job::CapturePreview(name) => Request::CapturePreview { name },
         }
     }
 }
 
-/// Where messages go to the window, from any thread.
+/// Where messages go to the app controller, from any thread.
 #[derive(Clone)]
-pub struct Window(pub ComponentCompletion<Message>);
+pub struct Window(pub Sender<Message>);
 
 impl Window {
-    /// Returns `false` once the window has gone, so the thread sending it can end.
+    /// Returns `false` once the controller has stopped, so the thread sending it can end.
     pub fn tell(&self, message: Message) -> bool {
-        self.0.clone().complete(message)
+        self.0.send(message).is_ok()
     }
 }
 
@@ -123,25 +125,31 @@ pub fn start(window: Window) -> Sender<Job> {
         // What the window was last told, as an answer that's the same again changes nothing there.
         // The first answer goes, and so does each change between the service being there and not.
         let mut told = Changes::new();
+        let mut tick_count: u8 = 0;
         loop {
             match inbox.recv_timeout(EVERY) {
                 Ok(job) => {
+                    let refresh = !matches!(job, Job::CapturePreview(_));
                     let answer = client::ask(&job.request());
                     if !window.tell(Message::Answered(job, answer)) {
                         return;
                     }
-                    // The window may have changed its own copy for the call, as for Grow, so it's
-                    // told how things stand after a call whether or not that has changed.
-                    told.forget();
+                    if refresh {
+                        told.forget();
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            // After a call too, so what it changed shows at once.
-            if let Some(seen) = told.news(status())
-                && !window.tell(Message::Status(seen))
-            {
-                return;
+            if let Some(seen) = told.news(status()) {
+                if !window.tell(Message::Status(seen)) {
+                    return;
+                }
+            } else {
+                tick_count = tick_count.wrapping_add(1);
+                if tick_count.is_multiple_of(2) && !window.tell(Message::PreviewTick) {
+                    return;
+                }
             }
         }
     });

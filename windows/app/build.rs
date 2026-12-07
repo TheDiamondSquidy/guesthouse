@@ -1,10 +1,5 @@
-//! On Windows: the exe's icon and its name, and the Windows App Runtime staged beside the exe.
-//! `windows-reactor-setup` copies the runtime's DLLs and resources into the profile's output
-//! folder, such as `target\release`, and embeds a manifest that finds them there, so the app needs
-//! nothing installed. Elsewhere the crate is a stub and this does nothing.
-//!
-//! The build dependencies are Windows-only, so the code that uses them is compiled only when the
-//! build itself runs on Windows, as a build script is compiled for the machine that builds.
+//! On Windows: the exe's icon, name, DPI awareness, and Common Controls v6 manifest.
+//! Elsewhere the crate is a stub and this does nothing.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -13,6 +8,28 @@ fn main() {
         windows_only();
     }
 }
+
+#[cfg(windows)]
+const APP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+    <asmv3:application>
+        <asmv3:windowsSettings>
+            <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+            <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+        </asmv3:windowsSettings>
+    </asmv3:application>
+    <dependency>
+        <dependentAssembly>
+            <assemblyIdentity
+                type="win32"
+                name="Microsoft.Windows.Common-Controls"
+                version="6.0.0.0"
+                processorArchitecture="*"
+                publicKeyToken="6595b64144ccf1df"
+                language="*" />
+        </dependentAssembly>
+    </dependency>
+</assembly>"#;
 
 #[cfg(windows)]
 fn windows_only() {
@@ -26,13 +43,10 @@ fn windows_only() {
     res.set("LegalCopyright", "Copyright (C) 2026 RUXN LLC and contributors");
     res.set("OriginalFilename", "guesthouse-app.exe");
     res.set("InternalName", "guesthouse-app");
-    res.compile().expect("embed the app's icon");
-    // The first build on a PC downloads the runtime from NuGet into
-    // %LOCALAPPDATA%\windows-reactor-setup, and later builds use that copy.
-    windows_reactor_setup::as_self_contained();
+    res.set_manifest(APP_MANIFEST);
+    res.compile().expect("embed the app's icon and manifest");
 }
 
-/// A build for Windows from another system has neither tool, so its exe has no icon and needs the
-/// Windows App Runtime installed.
+/// A build for Windows from another system has no icon resource compiler.
 #[cfg(not(windows))]
 fn windows_only() {}

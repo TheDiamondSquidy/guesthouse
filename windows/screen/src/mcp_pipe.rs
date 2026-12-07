@@ -175,6 +175,78 @@ pub fn run(vm: u128, connection: Connection, pipe_name: &str, report: Report) ->
     res.map_err(|e| format!("mcp-pipe io: {e}"))
 }
 
+/// Grabs one frame from `connection` without opening a window and atomically writes the preview JPEG.
+pub fn snapshot_once(
+    vm: u128,
+    connection: Connection,
+    name: &str,
+    folder: &std::path::Path,
+    report: Report,
+) -> Result<(), String> {
+    if crate::preview::live_viewer_window_open(name) {
+        report("preview snapshot skipped: live viewer window is already open");
+        return Ok(());
+    }
+    let device = Device::on_largest_card().map_err(|e| format!("d3d11: {e}"))?;
+    report(&format!("snapshot on {}", device.adapter));
+    let asked =
+        Mode { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, refresh_millihertz: DEFAULT_REFRESH_MHZ };
+    let mut state = PumpState {
+        vm,
+        device,
+        link: connection.screen,
+        helper: connection.helper,
+        later: connection.later,
+        view: new_guest_view(asked),
+        asked,
+        pictures: Vec::new(),
+        guest_slots: None,
+        current: None,
+        frame_number: 0,
+        pending_shot: None,
+    };
+    let _ = flush_outgoing(&mut state);
+
+    let ask = ScreenshotAsk { format: "jpeg".into(), quality: 85, max_width: Some(1280), out_path: None };
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        drain_later(&mut state);
+        drain_packets(&mut state);
+        if let Some(frame) = state.view.next_frame() {
+            if let Some(prev) = state.current.replace(frame) {
+                release_frame(&mut state, prev);
+            }
+            state.frame_number = state.frame_number.wrapping_add(1);
+        }
+        let _ = flush_outgoing(&mut state);
+
+        if state.current.is_some()
+            && let Ok(captured) = capture_current(&mut state, &ask)
+        {
+            crate::preview::write_atomic(folder, name, &captured.image.bytes)
+                .map_err(|e| format!("writing preview: {e}"))?;
+            report(&format!("saved {} byte preview", captured.image.bytes.len()));
+            if let Some(cur) = state.current.take() {
+                release_frame(&mut state, cur);
+            }
+            let _ = flush_outgoing(&mut state);
+            return Ok(());
+        }
+
+        let wait_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(50) as u32;
+        let mut events = Vec::new();
+        events.extend(state.link.as_ref().map(Link::arrived));
+        events.extend(state.later.as_ref().map(Later::arrived));
+        if events.is_empty() {
+            std::thread::sleep(Duration::from_millis(u64::from(wait_ms)));
+        } else {
+            // SAFETY: valid event handles owned by `link` and `later`.
+            unsafe { WaitForMultipleObjects(&events, false, wait_ms) };
+        }
+    }
+    Err("timed out waiting for a preview frame".into())
+}
+
 struct PipeBackend {
     tx: SyncSender<PumpCmd>,
     wake: std::sync::Arc<Wake>,
@@ -345,14 +417,35 @@ fn drain_packets(state: &mut PumpState) {
                     release_frame(state, prev);
                 }
                 state.pictures = handles.iter().map(|h| state.device.open(*h).ok()).collect();
+                if state.pictures.iter().all(Option::is_none)
+                    && state.guest_slots.is_none()
+                    && let Some(&first) = handles.first()
+                    && let Some(other) = Device::on_card_opening(first, &state.device.adapter)
+                {
+                    state.device = other;
+                    state.pictures = handles.iter().map(|h| state.device.open(*h).ok()).collect();
+                }
             }
             Ok(Change::MakeSlots(wanted)) => {
                 if let Some(prev) = state.current.take() {
                     release_frame(state, prev);
                 }
-                if let Ok((slots, handles)) = HeadlessSlots::make(&state.device, state.vm, wanted) {
-                    state.view.slots_made(wanted, handles);
-                    state.guest_slots = Some(slots);
+                match HeadlessSlots::make(&state.device, state.vm, wanted) {
+                    Ok((slots, handles)) => {
+                        state.view.slots_made(wanted, handles);
+                        state.guest_slots = Some(slots);
+                    }
+                    Err(_) if state.guest_slots.is_none() => {
+                        for other in Device::other_cards(&state.device.adapter) {
+                            if let Ok((slots, handles)) = HeadlessSlots::make(&other, state.vm, wanted) {
+                                state.device = other;
+                                state.view.slots_made(wanted, handles);
+                                state.guest_slots = Some(slots);
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
             Ok(Change::NoPicture) => {
