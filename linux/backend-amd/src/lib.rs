@@ -1491,6 +1491,10 @@ impl Backend for AmdBackend {
         Ok(GpuClock { hertz, ticks })
     }
 
+    fn sync_drm_fd(&mut self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        Some(std::os::fd::AsFd::as_fd(self.device.file()))
+    }
+
     fn export_memory(&mut self, memory: MemoryId, _size: u64) -> Result<OwnedFd, BackendError> {
         self.make_plain(memory, "exported").map_err(BackendError::new)?;
         let bo = self
@@ -1806,16 +1810,7 @@ impl Backend for AmdBackend {
 
     /// Finished when it returns.
     fn start_slot_copy(&mut self, _host: &mut dyn HostServices, copy: &SlotCopy) -> StagingStart {
-        let Some(staging) = screen_copy::slot_as_staging(copy) else {
-            return StagingStart::Finished(Status::UNSUCCESSFUL);
-        };
-        StagingStart::Finished(match self.copy_to_slot(&staging) {
-            Ok(()) => Status::SUCCESS,
-            Err(reason) => {
-                log::warn!("a copy to a viewer's slot failed: {reason}");
-                Status::UNSUCCESSFUL
-            }
-        })
+        self.finish_slot_copy(copy)
     }
 
     /// A tiled surface is copied by the DMA engine, which takes any start inside it.
