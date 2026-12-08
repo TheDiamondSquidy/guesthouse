@@ -1,9 +1,9 @@
 [package]
 name = "guesthouse-app"
-description = "The desktop app: a library of machines, their settings, first-run setup and the viewer's shell."
+description = "The desktop app: a library of machines, drawn with the shared GPUI window (guesthouse-ui). Each machine's screen is guesthouse-screen."
 version.workspace = true
 edition.workspace = true
-# GTK's bindings and guesthouse-app-core (rar-rs) need this.
+# guesthouse-app-core (rar-rs) needs this.
 rust-version = "1.95"
 publish.workspace = true
 license.workspace = true
@@ -13,47 +13,39 @@ name = "guesthouse"
 path = "src/main.rs"
 
 [features]
-default = ["hdr"]
-# HDR needs GTK 4.16 for a frame's colour. A build without it runs on GTK 4.14 and shows SDR only.
-hdr = ["gtk/v4_16"]
-# Made-up machines in each state, for looking at the library without a VM: see src/preview.rs.
+# Made-up machines in place of the store's, chosen by GUESTHOUSE_APP_PREVIEW, so the window can be
+# looked at in each state without a VM or a store: see src/preview/mod.rs.
 preview = []
 
 [dependencies]
+# What the app does: machines, tasks, the screen's program, updates. All of it is called in process,
+# as there is no service on Linux.
 guesthouse-app-core.workspace = true
-guesthouse-basics.workspace = true
+# The window: the host sends it an AppModel and hears back a UiAction.
+guesthouse-ui.workspace = true
+# The AppImage's install window is a view of the app's own, built from guesthouse-ui's setup pieces,
+# with the same GPUI and features as guesthouse-ui's.
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+# The settings' MCP config for a local client.
 guesthouse-mcp-core.workspace = true
-# What viewing from other devices looks like, and the words for it.
+# Remote View's state and its words, the same on every host.
 guesthouse-remote-view-core.workspace = true
-# The UI. These are the oldest that do: what Ubuntu 24.04 has.
-adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
-gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
-# The icon in the desktop's tray, over D-Bus. GTK has nothing for one.
+# Lines from the single-instance socket are read capped (clippy.toml).
+guesthouse-basics.workspace = true
+# The icon in the desktop's tray, over D-Bus, as the GTK app has it.
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
-# Progress from a thread to GTK's main loop, which glib no longer has a channel for.
-async-channel = "2"
-# Local time for snapshot dates.
-jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
-# The slot type that names a VM.
-guesthouse-daemon.workspace = true
-# Locking the pointer, and asking whether a monitor is in HDR: GTK has no API for the Wayland
-# protocols these take, so they're used directly, on GTK's own connection.
-gdk-wayland = { package = "gdk4-wayland", version = "0.11", features = ["wayland_crate"] }
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
-# How frames arrive.
-guesthouse-frame-socket.workspace = true
-# Reading a shared buffer and passing QEMU a socket, without `unsafe`.
-rustix = { version = "1", features = ["fs", "net"] }
-# App windows let go of what they hold down in the guest on SIGTERM and SIGINT.
-# glib's own main loop takes the signals, as nothing else here may install a handler.
-glib-unix = "0.22"
-# What the app remembers is a small JSON file.
+# Notifications over the session bus, with the zbus the tray already brings.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# The single instance's lock.
+rustix = { version = "1", features = ["fs"] }
+# What the app remembers is a small JSON file, app-core's.
 serde_json = "1"
-
-[[example]]
-name = "page_shots"
-path = "examples/page_shots/main.rs"
+# The look's types are read from those preferences as they are written.
+serde = "1"
+# A snapshot's time as GTK's settings write it, in this PC's zone.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+# The monitor a window is on: GPUI names a Wayland output only by a v5 UUID of its connector's name.
+uuid = { version = "1", features = ["v5"] }
 
 [lints]
 workspace = true

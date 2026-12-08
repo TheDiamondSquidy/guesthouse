@@ -1,0 +1,290 @@
+//! The Devices area's actions (USB, hardware, apps (app windows), recipe, jail, lean, Defender, macOS, Android, account, start at login, remove): what its controls ask, what is typed in its fields, the
+//! files chosen for it, and its jobs' answers. Its view-model is `view_model/devices.rs`; the window's
+//! side is `shared/ui/src/areas/devices.rs`. `linux/app/README.md` says how to add to it.
+//!
+//! The GTK app's `settings/hardware.rs`, `starting.rs`, `account.rs`, `recipe.rs`, `lean.rs`,
+//! `scan_exclusions.rs`, `jail.rs` and `remove.rs`, without GTK. Its questions are asked in the card
+//! they are about, as the GTK app asked them over its settings.
+
+pub mod apps;
+pub mod facts;
+pub mod usb;
+
+use crate::app::{App, Message};
+use facts::DevicesFacts;
+use guesthouse_app_core::actions::{LEAN_TASK, RECIPE_TASK, SCAN_ALL_TASK};
+use guesthouse_app_core::library::{delete, remove_entry};
+use guesthouse_app_core::machine::Machine;
+use guesthouse_app_core::tasks::State;
+use guesthouse_ui::TabId;
+use guesthouse_ui::areas::devices::{DevicesAction, DevicesField, DevicesStepper, DevicesSwitch};
+use guesthouse_ui::areas::placement::{CardId, shows_any, tab_of};
+use std::path::PathBuf;
+
+/// How many ticks the facts are kept before they are read again while a tab of the area shows.
+const READ_AGAIN_TICKS: u32 = 3;
+
+/// What the area keeps between messages, in `App::areas.devices`.
+#[derive(Debug, Default)]
+pub struct DevicesState {
+    /// What was last read for the machine shown.
+    pub facts: Option<DevicesFacts>,
+    reading: bool,
+    asked_for: Option<(String, TabId)>,
+    ticks: u32,
+    /// The row whose longer explanation is open.
+    pub explained: Option<String>,
+    /// The question open, and the machine it is about.
+    pub question: Option<(String, Asked)>,
+    /// A delete or removal is under way for this machine.
+    pub removing: Option<String>,
+    /// The ··· menu's Delete for this machine, asked in the Machine card once its facts are read.
+    remove_asked: Option<String>,
+    pub usb: usb::UsbState,
+    pub apps: apps::AppsState,
+}
+
+/// A question the area asks in a card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    /// Delete the machine with its disk (`owned`), or forget its entry.
+    Remove { owned: bool },
+    /// A device this user can't open: the commands that give it, run as root.
+    RootStep { body: String, commands: String },
+    /// Attach a device this PC is using.
+    AttachInUse(guesthouse_app_core::usb::UsbDevice),
+}
+
+/// Its jobs' answers, as `Message::Devices`.
+pub enum DevicesMsg {
+    Facts(Box<DevicesFacts>),
+    /// A machine was deleted or removed, or why it wasn't.
+    Removed(String, Result<(), String>),
+    Usb(Box<usb::UsbFacts>),
+    /// A USB device was attached or detached, or why it wasn't.
+    UsbChanged(Result<(), String>),
+    Apps(Box<apps::AppsRead>),
+    AppsSwitched(Result<(), String>),
+    LauncherChanged(Result<(), String>),
+    /// An Open of the program with this app id finished, or why it didn't.
+    AppOpened(String, Result<(), String>),
+    /// A line went to the log; nothing to do.
+    Logged,
+}
+
+/// What a chooser it opened was for (`App::choose_paths`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathFor {}
+
+/// The cards whose rows need the facts: they are read while a tab with one of them shows.
+const NEED_FACTS: [CardId; 4] = [CardId::Processor, CardId::VideoMemory, CardId::Guest, CardId::Machine];
+
+/// Each second: the facts of the machine shown are read when a tab that needs them shows and they
+/// are old, or the machine or tab is another.
+pub fn tick(app: &mut App) {
+    usb::tick(app);
+    apps::tick(app);
+    let Some(machine) = app.current().map(|entry| entry.machine.clone()) else { return };
+    if !shows_any(app.tab, &NEED_FACTS) || !app.window.open {
+        app.areas.devices.asked_for = None;
+        return;
+    }
+    let shown = (machine.id.clone(), app.tab);
+    let state = &mut app.areas.devices;
+    state.ticks += 1;
+    let moved = state.asked_for.as_ref() != Some(&shown);
+    if state.reading || !(moved || state.ticks >= READ_AGAIN_TICKS) {
+        return;
+    }
+    state.asked_for = Some(shown);
+    state.ticks = 0;
+    state.reading = true;
+    app.jobs.spawn(format!("devices facts {}", machine.id), move |context| {
+        Message::Devices(DevicesMsg::Facts(Box::new(facts::read(context, &machine))))
+    });
+}
+
+/// The ··· menu's Delete: the Machine card's tab shows, and the card asks, as its Remove does, scrolled
+/// into view; at once if the machine's facts are read, else when they come.
+pub fn ask_remove(app: &mut App) {
+    app.more_menu_open = false;
+    let Some(id) = app.current().map(|entry| entry.machine.id.clone()) else { return };
+    app.tab = tab_of(CardId::Machine).unwrap_or(TabId::Advanced);
+    app.areas.devices.remove_asked = Some(id);
+    remove_if_asked(app);
+}
+
+fn remove_if_asked(app: &mut App) {
+    let state = &app.areas.devices;
+    let Some(id) = state.remove_asked.clone() else { return };
+    let current = app.current().map(|entry| entry.machine.id.clone());
+    if current.as_ref() != Some(&id) {
+        app.areas.devices.remove_asked = None;
+        return;
+    }
+    if !state.facts.as_ref().is_some_and(|facts| facts.machine == id) {
+        return;
+    }
+    app.areas.devices.remove_asked = None;
+    act(app, DevicesAction::Remove);
+    if app.areas.devices.question.as_ref().is_some_and(|(about, _)| *about == id) {
+        app.page_to_end += 1;
+    }
+}
+
+pub fn act(app: &mut App, action: DevicesAction) {
+    let Some(entry) = app.current() else { return };
+    let (machine, status) = (entry.machine.clone(), entry.status.clone());
+    let id = machine.id.clone();
+    let running = status.state == State::Running && !status.busy;
+    let off = status.state == State::Off && !status.busy;
+    match action {
+        // What QEMU is started with changes only while the VM is off, as the GTK rows were greyed.
+        DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin) | DevicesAction::Step(..)
+            if !off => {}
+        DevicesAction::Toggle(switch) => toggle(app, &machine, switch),
+        DevicesAction::Step(stepper, by) => step(app, &machine, stepper, by),
+        DevicesAction::Explain(row) => {
+            let state = &mut app.areas.devices;
+            state.explained = if state.explained.as_deref() == Some(&row) { None } else { Some(row) };
+        }
+        DevicesAction::Answer(yes) => answered(app, yes),
+        // The steps run in the guest, so only in a machine that runs.
+        DevicesAction::RunRecipeAgain if running => app.launch_task(&machine, RECIPE_TASK, None),
+        DevicesAction::RunLeanAgain if running => app.launch_task(&machine, LEAN_TASK, None),
+        DevicesAction::ScanAgain if running => app.launch_task(&machine, SCAN_ALL_TASK, None),
+        DevicesAction::Remove => {
+            let Some(facts) = app.areas.devices.facts.as_ref().filter(|facts| facts.machine == id) else {
+                return;
+            };
+            let owned = facts.owns_files;
+            if off {
+                app.areas.devices.question = Some((id, Asked::Remove { owned }));
+            }
+        }
+        DevicesAction::LookAtUsb => usb::read(app),
+        DevicesAction::LookAtApps => apps::try_again(app),
+        DevicesAction::ShowAllApps => app.areas.devices.apps.show_all = true,
+        DevicesAction::OpenApp(app_id) => apps::open(app, &machine, &app_id),
+        DevicesAction::Launcher(app_id, add) => apps::launcher(app, &machine, &app_id, add),
+        DevicesAction::AttachUsb(device) if running => usb::attach(app, &machine, &device),
+        DevicesAction::DetachUsb(device) if running => usb::detach(app, &machine, &device),
+        _ => {}
+    }
+}
+
+/// A change that is only saved.
+fn save(app: &mut App, id: &str, what: &str, change: impl FnOnce(&mut Machine) + Send + 'static) {
+    app.change_machine(id, what, change);
+}
+
+fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
+    let id = &machine.id;
+    match switch {
+        DevicesSwitch::Sound => {
+            let on = !machine.sound;
+            save(app, id, "sound", move |machine| machine.sound = on);
+        }
+        DevicesSwitch::StartWithPc => {
+            let on = !machine.start_with_pc;
+            save(app, id, "start with this pc", move |machine| machine.start_with_pc = on);
+        }
+        DevicesSwitch::VcachePin => {
+            let on = !machine.vcache_pin;
+            save(app, id, "v-cache pinning", move |machine| machine.vcache_pin = on);
+        }
+        DevicesSwitch::NoJail => {
+            let on = !machine.start_without_jail;
+            save(app, id, "start without a jail", move |machine| machine.start_without_jail = on);
+        }
+        DevicesSwitch::AppWindows => apps::switch(app, machine),
+    }
+}
+
+/// One more or one less, within what this PC allows, as the GTK app's spin rows.
+fn step(app: &mut App, machine: &Machine, stepper: DevicesStepper, by: i32) {
+    let Some(facts) = app.areas.devices.facts.as_ref().filter(|facts| facts.machine == machine.id) else {
+        return;
+    };
+    let within =
+        |value: u32, least: u32, most: u32| value.saturating_add_signed(by).clamp(least, most.max(least));
+    let id = &machine.id;
+    match stepper {
+        DevicesStepper::Cores => {
+            let cores = within(machine.cores, facts.least_cores, facts.most_cores);
+            if cores != machine.cores {
+                save(app, id, "cores", move |machine| machine.cores = cores);
+            }
+        }
+        DevicesStepper::Ram => {
+            let ram = within(machine.ram_gib, facts.least_ram, facts.most_ram);
+            if ram != machine.ram_gib {
+                save(app, id, "ram", move |machine| machine.ram_gib = ram);
+            }
+        }
+        DevicesStepper::Vram => {
+            let vram = within(machine.vram_gib, 0, facts.most_vram);
+            if vram != machine.vram_gib {
+                save(app, id, "video memory cap", move |machine| machine.vram_gib = vram);
+            }
+        }
+    }
+}
+
+fn answered(app: &mut App, yes: bool) {
+    let Some((id, asked)) = app.areas.devices.question.take() else { return };
+    if !yes {
+        return;
+    }
+    let Some(machine) = app.entry(&id).map(|entry| entry.machine.clone()) else { return };
+    match asked {
+        Asked::Remove { owned } => {
+            app.areas.devices.removing = Some(id.clone());
+            let what = if owned { "delete" } else { "remove" };
+            app.jobs.spawn(format!("{what} {id}"), move |context| {
+                let done = if owned { delete(context, &machine) } else { remove_entry(context, &machine) };
+                Message::Devices(DevicesMsg::Removed(machine.id.clone(), done.map_err(|failure| failure.0)))
+            });
+        }
+        Asked::RootStep { .. } => {}
+        Asked::AttachInUse(device) => usb::change(app, &machine, device, true),
+    }
+}
+
+pub fn typed(_app: &mut App, field: DevicesField, _value: String) {
+    match field {}
+}
+
+pub fn chosen(_app: &mut App, what: PathFor, _paths: Vec<PathBuf>) {
+    match what {}
+}
+
+pub fn took(app: &mut App, msg: DevicesMsg) {
+    match msg {
+        DevicesMsg::Facts(facts) => {
+            let state = &mut app.areas.devices;
+            state.reading = false;
+            state.facts = Some(*facts);
+            remove_if_asked(app);
+        }
+        DevicesMsg::Removed(id, done) => {
+            app.areas.devices.removing = None;
+            match done {
+                Ok(()) => app.removed(&id),
+                Err(problem) => app.problem(problem),
+            }
+        }
+        DevicesMsg::Usb(facts) => usb::took(app, *facts),
+        DevicesMsg::Apps(read) => apps::took(app, *read),
+        DevicesMsg::AppsSwitched(done) => apps::switched(app, done),
+        DevicesMsg::LauncherChanged(done) => apps::launcher_changed(app, done),
+        DevicesMsg::AppOpened(app_id, done) => apps::opened(app, &app_id, done),
+        DevicesMsg::Logged => {}
+        DevicesMsg::UsbChanged(done) => {
+            if let Err(problem) = done {
+                app.problem(problem);
+            }
+            usb::read(app);
+        }
+    }
+}

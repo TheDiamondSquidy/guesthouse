@@ -8,9 +8,10 @@
 #   qemu      virglrenderer, then QEMU, its firmware blobs, the libraries it needs from the build
 #             system, and the bridge helper
 #   bundled   guesthouse-VERSION-bundled-source.tar, the source of those libraries and blobs
-#   app       the app, the daemon and their helpers
+#   app       the screen, the daemon and the helpers
+#   window    the app's window, guesthouse, which is GPUI's
 #   payload   guesthouse-VERSION-x86_64.tar.xz
-#   installer-libs  GTK and libadwaita for the AppImage's install window, on a PC that has neither yet
+#   installer-libs  the few libraries the AppImage's install window links, for a PC that lacks them
 #   appimage  guesthouse-installer-VERSION.AppImage, the payload in one file that installs itself
 #   source    guesthouse-VERSION-source.tar.xz, and SHA256SUMS
 #
@@ -19,7 +20,8 @@
 #
 # Everything built here only runs on this system's glibc or a newer one, so a release doesn't run this
 # directly: packaging/build-in-images.sh runs each stage in its own image. On its own it builds for
-# this PC, which is what install.sh --from-source wants. QEMU_UPSTREAM can name a local clone of QEMU.
+# this PC, which is what install.sh --from-source wants. QEMU_UPSTREAM can name a local clone of QEMU,
+# and BUILD_JOBS how many jobs ninja runs at once.
 #
 # The display driver can't be built here, as it needs Windows and Microsoft's kit, so --display-driver
 # names the folder holding what guest/drivers/windows-display/BUILDING.md builds: GuesthouseDisplay.dll and
@@ -83,16 +85,15 @@ APPIMAGE_RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a
 APPIMAGE_RUNTIME_SOURCES="type2-runtime-$APPIMAGE_RUNTIME_TAG.tar.gz https://github.com/AppImage/type2-runtime/archive/refs/tags/$APPIMAGE_RUNTIME_TAG.tar.gz 4c4f6df4647c9f01f871d7edd3716d8aeeffda9d22ffbebe3fccd95a6ab52c95
 fuse-3.15.0.tar.xz https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz 70589cfd5e1cff7ccd6ac91c86c01be340b227285c5e200baa284e401eea2ca0
 squashfuse-0.5.2.tar.gz https://github.com/vasi/squashfuse/archive/0.5.2.tar.gz db0238c5981dabbd80ee09ae15387f390091668ca060a7bc38047912491443d3"
-# Where the install window gets GTK and libadwaita on a PC that has neither yet, a KDE desktop say:
-# Ubuntu 24.04's, the oldest the app takes, for the build without HDR. Only the AppImage carries them.
-# The install adds the PC's own, and the installed app uses those.
+# Where the install window gets what it links on a PC that lacks it: xkbcommon and XCB, which the app
+# names, and Wayland's client, which GPUI opens itself. Ubuntu 24.04's, the oldest a release runs on.
+# Only the AppImage carries them, and AppRun only uses them when the app can't load without them. The
+# Vulkan loader and driver are always the PC's (HOST_LIBRARIES). A few fonts go too, which the window
+# adds to the PC's: GPUI finds those through fontconfig's configuration, and without it has none.
 INSTALLER_LIBS=installer-libs
-PIXBUF_FOLDER=/usr/lib/$ARCH-linux-gnu/gdk-pixbuf-2.0
-# The SVG one draws the icons. Whichever of the others this gdk-pixbuf doesn't have built in go too.
-PIXBUF_LOADERS='libpixbufloader-svg.so libpixbufloader-png.so libpixbufloader-jpeg.so'
-# The loaders' list names each by its path, and AppRun puts the real one in, as the AppImage's folder
-# isn't the same twice.
-INSTALLER_LIBS_MARK=@INSTALLER_LIBS@
+INSTALLER_OPENED=libwayland-client.so.0
+INSTALLER_FONTS="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 
 # These stay the host's. The C library can't be mixed, and PipeWire's client must match its server.
 # OpenGL is the host's too: GBM and EGL are Mesa's, which has to match the host's kernel driver, and
@@ -182,7 +183,7 @@ build_virgl() {
     [ ! -d "$build" ] || rm -rf "${build:?}"
     # shellcheck disable=SC2086 # the options are words on purpose
     meson setup "$build" "$VIRGL_TREE" --prefix="$VIRGL_PREFIX" --libdir=lib $VIRGL_OPTIONS
-    ninja -C "$build" install
+    ninja ${BUILD_JOBS:+-j "$BUILD_JOBS"} -C "$build" install
 }
 
 # From upstream, at the exact commit.
@@ -224,7 +225,7 @@ configure_bridge_helper() {
 
 build_bridge_helper() {
     configure_bridge_helper
-    ninja -C "$OUT/bridge-helper-build" qemu-bridge-helper
+    ninja ${BUILD_JOBS:+-j "$BUILD_JOBS"} -C "$OUT/bridge-helper-build" qemu-bridge-helper
     helper=$OUT/bridge-helper-build/qemu-bridge-helper
     # Without libcap-ng it would keep root for everything it does.
     ldd "$helper" | grep -q 'libcap-ng' || die "the bridge helper was built without libcap-ng."
@@ -237,7 +238,7 @@ build_qemu() {
     # The Linux route's helper, once the patch has it.
     [ ! -d "$QEMU_TREE/hw/misc/nvfwd" ] || targets="$targets hw/misc/nvfwd/nvfwd-sensord"
     # shellcheck disable=SC2086 # two words on purpose
-    ninja -C "$OUT/qemu-build" $targets
+    ninja ${BUILD_JOBS:+-j "$BUILD_JOBS"} -C "$OUT/qemu-build" $targets
 }
 
 # Which package a library came from, and the source package that was built from.
@@ -442,8 +443,9 @@ write_sources_note() {
     cat <<EOF
 The source of everything in a Guesthouse release that isn't mine and isn't in its source bundle.
 
-libraries/  Ubuntu 24.04's source packages for the libraries in qemu/build/lib, and for the GTK and
-            libadwaita the AppImage's install window can use, at the exact versions they were built from: each .dsc with its original source and Ubuntu's changes. debian/rules
+libraries/  Ubuntu 24.04's source packages for the libraries in qemu/build/lib, and for the libraries
+            and fonts the AppImage's install window carries (xkbcommon, XCB, Wayland's client, DejaVu),
+            at the exact versions they were built from: each .dsc with its original source and Ubuntu's changes. debian/rules
             in each is how it was built. To unpack one: dpkg-source -x NAME_VERSION.dsc
 
 virglrenderer/  Upstream's $VIRGL_TAG, unmodified, which libvirglrenderer.so.1 and virgl_render_server
@@ -499,10 +501,12 @@ daemon_features() {
     [ -z "$features" ] || printf '%s' "--features $features"
 }
 
-# What the app calls in GTK and libadwaita. install.sh looks for each in the host's libraries, which
-# says exactly whether this build can run there, with no list of versions to keep up.
+# What the screen calls in GTK and libadwaita. install.sh looks for each in the host's
+# libraries, which says exactly whether this build can run there, with no list of versions to keep up.
 write_symbol_needs() {
-    nm -D --undefined-only "$1" | awk '{ print $2 }' | sed 's/@.*//' |
+    for program in "$@"; do
+        nm -D --undefined-only "$program"
+    done | awk '{ print $2 }' | sed 's/@.*//' |
         grep -E '^(gtk|gdk|gsk|adw)_' | sort -u >"$OUT/stage/needs-symbols"
 }
 
@@ -517,7 +521,7 @@ stage_intel_probe() {
 stage_app() {
     target_folder=${CARGO_TARGET_DIR:-$REPO/target}
     # shellcheck disable=SC2046 # empty, or the flag and its value
-    (cd "$REPO" && cargo build --release --locked -p guesthouse-app -p guesthouse-app-core \
+    (cd "$REPO" && cargo build --release --locked -p guesthouse-screen -p guesthouse-app-core \
         -p guesthouse-clock-helper -p guesthouse-daemon $(daemon_features))
     # The lab's stand-in card is never in a build for people. Its switch's name is only in a daemon
     # built with it.
@@ -525,7 +529,7 @@ stage_app() {
         die "guesthouse-daemon was built with the lab's stand-in card, which is never in a release."
     mkdir -p "$OUT/stage"
     stage_intel_probe
-    for program in guesthouse guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm \
+    for program in guesthouse-screen guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm \
         guesthouse-report guesthouse-remote-view guesthouse-clock-helper; do
         cp "$target_folder/release/$program" "$OUT/stage/"
     done
@@ -537,15 +541,25 @@ stage_app() {
     fi
     # install.sh makes the clock helper setuid root, and a setuid program ignores $ORIGIN.
     ! readelf -d "$OUT/stage/guesthouse-clock-helper" | grep -Eq 'RPATH|RUNPATH' || die "the clock helper has an rpath."
-    # A build with HDR won't load on GTK older than 4.16, so a second one goes along for those, and
+    # A screen with HDR won't load on GTK older than 4.16, so a second one goes along for those, and
     # install.sh keeps the one that fits. It's the lower floor, so it's what the symbols are read from.
-    (cd "$REPO" && cargo build --release --locked -p guesthouse-app --no-default-features)
-    cp "$target_folder/release/guesthouse" "$OUT/stage/guesthouse-no-hdr"
-    write_symbol_needs "$OUT/stage/guesthouse-no-hdr"
+    # The app is GPUI's and has no GTK in it.
+    (cd "$REPO" && cargo build --release --locked -p guesthouse-screen --no-default-features)
+    cp "$target_folder/release/guesthouse-screen" "$OUT/stage/guesthouse-screen-no-hdr"
+    write_symbol_needs "$OUT/stage/guesthouse-screen-no-hdr"
     mkdir -p "$OUT/stage/share"
     cp "$REPO/linux/app/data/$APP_ID.desktop" "$OUT/stage/share/"
     cp -R "$REPO/linux/app/data/icons" "$OUT/stage/share/"
-    say "the app is in $OUT/stage"
+    say "the screen and the helpers are in $OUT/stage"
+}
+
+# Its own stage, as it's built in its own image (build-in-images.sh says why).
+stage_window() {
+    target_folder=${CARGO_TARGET_DIR:-$REPO/target}
+    (cd "$REPO" && cargo build --release --locked -p guesthouse-app)
+    mkdir -p "$OUT/stage"
+    cp "$target_folder/release/guesthouse" "$OUT/stage/"
+    say "the app's window is in $OUT/stage"
 }
 
 # The highest glibc symbol version anything here asks for, which is what the host must have.
@@ -696,40 +710,50 @@ stage_payload() {
     say "the payload is $OUT/guesthouse-$version-$ARCH.tar.xz"
 }
 
-# Ubuntu's libraries, from this image, under their sonames, with what the app and the loaders need.
+# Ubuntu's libraries, from this image, under their sonames: what the app links and what GPUI opens,
+# with what those need in turn.
 stage_installer_libs() {
     command -v apt-get >/dev/null 2>&1 || die "this stage runs in the image from Containerfile.qemu."
-    program=$OUT/stage/guesthouse-no-hdr
+    program=$OUT/stage/guesthouse
     [ -f "$program" ] || die "the install window is the app, so the app stage comes first."
     folder=$OUT/$INSTALLER_LIBS
     [ ! -d "$folder" ] || rm -rf "${folder:?}"
-    # gio-modules stays empty, so GIO loads none of the PC's, which were built for another GLib.
-    mkdir -p "$folder/lib" "$folder/loaders" "$folder/gio-modules"
-    loaders=""
-    for loader in $PIXBUF_LOADERS; do
-        [ ! -f "$PIXBUF_FOLDER/2.10.0/loaders/$loader" ] || loaders="$loaders $PIXBUF_FOLDER/2.10.0/loaders/$loader"
-    done
+    mkdir -p "$folder/lib" "$folder/fonts"
     list=$folder/LIBRARIES.txt
     {
-        printf '%s\n' "# What the AppImage's install window uses on a PC with no GTK or libadwaita yet. They aren't mine,"
-        printf '%s\n' "# and come with their licences. Their source is in guesthouse-VERSION-bundled-source.tar."
+        printf '%s\n' "# What the AppImage's install window uses on a PC that lacks them. They aren't mine, and come"
+        printf '%s\n' "# with their licences. Their source is in guesthouse-VERSION-bundled-source.tar."
         printf '%s\n' "#" "# Library, package, its version, and the source package it was built from:"
     } >"$list"
+    opened=""
+    for name in $INSTALLER_OPENED; do
+        path=/usr/lib/$ARCH-linux-gnu/$name
+        [ -f "$path" ] || die "$name isn't in this image, and the install window opens it."
+        opened="$opened $path"
+    done
     # shellcheck disable=SC2086 # paths with no spaces
-    for needs in "$program" $loaders; do
-        bundled_closure "$needs"
-    done | sort -u | while read -r name path; do
+    {
+        for path in $opened; do
+            printf '%s %s\n' "${path##*/}" "$path"
+        done
+        for needs in "$program" $opened; do
+            bundled_closure "$needs"
+        done
+    } | sort -u | while read -r name path; do
         cp -L "$path" "$folder/lib/$name"
         chmod u+w "$folder/lib/$name"
         printf '%s %s\n' "$name" "$(library_package "$path" || echo unknown)" >>"$list"
     done
-    for loader in $loaders; do
-        cp "$loader" "$folder/loaders/"
-        printf '%s %s\n' "${loader##*/}" "$(library_package "$loader" || echo unknown)" >>"$list"
+    for font in $INSTALLER_FONTS; do
+        [ -f "$font" ] || die "$font isn't in this image, and the install window carries it."
+        cp "$font" "$folder/fonts/"
+        package=$(library_package "$font" || echo unknown)
+        printf '%s %s\n' "${font##*/}" "$package" >>"$list"
+        # Their licence goes with them, beside the folder the window reads every file of as a font.
+        copyright=/usr/share/doc/${package%% *}/copyright
+        [ ! -f "$copyright" ] || { mkdir -p "$folder/licences" && cp "$copyright" "$folder/licences/${package%% *}.copyright"; }
     done
-    "$PIXBUF_FOLDER/gdk-pixbuf-query-loaders" "$folder"/loaders/*.so | sed "s|$folder|$INSTALLER_LIBS_MARK|g" \
-        >"$folder/loaders.cache"
-    say "the install window's GTK is in $folder"
+    say "the install window's libraries and fonts are in $folder"
 }
 
 # The payload's stage in one file that installs itself: the AppImage runtime, then the folder squashed.
@@ -737,8 +761,8 @@ stage_installer_libs() {
 stage_appimage() {
     [ -f "$OUT/stage/RELEASE" ] || die "the AppImage carries the payload's stage, so the payload stage comes first."
     command -v mksquashfs >/dev/null 2>&1 || die "this stage needs mksquashfs, from squashfs-tools."
-    [ -f "$OUT/$INSTALLER_LIBS/loaders.cache" ] ||
-        die "the AppImage carries the install window's GTK, so the installer-libs stage comes first."
+    [ -f "$OUT/$INSTALLER_LIBS/LIBRARIES.txt" ] ||
+        die "the AppImage carries the install window's libraries, so the installer-libs stage comes first."
     name=guesthouse-installer-$(release_version).AppImage
     fetch_kept "runtime-x86_64-$APPIMAGE_RUNTIME_TAG" "$APPIMAGE_RUNTIME_URL" "$APPIMAGE_RUNTIME_SHA256"
     folder=$OUT/Guesthouse.AppDir
@@ -803,6 +827,7 @@ run_stage() {
         qemu) stage_qemu ;;
         bundled) stage_bundled ;;
         app) stage_app ;;
+        window) stage_window ;;
         payload) stage_payload ;;
         installer-libs) stage_installer_libs ;;
         appimage) stage_appimage ;;
@@ -822,7 +847,7 @@ main() {
         DISPLAY_DRIVER=$2
         shift 2
     fi
-    [ $# -gt 0 ] || set -- qemu app installer-libs payload appimage source
+    [ $# -gt 0 ] || set -- qemu app window installer-libs payload appimage source
     refuse_uncommitted
     mkdir -p "$OUT"
     for stage in "$@"; do

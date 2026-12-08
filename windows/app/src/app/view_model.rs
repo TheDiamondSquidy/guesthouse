@@ -65,6 +65,8 @@ pub fn build(main: &Main) -> AppModel {
         report: report_vm(main),
         dialog: dialog_vm(main),
         should_close: main.closing,
+        // The host's words (`HostText`'s default is this app's) and what other hosts add.
+        ..AppModel::default()
     }
 }
 
@@ -207,7 +209,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         rdp_note,
         ssh_lines,
         credentials,
-        console,
+        console: Some(console),
         graphics_summary: gfx_sum,
         graphics_detail: gfx_det,
         preview_image,
@@ -237,6 +239,8 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         hardware: hardware_vm(main, m),
         network: network_vm(main, m),
         storage: storage_vm(main, m),
+        // What other hosts add (the areas): this app shows none of it.
+        ..MachineVm::default()
     }
 }
 

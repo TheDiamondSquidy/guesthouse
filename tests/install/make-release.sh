@@ -15,6 +15,8 @@ name=guesthouse-$version-x86_64
 tree=$releases/tree-$version/$name
 system=$(CDPATH='' cd -- "$releases/.." && pwd)/system
 helper_folder=$system/libexec/guesthouse
+# The app's window's files: a Vulkan driver's and fontconfig's (run.sh's give_window_files).
+window=${system%/system}/window
 
 # The scripts as a test runs them, with the helper's folder, AppArmor's files and the kernel's list of
 # security modules in reach.
@@ -22,11 +24,16 @@ for_tests() {
     sed -e "s|^BRIDGE_HELPER_FOLDER=.*|BRIDGE_HELPER_FOLDER=$helper_folder|" \
         -e "s|^SWTPM_PROFILE=.*|SWTPM_PROFILE=$system/apparmor.d/usr.bin.swtpm|" \
         -e "s|^SWTPM_LOCAL=.*|SWTPM_LOCAL=$system/apparmor.d/local/usr.bin.swtpm|" \
-        -e "s|^SECURITY_MODULES=.*|SECURITY_MODULES=$system/lsm|" "$@"
+        -e "s|^SECURITY_MODULES=.*|SECURITY_MODULES=$system/lsm|" \
+        -e "s|^VULKAN_DRIVER_FOLDERS=.*|VULKAN_DRIVER_FOLDERS=$window/vulkan/icd.d|" \
+        -e "s|^FONTCONFIG_FILE=.*|FONTCONFIG_FILE=$window/fonts/fonts.conf|" \
+        -e "s|^CA_BUNDLES=.*|CA_BUNDLES=$releases/ca.pem|" "$@"
 }
 
 mkdir -p "$tree/qemu/build" "$tree/qemu/pc-bios" "$tree/share" "$releases/v$version"
-for program in guesthouse guesthouse-no-hdr guesthouse-daemon guesthouse-jail guesthouse-task guesthouse-share; do
+# The CA certificates curl would check a server with; the stand-in curl needs none, the script asks.
+[ -s "$releases/ca.pem" ] || printf 'a stand-in CA bundle\n' >"$releases/ca.pem"
+for program in guesthouse guesthouse-screen guesthouse-screen-no-hdr guesthouse-daemon guesthouse-jail guesthouse-task guesthouse-share; do
     printf '#!/bin/sh\necho "%s %s"\n' "$program" "$version" >"$tree/$program"
 done
 printf '#!/bin/sh\necho "qemu %s"\n' "$version" >"$tree/qemu/build/qemu-system-x86_64"

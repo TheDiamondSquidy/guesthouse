@@ -271,6 +271,17 @@ impl Main {
             UiAction::ConfirmDialog => self.answer_active_dialog(true),
             UiAction::CancelDialog => self.answer_active_dialog(false),
             UiAction::TextChanged { field, value } => self.apply_text_change(field, value),
+            // This app opens its own file dialogs (Browse...), so it never asks the window for one.
+            UiAction::PathsChosen { .. } => {}
+            UiAction::PathsFailed { .. } => {}
+            UiAction::ActivationToken(_) => {}
+            // The areas' actions: this app shows none of the areas.
+            UiAction::Display(_)
+            | UiAction::Storage(_)
+            | UiAction::Network(_)
+            | UiAction::Devices(_)
+            | UiAction::NewMachine(_)
+            | UiAction::Dialogs(_) => {}
         }
         self.follow_remote_view();
     }
@@ -418,6 +429,13 @@ impl Main {
             TextFieldId::CustomSurfaceColor => self.prefer(|p| p.custom_theme.surface = value),
             TextFieldId::CustomTextColor => self.prefer(|p| p.custom_theme.text = value),
             TextFieldId::CustomAccentColor => self.prefer(|p| p.custom_theme.accent = value),
+            // The areas' fields: this app shows none of the areas.
+            TextFieldId::Display(_)
+            | TextFieldId::Storage(_)
+            | TextFieldId::Network(_)
+            | TextFieldId::Devices(_)
+            | TextFieldId::NewMachine(_)
+            | TextFieldId::Dialogs(_) => {}
         }
     }
 
@@ -433,6 +451,11 @@ pub(super) fn section_for_tab(tab: guesthouse_ui::TabId) -> Section {
         guesthouse_ui::TabId::Hardware => Section::Hardware,
         guesthouse_ui::TabId::Network => Section::Network,
         guesthouse_ui::TabId::Storage => Section::Storage,
+        // Tabs this app doesn't list: the window never sends them here.
+        guesthouse_ui::TabId::Display
+        | guesthouse_ui::TabId::Devices
+        | guesthouse_ui::TabId::Apps
+        | guesthouse_ui::TabId::Advanced => Section::Overview,
     }
 }
 

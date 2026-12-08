@@ -1,5 +1,6 @@
 //! Command palette, Settings, Problem Report, Confirmation Dialog, and More menu overlays.
 
+use crate::areas::dialogs_view;
 use crate::components::{BtnKind, DivWhenExt, clickable_btn, setting_row, text_field_box, toggle_switch};
 use crate::model::{AppModel, DialogVm, PaletteVm, SettingsVm, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
@@ -12,14 +13,15 @@ use gpui::{
 /// Renders the Ctrl+K command palette overlay.
 pub fn render_palette_modal(
     pal: &PaletteVm,
-    focus: FieldFocus,
+    focus: &FieldFocus,
     p: &Palette,
     on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let e_close = emit_clone();
     let mut rows =
-        div().id("pal-rows").w_full().max_h(px(320.0)).overflow_y_scroll().flex().flex_col().gap(px(4.0));
+        // One height whatever is listed, so the palette doesn't jump as it fills and as it filters.
+        div().id("pal-rows").w_full().h(px(320.0)).overflow_y_scroll().flex().flex_col().gap(px(4.0));
 
     for (idx, entry) in pal.entries.iter().take(12).enumerate() {
         let selected = idx == pal.selected;
@@ -77,7 +79,8 @@ pub fn render_palette_modal(
         rows = rows.child(item);
     }
 
-    if pal.entries.is_empty() {
+    // The host's list comes a frame after the palette opens: "no match" is only for a search.
+    if pal.entries.is_empty() && !pal.query.is_empty() {
         rows = rows.child(
             div()
                 .py(px(18.0))
@@ -129,7 +132,7 @@ pub fn render_palette_modal(
 pub fn render_settings_modal(
     model: &AppModel,
     st: &SettingsVm,
-    focus: FieldFocus,
+    focus: &FieldFocus,
     p: &Palette,
     on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
@@ -371,15 +374,23 @@ pub fn render_settings_modal(
             backdrop_row.into_any_element(),
             p,
         ))
+        .children(
+            model
+                .host
+                .backdrop_note
+                .clone()
+                .map(|note| div().pb(px(8.0)).text_size(px(11.5)).text_color(p.muted).child(note)),
+        )
         .child(setting_row(
-            "Launch with Windows",
-            "Start Guesthouse automatically when signing in",
+            &model.host.autostart_title,
+            &model.host.autostart_note,
             toggle_switch("st-autostart", st.autostart, true, p, move |_, w, cx| {
                 e_auto(UiAction::ToggleAppAutostart, w, cx)
             })
             .into_any_element(),
             p,
         ))
+        .children(dialogs_view::settings_rows(&model.areas.dialogs, p, emit_clone))
         .child(setting_row("Updates", &st.update_status, update_ctrl.into_any_element(), p));
 
     if st.installed {
@@ -407,8 +418,8 @@ pub fn render_settings_modal(
 
     scroll = scroll
         .child(setting_row(
-            "MCP server",
-            "Copy configuration JSON for local MCP clients (enable per machine in Sharing).",
+            &model.host.mcp_settings_title,
+            &model.host.mcp_settings_note,
             clickable_btn(
                 "st-copy-mcp",
                 "Copy MCP Config",
@@ -550,14 +561,46 @@ pub fn render_more_menu(
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let Some(m) = model.current_machine() else {
-        return div();
+        if !model.areas.dialogs.menu {
+            return div();
+        }
+        // The host's main menu with no machine chosen: the app's entries only.
+        return div().child(popover(p).children(dialogs_view::menu_entries(false, p, emit_clone)));
     };
-    let name_del = m.name.clone();
+    let name_del = m.key().to_owned();
     let e_del = emit_clone();
     let e_rep = emit_clone();
     let e_set = emit_clone();
 
-    let mut menu = div()
+    let mut menu = popover(p);
+
+    if m.can_delete {
+        menu = menu.child(clickable_btn(
+            "more-delete",
+            "Delete Machine...",
+            BtnKind::Danger,
+            true,
+            p,
+            move |_, w, cx| e_del(UiAction::AskDeleteMachine(name_del.clone()), w, cx),
+        ));
+    }
+    if model.areas.dialogs.menu {
+        // The host's main menu (the Linux app's), in place of the two entries below.
+        return div().child(menu.children(dialogs_view::menu_entries(m.can_delete, p, emit_clone)));
+    }
+    menu = menu
+        .child(clickable_btn("more-settings", "Settings...", BtnKind::Ghost, true, p, move |_, w, cx| {
+            e_set(UiAction::OpenSettings, w, cx)
+        }))
+        .child(clickable_btn("more-report", "Send Report...", BtnKind::Ghost, true, p, move |_, w, cx| {
+            e_rep(UiAction::OpenReport, w, cx)
+        }));
+
+    div().child(menu)
+}
+
+fn popover(p: &Palette) -> gpui::Stateful<Div> {
+    div()
         .id("more-popover")
         .w(px(200.0))
         .rounded(px(10.0))
@@ -570,25 +613,5 @@ pub fn render_more_menu(
         .flex_col()
         .gap(px(3.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| cx.stop_propagation());
-
-    if m.can_delete {
-        menu = menu.child(clickable_btn(
-            "more-delete",
-            "Delete Machine...",
-            BtnKind::Danger,
-            true,
-            p,
-            move |_, w, cx| e_del(UiAction::AskDeleteMachine(name_del.clone()), w, cx),
-        ));
-    }
-    menu = menu
-        .child(clickable_btn("more-settings", "Settings...", BtnKind::Ghost, true, p, move |_, w, cx| {
-            e_set(UiAction::OpenSettings, w, cx)
-        }))
-        .child(clickable_btn("more-report", "Send Report...", BtnKind::Ghost, true, p, move |_, w, cx| {
-            e_rep(UiAction::OpenReport, w, cx)
-        }));
-
-    div().child(menu)
+        .on_click(|_, _, cx| cx.stop_propagation())
 }

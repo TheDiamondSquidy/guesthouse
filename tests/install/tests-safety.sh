@@ -39,7 +39,8 @@ t_there_is_nothing_to_install_before_a_release() {
 }
 
 t_another_architecture_is_refused() {
-    printf '#!/bin/sh\necho aarch64\n' >"$T/bin/uname.new"
+    # Linux by name (uname -s, which picks the host OS first), on another machine (uname -m).
+    printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; *) echo aarch64 ;; esac\n' >"$T/bin/uname.new"
     chmod +x "$T/bin/uname.new"
     mv -f "$T/bin/uname.new" "$T/bin/uname"
     no_terminal "$SHELL_UNDER_TEST" "$REPO/install.sh"
@@ -123,7 +124,7 @@ t_a_dry_run_changes_nothing() {
     snapshot >"$T/before"
     no_terminal "$SHELL_UNDER_TEST" "$(script_for 1.0)" --dry-run
     check_exit 0
-    check_said "sudo sh -c 'dnf install -y gtk4"
+    check_said "sudo sh -c 'dnf install -y libxkbcommon "
     check_said "That was a dry run"
     check_not_log "sudo "
     check_home_is "$T/before"
@@ -151,5 +152,16 @@ t_a_toolkit_that_is_too_old_stops_it() {
     check_said "libadwaita on this system is too old"
     check_said "adw_new_thing"
     check_not_log "sudo "
+    check_home_is "$T/before"
+}
+
+t_no_ca_certificates_is_said_plainly() {
+    release 1.0
+    give_everything
+    rm "$T/releases/ca.pem"
+    snapshot >"$T/before"
+    install_version 1.0
+    check_exit 1
+    check_said "there are no CA certificates here (the ca-certificates package)"
     check_home_is "$T/before"
 }

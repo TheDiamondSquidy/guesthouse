@@ -1,32 +1,79 @@
 //! Root GPUI view uniting titlebar, sidebar, machine tabs, service banners, and modals.
 
+use crate::areas::{self, PageCx};
+#[cfg(target_os = "linux")]
+use crate::client_frame::framed;
 use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, notice_banner};
+use crate::fields;
+use crate::line_edit::{EditMods, KeyEditOutcome, LineEdit};
 use crate::modals::{render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal};
-use crate::model::{AppModel, ServiceView, TabId, UiAction};
+use crate::model::{AppModel, PathRequest, ServiceView, TabId, UiAction};
 use crate::new_machine_modal::render_new_machine_modal;
 use crate::overview::render_overview;
 use crate::report_modal::render_report_modal;
 use crate::sidebar::render_sidebar;
 use crate::tabs::{render_hardware, render_network, render_sharing, render_storage};
-use crate::text_input::{FieldFocus, KeyEditOutcome, TextFieldId, apply_key_edit};
+use crate::text_field::FieldLayout;
+use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::{BackdropMode, Palette};
-use crate::titlebar::render_titlebar;
+use crate::titlebar::{Chrome, actions_right_inset, render_titlebar};
+use crate::window_buttons::ButtonLayout;
 use gpui::{
-    Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The window a chooser opens over, where the platform's chooser can be told.
+#[cfg(target_os = "linux")]
+type Parent = crate::file_chooser::Parent;
+#[cfg(not(target_os = "linux"))]
+type Parent = ();
+
+#[cfg(target_os = "linux")]
+fn parent_of(window: &Window) -> Option<Parent> {
+    Parent::of(window)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parent_of(_window: &Window) -> Option<Parent> {
+    None
+}
+
 /// Main root entity rendered inside the GPUI window.
+/// The application id of the Linux screens' windows, which a token names.
+#[cfg(target_os = "linux")]
+const SCREEN_APP_ID: &str = "io.github.xnixy.Guesthouse.Screen";
+
 pub struct GuesthouseView {
     pub(crate) model: AppModel,
-    on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
-    focus_handle: FocusHandle,
-    active_field: Option<TextFieldId>,
-    select_all: bool,
-    local_texts: HashMap<TextFieldId, String>,
+    pub(crate) on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
+    pub(crate) focus_handle: FocusHandle,
+    /// The field with the caret, and its line as it stands.
+    pub(crate) active_field: Option<TextFieldId>,
+    pub(crate) edit: LineEdit,
+    /// The line was typed in since the field was focused: it, not the host's value, is the text.
+    pub(crate) dirty: bool,
+    /// Where the line was last drawn, for the input method and the mouse (`text_field.rs`).
+    pub(crate) field_layout: Option<FieldLayout>,
+    pub(crate) dragging: bool,
     last_backdrop: BackdropMode,
+    /// The compositor says it blurs what is behind the window. Frosted Glass and Subtle are drawn as
+    /// chosen either way (a desktop can blur without saying so); without it the Settings sheet says
+    /// where blur comes from.
+    pub(crate) blur: bool,
+    /// The window's ask for blur through the standard Wayland protocol (`blur.rs`).
+    #[cfg(target_os = "linux")]
+    pub(crate) blur_request: crate::blur::BlurRequest,
+    /// Tokens for the screens the window opens to come forward with (`activation.rs`).
+    #[cfg(target_os = "linux")]
+    activation: crate::activation::ActivationAsk,
+    /// The titlebar's buttons by the desktop's layout; `None` until it is known (Linux).
+    pub(crate) buttons: Option<ButtonLayout>,
+    /// The last `PathRequest` a chooser was opened for.
+    path_asked: Option<u64>,
+    /// The page's scroll, moved to its end when the host changes `AppModel::page_to_end`.
+    page_scroll: ScrollHandle,
 }
 
 impl GuesthouseView {
@@ -36,43 +83,69 @@ impl GuesthouseView {
         on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let asked = initial.path_request.clone();
         let last_backdrop = initial.backdrop;
-        Self {
+        let mut view = Self {
             model: initial,
             on_action,
             focus_handle: cx.focus_handle(),
             active_field: None,
-            select_all: false,
-            local_texts: HashMap::new(),
+            edit: LineEdit::default(),
+            dirty: false,
+            field_layout: None,
+            dragging: false,
             last_backdrop,
+            blur: true,
+            #[cfg(target_os = "linux")]
+            blur_request: Default::default(),
+            #[cfg(target_os = "linux")]
+            activation: Default::default(),
+            buttons: if cfg!(windows) { Some(ButtonLayout::default()) } else { None },
+            path_asked: None,
+            page_scroll: ScrollHandle::new(),
+        };
+        if let Some(request) = asked {
+            view.path_asked = Some(request.id);
+            view.choose_paths(request, None, cx);
         }
+        view
     }
 
     /// Replaces the displayed snapshot while preserving in-progress text field buffers.
-    pub fn apply_model(&mut self, mut next: AppModel, window: &mut Window) {
+    pub fn apply_model(&mut self, next: AppModel, window: &mut Window, cx: &mut Context<Self>) {
+        let mut next = self.tidy_model(next);
         if next.should_close {
             window.remove_window();
             return;
         }
+        if next.attention != self.model.attention {
+            window.activate_window();
+        }
+        if next.page_to_end != self.model.page_to_end {
+            self.page_scroll.scroll_to_bottom();
+        }
         if next.backdrop != self.last_backdrop {
             self.last_backdrop = next.backdrop;
-            window.set_background_appearance(next.backdrop.window_background());
+            window.set_background_appearance(self.shown(next.backdrop).window_background());
         }
 
-        if let Some(field) = self.active_field
-            && let Some(local) = self.local_texts.get(&field)
-        {
-            write_field_in_model(&mut next, field, local.clone());
-        } else {
-            self.local_texts.clear();
+        // A field its area took away lets go of the caret, and what was typed in it goes.
+        if self.active_field.is_some_and(|field| !areas::shows_field(&next, field)) {
+            self.end_edit();
+        }
+        // What was typed stays until the field loses the caret; until then the host's value shows.
+        if let Some(field) = self.active_field {
+            if self.dirty {
+                fields::write(&mut next, field, self.edit.text.clone());
+            } else if self.edit.marked.is_none() {
+                self.edit.set_text(fields::read(&next, field));
+            }
         }
 
         if next.palette.open && !self.model.palette.open {
-            self.active_field = Some(TextFieldId::PaletteSearch);
-            self.select_all = false;
+            self.start_edit(TextFieldId::PaletteSearch, next.palette.query.clone());
         } else if next.new_machine.open && !self.model.new_machine.open {
-            self.active_field = Some(TextFieldId::NewMachineName);
-            self.select_all = false;
+            self.start_edit(TextFieldId::NewMachineName, next.new_machine.name.clone());
         } else if !next.palette.open
             && !next.new_machine.open
             && !next.report.open
@@ -94,25 +167,142 @@ impl GuesthouseView {
                 )
             )
         {
-            self.active_field = None;
-            self.select_all = false;
-            self.local_texts.clear();
+            self.end_edit();
+        }
+
+        if let Some(request) = &next.path_request
+            && self.path_asked != Some(request.id)
+        {
+            self.path_asked = Some(request.id);
+            self.choose_paths(request.clone(), parent_of(window), cx);
         }
 
         self.model = next;
     }
 
+    /// Opens the desktop's chooser for `request` over `parent`, and tells the host what was chosen. On
+    /// Linux that is the FileChooser portal asked with the request's title and filters, and GPUI's
+    /// prompt when no portal answers; elsewhere GPUI's prompt, which has neither.
+    fn choose_paths(&mut self, request: PathRequest, parent: Option<Parent>, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        cx.spawn(async move |this, cx| {
+            let id = request.id;
+            match crate::file_chooser::ask(parent, request.clone()).await {
+                crate::file_chooser::Answer::Chosen(paths) => {
+                    let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsChosen { id, paths }));
+                }
+                // GPUI's own prompt asks the same portal: the user is told what is missing instead.
+                crate::file_chooser::Answer::Failed(why) => {
+                    let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsFailed { id, why }));
+                }
+            }
+        })
+        .detach();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = parent;
+            self.prompt_for_paths(request, cx);
+        }
+    }
+
+    /// GPUI's own chooser for `request`, and the host told what was chosen: Windows' dialogs.
+    #[cfg(not(target_os = "linux"))]
+    fn prompt_for_paths(&mut self, request: PathRequest, cx: &mut Context<Self>) {
+        use crate::model::PathKind;
+        use gpui::{AsyncApp, PathPromptOptions, SharedString, WeakEntity};
+        use std::path::PathBuf;
+        let id = request.id;
+        let answer = move |this: WeakEntity<Self>, cx: &mut AsyncApp, paths: Vec<PathBuf>| {
+            let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsChosen { id, paths }));
+        };
+        match request.kind {
+            PathKind::Open { folders, multiple, accept } => {
+                let chosen = cx.prompt_for_paths(PathPromptOptions {
+                    files: !folders,
+                    directories: folders,
+                    multiple,
+                    prompt: accept.map(SharedString::from),
+                });
+                cx.spawn(async move |this, cx| {
+                    let paths = chosen.await.ok().and_then(Result::ok).flatten().unwrap_or_default();
+                    answer(this, cx, paths);
+                })
+                .detach();
+            }
+            PathKind::Save { folder, name } => {
+                let chosen = cx.prompt_for_new_path(&folder, name.as_deref());
+                cx.spawn(async move |this, cx| {
+                    let path = chosen.await.ok().and_then(Result::ok).flatten();
+                    answer(this, cx, path.into_iter().collect());
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// The backdrop as drawn: the chosen one, always.
+    pub(crate) fn shown(&self, backdrop: BackdropMode) -> BackdropMode {
+        backdrop
+    }
+
+    /// Takes the host's model, less the note about blur where the compositor says it blurs.
+    pub(crate) fn tidy_model(&self, mut next: AppModel) -> AppModel {
+        if self.blur {
+            next.host.backdrop_note = None;
+        }
+        next
+    }
+
+    /// Gives `field` the caret, at the end of its value in `model`. Nothing if it has it already.
+    pub(crate) fn start_edit(&mut self, field: TextFieldId, value: String) {
+        if self.active_field == Some(field) {
+            return;
+        }
+        self.active_field = Some(field);
+        self.edit = LineEdit::new(value);
+        self.dirty = false;
+        self.field_layout = None;
+    }
+
+    fn end_edit(&mut self) {
+        self.active_field = None;
+        self.edit = LineEdit::default();
+        self.dirty = false;
+        self.field_layout = None;
+    }
+
+    /// The line changed for good (not while composing): the model keeps it and the host hears it.
+    pub(crate) fn commit_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(field) = self.active_field {
+            self.dirty = true;
+            let value = self.edit.text.clone();
+            fields::write(&mut self.model, field, value.clone());
+            (self.on_action)(UiAction::TextChanged { field, value });
+        }
+        cx.notify();
+    }
+
     fn emit_action(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         match &action {
             UiAction::CloseWindow => window.remove_window(),
+            // A token from this click, so that the screen comes forward as GTK's did.
+            #[cfg(target_os = "linux")]
+            UiAction::OpenScreen(_) => {
+                if let Some(token) = self.activation.token(window, SCREEN_APP_ID) {
+                    (self.on_action)(UiAction::ActivationToken(token));
+                }
+            }
+            // The Windows app copies through its own controller.
+            #[cfg(target_os = "linux")]
+            UiAction::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
             UiAction::MinimizeWindow => window.minimize_window(),
             UiAction::MaximizeOrRestoreWindow => window.zoom_window(),
             UiAction::ToggleSidebar => {
                 self.model.sidebar_open = !self.model.sidebar_open;
                 cx.notify();
             }
-            UiAction::SelectMachine(name) => {
-                self.model.selected_machine = Some(name.clone());
+            UiAction::SelectMachine(key) => {
+                self.model.selected_machine = Some(key.clone());
                 self.model.more_menu_open = false;
                 cx.notify();
             }
@@ -132,13 +322,12 @@ impl GuesthouseView {
             UiAction::SetBackdrop(b) => {
                 self.model.backdrop = *b;
                 self.last_backdrop = *b;
-                window.set_background_appearance(b.window_background());
+                window.set_background_appearance(self.shown(*b).window_background());
                 cx.notify();
             }
             UiAction::OpenPalette => {
                 self.model.palette.open = true;
-                self.active_field = Some(TextFieldId::PaletteSearch);
-                self.select_all = false;
+                self.start_edit(TextFieldId::PaletteSearch, self.model.palette.query.clone());
                 window.focus(&self.focus_handle);
                 cx.notify();
             }
@@ -149,9 +338,7 @@ impl GuesthouseView {
                 self.model.report.open = false;
                 self.model.dialog = None;
                 self.model.more_menu_open = false;
-                self.active_field = None;
-                self.select_all = false;
-                self.local_texts.clear();
+                self.end_edit();
                 cx.notify();
             }
             _ => {}
@@ -161,62 +348,72 @@ impl GuesthouseView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        let ctrl = event.keystroke.modifiers.control;
-        let alt = event.keystroke.modifiers.alt;
+        let m = &event.keystroke.modifiers;
+        let mods = EditMods { ctrl: m.control, shift: m.shift, alt: m.alt };
 
-        if ctrl && !alt && key == "k" {
-            self.emit_action(UiAction::OpenPalette, window, cx);
+        // Ctrl+K opens the palette, and closes it again.
+        if mods.ctrl && !mods.alt && key == "k" {
+            let action = if self.model.palette.open { UiAction::CloseModal } else { UiAction::OpenPalette };
+            self.emit_action(action, window, cx);
+            cx.stop_propagation();
             return;
         }
 
-        if self.model.palette.open {
-            if key == "up" || key == "down" {
-                let delta = if key == "up" { -1 } else { 1 };
-                self.emit_action(UiAction::PaletteMove(delta), window, cx);
-                return;
-            }
-            if key == "enter" {
-                self.emit_action(UiAction::PaletteRunSelected, window, cx);
-                return;
-            }
+        // The host's own keys, where it has them (the Linux app's Ctrl+N, Ctrl+comma, Ctrl+Q, Ctrl+?).
+        if let Some(action) = areas::dialogs::key(&self.model, key, mods.ctrl, mods.alt) {
+            self.emit_action(action, window, cx);
+            cx.stop_propagation();
+            return;
         }
 
-        if let Some(field) = self.active_field {
-            let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-            let mut buf = read_field_from_model(&self.model, field);
-            match apply_key_edit(
-                &mut buf,
-                &mut self.select_all,
-                key,
-                event.keystroke.key_char.as_deref(),
-                ctrl,
-                alt,
-                clipboard.as_deref(),
-            ) {
-                KeyEditOutcome::Changed => {
-                    self.local_texts.insert(field, buf.clone());
-                    write_field_in_model(&mut self.model, field, buf.clone());
-                    (self.on_action)(UiAction::TextChanged { field, value: buf });
-                    cx.notify();
-                }
-                KeyEditOutcome::Handled => {
-                    cx.notify();
-                }
-                KeyEditOutcome::Submit => {
-                    if field == TextFieldId::SnapshotName {
-                        self.emit_action(UiAction::TakeSnapshot, window, cx);
-                    } else if field == TextFieldId::NewMachineName {
-                        self.emit_action(UiAction::SubmitNewMachine, window, cx);
-                    }
-                }
-                KeyEditOutcome::Escape => {
-                    self.emit_action(UiAction::CloseModal, window, cx);
-                }
-                KeyEditOutcome::Ignored => {}
-            }
-        } else if key == "escape" {
-            self.emit_action(UiAction::CloseModal, window, cx);
+        if self.model.palette.open && matches!(key, "up" | "down" | "enter") {
+            let action = match key {
+                "up" => UiAction::PaletteMove(-1),
+                "down" => UiAction::PaletteMove(1),
+                _ => UiAction::PaletteRunSelected,
+            };
+            self.emit_action(action, window, cx);
+            cx.stop_propagation();
+            return;
         }
+
+        let Some(field) = self.active_field else {
+            if key == "escape" {
+                self.emit_action(UiAction::CloseModal, window, cx);
+            }
+            return;
+        };
+        // Editing keys are handled here and go no further. A printable key goes on to the
+        // platform, which hands its text (or an input method's) to the input handler.
+        match self.edit.key(key, mods) {
+            KeyEditOutcome::Ignored => return,
+            KeyEditOutcome::Changed => self.commit_edit(cx),
+            KeyEditOutcome::Moved => cx.notify(),
+            // A secret never leaves its field.
+            KeyEditOutcome::Copy(_) | KeyEditOutcome::Cut(_) if areas::is_secret(field) => {}
+            KeyEditOutcome::Copy(text) => {
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            KeyEditOutcome::Cut(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.commit_edit(cx);
+            }
+            KeyEditOutcome::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.edit.insert(&text);
+                    self.commit_edit(cx);
+                }
+            }
+            KeyEditOutcome::Submit => {
+                if let Some(action) = fields::submit(field) {
+                    self.emit_action(action, window, cx);
+                }
+            }
+            KeyEditOutcome::Escape => self.emit_action(UiAction::CloseModal, window, cx),
+        }
+        cx.stop_propagation();
     }
 }
 
@@ -232,7 +429,7 @@ impl Render for GuesthouseView {
         let p = Palette::build(
             self.model.theme,
             self.model.accent,
-            self.model.backdrop,
+            self.shown(self.model.backdrop),
             &self.model.custom_theme,
             os_appearance,
         );
@@ -246,13 +443,15 @@ impl Render for GuesthouseView {
             }) as Box<dyn Fn(UiAction, &mut Window, &mut gpui::App)>
         };
 
-        let focus = FieldFocus { active: self.active_field, select_all: self.select_all };
+        let focus = FieldFocus {
+            active: self.active_field,
+            edit: self.active_field.map(|_| (self.edit.clone(), entity.clone())),
+        };
         let on_focus_field = Arc::new({
             let ent = entity_focus.clone();
             move |field: TextFieldId, win: &mut Window, app: &mut gpui::App| {
                 ent.update(app, |view, view_cx| {
-                    view.active_field = Some(field);
-                    view.select_all = false;
+                    view.start_edit(field, fields::read(&view.model, field));
                     win.focus(&view.focus_handle);
                     view_cx.notify();
                 });
@@ -263,10 +462,33 @@ impl Render for GuesthouseView {
             move |field: TextFieldId, win: &mut Window, app: &mut gpui::App| f(field, win, app)
         };
 
-        let titlebar = render_titlebar(&self.model, &p, &|_, _, _| {}, emit_factory);
+        // What the areas draw with (`areas/`).
+        let page_cx = PageCx {
+            model: &self.model,
+            p: &p,
+            focus: &focus,
+            on_focus: on_focus_field.clone(),
+            emit: &emit_factory,
+        };
+
+        let no_buttons = ButtonLayout { left: Vec::new(), right: Vec::new() };
+        // A floating window on Linux has round corners: what touches one rounds itself, as the
+        // window's content mask is square.
+        #[cfg(target_os = "linux")]
+        let r = crate::client_frame::corner_radius(window);
+        #[cfg(windows)]
+        let r = px(0.);
+        let chrome = Chrome {
+            buttons: self.buttons.as_ref().unwrap_or(&no_buttons),
+            maximized: window.is_maximized(),
+            corner: r,
+            width: crate::titlebar::content_width(window),
+        };
+        let titlebar = render_titlebar(&self.model, &p, &chrome, emit_factory);
 
         let mut content = div()
             .id("main-scroll")
+            .track_scroll(&self.page_scroll)
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -281,6 +503,17 @@ impl Render for GuesthouseView {
 
         if let Some(news) = &self.model.news {
             let e_news = emit_factory();
+            let e_update = emit_factory();
+            let update = self.model.news_button.as_ref().map(|label| {
+                clickable_btn("news-update", label, BtnKind::Primary, true, &p, move |_, w, cx| {
+                    e_update(UiAction::ApplyUpdate, w, cx)
+                })
+            });
+            let dismiss = (!self.model.news_busy).then(|| {
+                clickable_btn("news-dismiss", "Dismiss", BtnKind::Secondary, true, &p, move |_, w, cx| {
+                    e_news(UiAction::DismissNews, w, cx)
+                })
+            });
             content = content.child(
                 div()
                     .w_full()
@@ -295,26 +528,14 @@ impl Render for GuesthouseView {
                     .px(px(14.0))
                     .py(px(10.0))
                     .child(div().text_size(px(12.5)).text_color(p.text).child(news.clone()))
-                    .child(clickable_btn(
-                        "news-dismiss",
-                        "Dismiss",
-                        BtnKind::Secondary,
-                        true,
-                        &p,
-                        move |_, w, cx| e_news(UiAction::DismissNews, w, cx),
-                    )),
+                    .child(div().flex().gap(px(8.0)).children(update).children(dismiss)),
             );
         }
 
         content = match &self.model.service {
-            ServiceView::Connecting => content.child(
-                card(&p).child(
-                    div()
-                        .text_size(px(13.5))
-                        .text_color(p.subtext)
-                        .child("Connecting to the Guesthouse background service..."),
-                ),
-            ),
+            ServiceView::Connecting => content.child(card(&p).child(
+                div().text_size(px(13.5)).text_color(p.subtext).child(self.model.host.connecting.clone()),
+            )),
             ServiceView::NeedsOwner { note, action_label, busy } => {
                 let e_owner = emit_factory();
                 content.child(card(&p).child(notice_banner(note, false, &p)).child(clickable_btn(
@@ -339,16 +560,27 @@ impl Render for GuesthouseView {
             }
             ServiceView::Ready => {
                 if let Some(m) = self.model.current_machine() {
-                    let tab_el = match self.model.active_tab {
+                    let tab = self.model.shown_tab();
+                    let areas_only = self.model.areas_only && tab != TabId::Overview;
+                    let tab_el = match tab {
+                        _ if areas_only => page_column(),
                         TabId::Overview => render_overview(&self.model, m, &p, emit_factory),
-                        TabId::Sharing => render_sharing(m, &p, emit_factory),
+                        TabId::Sharing => render_sharing(&self.model.host, m, &p, emit_factory),
                         TabId::Hardware => render_hardware(m, &p, emit_factory),
                         TabId::Network => {
-                            render_network(&self.model, m, focus, &p, focus_cb.clone(), emit_factory)
+                            render_network(&self.model, m, &focus, &p, focus_cb.clone(), emit_factory)
                         }
-                        TabId::Storage => render_storage(m, focus, &p, focus_cb.clone(), emit_factory),
+                        TabId::Storage => render_storage(m, &focus, &p, focus_cb.clone(), emit_factory),
+                        // Pages only other hosts have: what is on them comes from the areas.
+                        TabId::Display | TabId::Devices | TabId::Apps | TabId::Advanced => page_column(),
                     };
-                    content.child(tab_el)
+                    let sections = areas::machine_sections(tab, m, &page_cx);
+                    let own_page = !areas_only && TabId::ALL.contains(&tab);
+                    if sections.is_empty() && !own_page {
+                        content.child(tab_el.child(empty_page(&p)))
+                    } else {
+                        content.child(tab_el.children(sections))
+                    }
                 } else {
                     let e_new = emit_factory();
                     content.child(
@@ -382,15 +614,22 @@ impl Render for GuesthouseView {
         let modal_node: Option<Div> = if let Some(dlg) = &self.model.dialog {
             Some(render_confirm_dialog(dlg, &p, emit_factory))
         } else if self.model.palette.open {
-            Some(render_palette_modal(&self.model.palette, focus, &p, focus_cb.clone(), emit_factory))
+            Some(render_palette_modal(&self.model.palette, &focus, &p, focus_cb.clone(), emit_factory))
         } else if self.model.new_machine.open {
-            Some(render_new_machine_modal(&self.model.new_machine, focus, &p, focus_cb.clone(), emit_factory))
+            Some(render_new_machine_modal(
+                &self.model.host,
+                &self.model.new_machine,
+                &focus,
+                &p,
+                focus_cb.clone(),
+                emit_factory,
+            ))
         } else if self.model.settings.open {
-            Some(render_settings_modal(&self.model, &self.model.settings, focus, &p, focus_cb, emit_factory))
+            Some(render_settings_modal(&self.model, &self.model.settings, &focus, &p, focus_cb, emit_factory))
         } else if self.model.report.open {
-            Some(render_report_modal(&self.model.report, focus, &p, focus_cb, emit_factory))
+            Some(render_report_modal(&self.model.report, &focus, &p, focus_cb, emit_factory))
         } else {
-            None
+            areas::modal(&self.model, &page_cx)
         };
 
         let body = div()
@@ -400,8 +639,12 @@ impl Render for GuesthouseView {
             .w_full()
             .flex()
             .overflow_hidden()
-            .when(self.model.sidebar_open, |d| d.child(render_sidebar(&self.model, &p, emit_factory)))
-            .child(content);
+            .when(self.model.sidebar_open, |d| {
+                d.child(render_sidebar(&self.model, &p, emit_factory).when(r > px(0.), |s| s.rounded_bl(r)))
+            })
+            .child(content.when(r > px(0.), |c| {
+                if self.model.sidebar_open { c.rounded_br(r) } else { c.rounded_b(r) }
+            }));
 
         // Keep `titlebar` outside `track_focus` so GPUI does not mark titlebar clicks handled.
         let mut workspace = div()
@@ -423,13 +666,16 @@ impl Render for GuesthouseView {
                     .id("more-scrim")
                     .absolute()
                     .inset_0()
+                    // Nothing behind an open menu or sheet takes the mouse, the wheel included: the
+                    // page under it doesn't scroll.
+                    .occlude()
                     .on_click(move |_, w, cx| e_bg(UiAction::CloseMoreMenu, w, cx))
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .justify_end()
-                            .pr(px(116.0))
+                            .pr(actions_right_inset(&chrome) + px(2.0))
                             .pt(px(6.0))
                             .child(render_more_menu(&self.model, &p, emit_factory)),
                     ),
@@ -443,6 +689,8 @@ impl Render for GuesthouseView {
                     .id("modal-scrim")
                     .absolute()
                     .inset_0()
+                    .occlude()
+                    .when(r > px(0.), |s| s.rounded_b(r))
                     .bg(p.modal_scrim)
                     .flex()
                     .items_center()
@@ -474,73 +722,29 @@ impl Render for GuesthouseView {
             );
         }
 
-        div().size_full().flex().flex_col().text_color(p.text).child(titlebar).child(workspace)
+        let root = div().size_full().flex().flex_col().text_color(p.text).child(titlebar).child(workspace);
+        #[cfg(target_os = "linux")]
+        self.activation.prepare(window);
+        #[cfg(target_os = "linux")]
+        return framed(root, &p, window, &mut self.blur_request);
+        #[cfg(windows)]
+        framed(root, &p, window)
     }
 }
 
-fn read_field_from_model(model: &AppModel, field: TextFieldId) -> String {
-    match field {
-        TextFieldId::PaletteSearch => model.palette.query.clone(),
-        TextFieldId::NewMachineName => model.new_machine.name.clone(),
-        TextFieldId::NewMachineInstaller => model.new_machine.installer_path.clone(),
-        TextFieldId::NewMachineUser => model.new_machine.user.clone(),
-        TextFieldId::NewMachineLocation => model.new_machine.location.clone(),
-        TextFieldId::NewMachineShareFolder => model.new_machine.share_folder.clone(),
-        TextFieldId::ReportNote => model.report.note.clone(),
-        TextFieldId::ReportContact => model.report.contact.clone(),
-        TextFieldId::CustomBgColor => model.custom_theme.bg.clone(),
-        TextFieldId::CustomSurfaceColor => model.custom_theme.surface.clone(),
-        TextFieldId::CustomTextColor => model.custom_theme.text.clone(),
-        TextFieldId::CustomAccentColor => model.custom_theme.accent.clone(),
-        TextFieldId::SnapshotName => {
-            model.current_machine().map(|m| m.storage.snapshot_name_input.clone()).unwrap_or_default()
-        }
-        TextFieldId::PortForwardHost => {
-            model.current_machine().map(|m| m.network.new_host_port.clone()).unwrap_or_default()
-        }
-        TextFieldId::PortForwardGuest => {
-            model.current_machine().map(|m| m.network.new_guest_port.clone()).unwrap_or_default()
-        }
-    }
+/// A machine's page: its cards in a column.
+fn page_column() -> Div {
+    div().w_full().min_w_0().flex().flex_col().gap(px(12.0))
 }
 
-fn write_field_in_model(model: &mut AppModel, field: TextFieldId, value: String) {
-    match field {
-        TextFieldId::PaletteSearch => model.palette.query = value,
-        TextFieldId::NewMachineName => model.new_machine.name = value,
-        TextFieldId::NewMachineInstaller => model.new_machine.installer_path = value,
-        TextFieldId::NewMachineUser => model.new_machine.user = value,
-        TextFieldId::NewMachineLocation => model.new_machine.location = value,
-        TextFieldId::NewMachineShareFolder => model.new_machine.share_folder = value,
-        TextFieldId::ReportNote => model.report.note = value,
-        TextFieldId::ReportContact => model.report.contact = value,
-        TextFieldId::CustomBgColor => model.custom_theme.bg = value,
-        TextFieldId::CustomSurfaceColor => model.custom_theme.surface = value,
-        TextFieldId::CustomTextColor => model.custom_theme.text = value,
-        TextFieldId::CustomAccentColor => model.custom_theme.accent = value,
-        TextFieldId::SnapshotName => {
-            if let Some(m) = selected_machine_mut(model) {
-                m.storage.snapshot_name_input = value;
-            }
-        }
-        TextFieldId::PortForwardHost => {
-            if let Some(m) = selected_machine_mut(model) {
-                m.network.new_host_port = value;
-            }
-        }
-        TextFieldId::PortForwardGuest => {
-            if let Some(m) = selected_machine_mut(model) {
-                m.network.new_guest_port = value;
-            }
-        }
-    }
+/// A tab with no card for this machine, as Apps for a machine that isn't Windows.
+fn empty_page(p: &Palette) -> Div {
+    card(p)
+        .child(div().text_size(px(13.0)).text_color(p.subtext).child("Nothing to set here for this machine."))
 }
 
-fn selected_machine_mut(model: &mut AppModel) -> Option<&mut crate::model::MachineVm> {
-    if let Some(name) = model.selected_machine.clone()
-        && let Some(idx) = model.machines.iter().position(|m| m.name == name)
-    {
-        return model.machines.get_mut(idx);
-    }
-    model.machines.first_mut()
+/// On Windows the window's frame is Windows' own, through the titlebar's `WindowControlArea`s.
+#[cfg(windows)]
+fn framed(root: Div, _p: &Palette, _window: &mut Window) -> Div {
+    root
 }

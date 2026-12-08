@@ -3,7 +3,7 @@
 use crate::components::{
     BtnKind, DivWhenExt, clickable_btn, notice_banner, setting_row, text_field_box, toggle_switch,
 };
-use crate::model::{NewMachineVm, UiAction};
+use crate::model::{HostText, NewMachineVm, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
 use gpui::{
@@ -13,20 +13,13 @@ use gpui::{
 
 /// Renders physical drive & partition selection when Drive mode is chosen.
 pub fn render_drive_section(
+    host: &HostText,
     nm: &NewMachineVm,
     p: &Palette,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
-    let mut wrap = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(notice_banner(
-            "Experimental: boots partitions on a physical drive in place (unmounted only). Run Guesthouse as administrator to start drive machines.",
-            false,
-            p,
-        ));
+    let mut wrap =
+        div().w_full().flex().flex_col().gap(px(8.0)).child(notice_banner(&host.drive_note, false, p));
 
     if nm.drives_loading {
         return wrap
@@ -65,12 +58,8 @@ pub fn render_drive_section(
         }
 
         if drv.is_windows_drive {
-            box_el = box_el.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(p.muted)
-                    .child("Windows runs from this drive, so none of its partitions can be chosen."),
-            );
+            box_el = box_el
+                .child(div().text_size(px(11.5)).text_color(p.muted).child(host.system_drive_note.clone()));
         } else {
             let mut part_row = div().w_full().flex().flex_wrap().gap(px(6.0));
             for part in &drv.partitions {
@@ -119,7 +108,7 @@ pub fn render_drive_section(
 /// Renders GPU card selection, TPM/Network toggles, and initial Shared Folder configuration.
 pub fn render_graphics_and_devices(
     nm: &NewMachineVm,
-    focus: FieldFocus,
+    focus: &FieldFocus,
     p: &Palette,
     on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
@@ -302,7 +291,7 @@ pub fn render_plan_and_progress(nm: &NewMachineVm, p: &Palette) -> Div {
             .overflow_y_scroll()
             .overflow_x_hidden()
             .rounded(px(8.0))
-            .bg(gpui::rgba(0x050507cc))
+            .bg(p.well_bg)
             .border_1()
             .border_color(p.border)
             .p(px(10.0))

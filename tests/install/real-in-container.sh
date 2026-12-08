@@ -17,8 +17,9 @@ H=$T/home
 HDR_GTK=4.16
 HELPER=/usr/local/libexec/guesthouse/qemu-bridge-helper
 VM_SECONDS=8
-APP_SECONDS=6
-BROADWAY_DISPLAY_NUMBER=:5
+APP_SECONDS=10
+APP_WINDOW_SECONDS=6
+X_DISPLAY=:5
 
 fail() {
     printf 'FAILED: %s\n' "$*"
@@ -47,22 +48,23 @@ listing() {
     (cd "$H" && find . -printf '%y %m %p %l\n' | sort)
 }
 
-# Which of the two apps this GTK must get, and whether it did.
+# Which of the two screens this GTK must get, and whether it did. The app has no GTK in it.
 check_app() {
     gtk=$("$current/guesthouse-check" | awk -F '\t' '$1 == "gtk" { print $2 }')
     [ -n "$gtk" ] || fail "guesthouse-check found no GTK"
-    tar -xJf "$release/$payload" -C "$T" --wildcards '*/guesthouse' '*/guesthouse-no-hdr'
-    wanted_app=guesthouse-no-hdr
-    [ "$(printf '%s\n%s\n' "$HDR_GTK" "$gtk" | sort -V | tail -n 1)" != "$gtk" ] || wanted_app=guesthouse
-    have=$(sha256sum <"$current/guesthouse")
+    tar -xJf "$release/$payload" -C "$T" --wildcards '*/guesthouse-screen' '*/guesthouse-screen-no-hdr'
+    program=guesthouse-screen
+    wanted_app=$program-no-hdr
+    [ "$(printf '%s\n%s\n' "$HDR_GTK" "$gtk" | sort -V | tail -n 1)" != "$gtk" ] || wanted_app=$program
+    have=$(sha256sum <"$current/$program")
     [ "$have" = "$(sha256sum <"$T/guesthouse-$version-x86_64/$wanted_app")" ] || fail "GTK $gtk didn't get $wanted_app"
-    [ ! -e "$current/guesthouse-no-hdr" ] || fail "the other app is still there"
+    [ ! -e "$current/$program-no-hdr" ] || fail "the other $program is still there"
     printf 'GTK %s got %s\n' "$gtk" "$wanted_app"
 }
 
 # -r also resolves every symbol, so a library that's here but too old shows too.
 check_libraries() {
-    for program in guesthouse guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-remote-view guesthouse-clock-helper \
+    for program in guesthouse guesthouse-screen guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-remote-view guesthouse-clock-helper \
         qemu/build/qemu-system-x86_64 qemu/build/nvfwd-sensord qemu/build/qemu-bridge-helper; do
         [ -e "$current/$program" ] || fail "$program isn't there"
         ldd -r "$current/$program" >"$T/ldd" 2>&1 || true
@@ -120,23 +122,34 @@ boot_plain_vm() {
     tr -cd '[:print:]\n' <"$T/serial.txt" | grep . | head -n 4 | cut -c 1-100
 }
 
-# GTK's Broadway backend needs no display, so the app really starts, on this distro's GTK. It has a
-# HOME of its own, as what it writes is the app's, and the install's HOME has to come back untouched.
+# The app's window is GPUI's, on Vulkan: here an X server with no screen (Xvfb) and Mesa's software
+# Vulkan (lavapipe, in the mesa-vulkan-drivers install.sh added), so it really opens its window on
+# this distro's libraries with no GPU. The window has to be there, by X's own list of windows, and the
+# app still up. It has a HOME of its own, as what it writes is the app's, and the install's HOME has
+# to come back untouched.
 start_the_app() {
-    HOME=$T/app-home XDG_RUNTIME_DIR=$T/runtime gtk4-broadwayd "$BROADWAY_DISPLAY_NUMBER" >"$T/broadway.log" 2>&1 &
+    Xvfb "$X_DISPLAY" -screen 0 1280x800x24 -nolisten tcp >"$T/xvfb.log" 2>&1 &
     server=$!
     sleep 1
     status=0
-    env HOME="$T/app-home" GDK_BACKEND=broadway BROADWAY_DISPLAY="$BROADWAY_DISPLAY_NUMBER" \
-        timeout "$APP_SECONDS" "$current/guesthouse" >"$T/app.log" 2>&1 || status=$?
+    env -u WAYLAND_DISPLAY HOME="$T/app-home" DISPLAY="$X_DISPLAY" \
+        timeout "$APP_SECONDS" "$current/guesthouse" >"$T/app.log" 2>&1 &
+    app=$!
+    sleep "$APP_WINDOW_SECONDS"
+    DISPLAY=$X_DISPLAY xwininfo -root -tree >"$T/windows" 2>&1 || true
+    wait "$app" || status=$?
     kill "$server"
     # timeout's own code, which means the app was still up when it ended it.
     if [ "$status" -ne 124 ]; then
         cat "$T/app.log"
         fail "the app stopped by itself, with $status"
     fi
-    printf 'the app stayed up for %s seconds on Broadway, and said:\n' "$APP_SECONDS"
-    head -n 5 "$T/app.log" | cut -c 1-140
+    grep -q '"Guesthouse' "$T/windows" || {
+        cat "$T/windows" "$T/app.log"
+        fail "the app's window isn't among X's windows"
+    }
+    printf 'the app opened its window on Xvfb and lavapipe and stayed up for %s seconds:\n' "$APP_SECONDS"
+    grep '"Guesthouse' "$T/windows" | head -n 2 | sed 's/^ *//' | cut -c 1-140
 }
 
 set_up

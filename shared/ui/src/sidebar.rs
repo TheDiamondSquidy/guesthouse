@@ -36,7 +36,7 @@ pub fn render_sidebar(
             d.child(pill_badge(&format!("{running} running"), p.green, p.green_bg, false))
         });
 
-    let selected_name = model.current_machine().map(|m| m.name.as_str());
+    let selected_key = model.current_machine().map(|m| m.key());
     let mut list = div()
         .id("sidebar-vm-list")
         .flex_1()
@@ -50,8 +50,8 @@ pub fn render_sidebar(
         .gap(px(4.0));
 
     for m in &model.machines {
-        let selected = selected_name == Some(m.name.as_str());
-        let name = m.name.clone();
+        let selected = selected_key == Some(m.key());
+        let key = m.key().to_owned();
         let e_pick = emit_clone();
 
         let dot_color = if m.status.is_active() {
@@ -100,7 +100,7 @@ pub fn render_sidebar(
             .border_color(row_border)
             .cursor(CursorStyle::PointingHand)
             .when(!selected, |d| d.hover(|s| s.bg(p.hover_bg)))
-            .on_click(move |_, w, cx| e_pick(UiAction::SelectMachine(name.clone()), w, cx))
+            .on_click(move |_, w, cx| e_pick(UiAction::SelectMachine(key.clone()), w, cx))
             .flex()
             .items_center()
             .gap(px(10.0))
@@ -140,11 +140,12 @@ pub fn render_sidebar(
         );
     }
 
-    let (svc_color, svc_text) = match &model.service {
-        ServiceView::Ready => (p.green, "Service"),
-        ServiceView::Connecting => (p.amber, "Connecting"),
-        ServiceView::NeedsOwner { .. } => (p.amber, "Needs setup"),
-        ServiceView::ServiceAway { .. } => (p.red, "Away"),
+    // A host with no service of its own names none, and shows no dot when all is well.
+    let service = match &model.service {
+        ServiceView::Ready => model.host.service_pill.as_deref().map(|word| (p.green, word)),
+        ServiceView::Connecting => Some((p.amber, "Connecting")),
+        ServiceView::NeedsOwner { .. } => Some((p.amber, "Needs setup")),
+        ServiceView::ServiceAway { .. } => Some((p.red, "Away")),
     };
 
     let footer = div()
@@ -212,14 +213,14 @@ pub fn render_sidebar(
                                 .child("Report"),
                         ),
                 )
-                .child(
+                .children(service.map(|(svc_color, svc_text)| {
                     div()
                         .flex()
                         .items_center()
                         .gap(px(5.0))
                         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(svc_color))
-                        .child(div().text_size(px(11.0)).text_color(p.subtext).child(svc_text)),
-                ),
+                        .child(div().text_size(px(11.0)).text_color(p.subtext).child(svc_text.to_owned()))
+                })),
         );
 
     div()

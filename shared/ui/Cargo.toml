@@ -9,6 +9,8 @@ license.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+# A text field moves and deletes by what shows as one character, as GPUI's own input example does.
+unicode-segmentation = "1"
 
 [target.'cfg(windows)'.dependencies]
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
@@ -19,6 +21,25 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# On Linux GPUI draws with Vulkan (blade) and talks Wayland or X11, whichever the session has.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+# The desktop's titlebar button layout from the Settings portal, and its file chooser with a title,
+# filters and the window as parent (`file_chooser.rs`), with GPUI's own ashpd and features.
+ashpd = { version = "0.11", default-features = false, features = ["async-std", "raw_handle"] }
+futures = "0.3"
+# Whether the compositor offers blur: its Wayland globals, with GPUI's own wayland-client. And the
+# ask for blur behind the window on GPUI's own connection (`blur.rs`): the standard
+# ext-background-effect-v1, the window's raw handles, and the system backend GPUI already uses.
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+raw-window-handle = "0.6"
+# Hyprland's answer about its blur (`desktop/compositor.rs`).
+serde_json = "1"
+# Whether a Vulkan device can draw the window, asked as GPUI asks it, before GPUI panics on it.
+blade-graphics = "0.7"
 
 [lints]
 workspace = true

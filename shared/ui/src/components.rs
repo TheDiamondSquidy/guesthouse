@@ -1,11 +1,12 @@
 //! Reusable GPUI primitives shared across views, tabs, and modal sheets.
 
 use crate::model::{AppModel, UiAction};
+use crate::text_field::FieldText;
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
 use gpui::{
-    AnyElement, ClickEvent, CursorStyle, Div, FontWeight, InteractiveElement, ParentElement, Rgba,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, ClickEvent, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
 /// Visual tone for an interactive button.
@@ -188,14 +189,9 @@ pub fn toggle_switch(
     p: &Palette,
     on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
-    let track_bg = if !enabled {
-        p.surface0
-    } else if checked {
-        p.accent
-    } else {
-        p.surface1
-    };
-    let knob_bg = if checked && enabled { p.on_accent } else { p.text };
+    // A disabled switch keeps its on and off colours, dimmed, so on still reads as on.
+    let track_bg = if checked { p.accent } else { p.surface1 };
+    let knob_bg = if checked { p.on_accent } else { p.text };
 
     let mut track = div()
         .id(id.into())
@@ -207,7 +203,8 @@ pub fn toggle_switch(
         .flex()
         .items_center()
         .when(checked, |d| d.justify_end())
-        .child(div().w(px(16.0)).h(px(16.0)).rounded_full().bg(knob_bg));
+        .child(div().w(px(16.0)).h(px(16.0)).rounded_full().bg(knob_bg))
+        .when(!enabled, |d| d.opacity(0.45));
 
     if enabled {
         track = track.cursor(CursorStyle::PointingHand).on_click(on_click);
@@ -284,20 +281,36 @@ pub fn text_field_box(
     field: TextFieldId,
     value: &str,
     placeholder: &str,
-    focus: FieldFocus,
+    focus: &FieldFocus,
+    p: &Palette,
+    on_focus: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    masked_field_box(id, field, value, placeholder, false, focus, p, on_focus)
+}
+
+/// `text_field_box`, with what is in it shown as dots when `masked`: a password's field.
+#[allow(clippy::too_many_arguments, reason = "text_field_box's, and whether it is masked")]
+pub(crate) fn masked_field_box(
+    id: impl Into<SharedString>,
+    field: TextFieldId,
+    value: &str,
+    placeholder: &str,
+    masked: bool,
+    focus: &FieldFocus,
     p: &Palette,
     on_focus: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let focused = focus.active == Some(field);
     let border = if focused { p.accent } else { p.border_strong };
-    let display = if value.is_empty() {
-        placeholder.to_string()
-    } else if focused && focus.select_all {
-        format!("[{value}]")
-    } else if focused {
-        format!("{value}|")
-    } else {
-        value.to_string()
+    // The focused field draws its line itself, with the caret, the selection and what an input
+    // method is composing; the others show their value, or the placeholder.
+    let text: AnyElement = match &focus.edit {
+        Some((edit, view)) if focused => {
+            FieldText::new(edit.clone(), view.clone(), placeholder, p).masked(masked).into_any_element()
+        }
+        _ if value.is_empty() => placeholder.to_string().into_any_element(),
+        _ if masked => crate::text_field::dots(value).into_any_element(),
+        _ => value.to_string().into_any_element(),
     };
 
     div()
@@ -316,7 +329,7 @@ pub fn text_field_box(
         .text_size(px(13.0))
         .text_color(if value.is_empty() { p.muted } else { p.text })
         .on_click(move |_, window, cx| on_focus(field, window, cx))
-        .child(display)
+        .child(text)
 }
 
 /// Inline informational or error callout banner.
@@ -345,3 +358,27 @@ pub trait DivWhenExt: Sized {
 }
 
 impl<T> DivWhenExt for T {}
+
+/// A line of read-only text that a click copies (`UiAction::CopyText` through `on_click`), for logs
+/// and reports: GPUI 0.2.2 has no selectable text, and a read-only selection of many lines would be
+/// a text view of its own. The pointer and the hover show that it can be clicked.
+pub fn copy_line(
+    id: impl Into<gpui::ElementId>,
+    text: &str,
+    p: &Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<Div> {
+    let hover = p.hover_bg;
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .rounded(px(4.0))
+        .px(px(2.0))
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| s.bg(hover))
+        .on_click(on_click)
+        .child(text.to_owned())
+}

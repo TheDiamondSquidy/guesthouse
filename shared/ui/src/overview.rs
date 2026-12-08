@@ -3,7 +3,7 @@
 use crate::components::{
     BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row,
 };
-use crate::model::{AppModel, MachineStatus, MachineVm, UiAction};
+use crate::model::{AppModel, ConsoleVm, MachineStatus, MachineVm, UiAction};
 use crate::theme::{Palette, with_alpha};
 use gpui::{
     CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
@@ -52,56 +52,15 @@ pub fn render_overview(
         .child(stat_tile("Network", &m.network_summary, &m.network_detail, p))
         .child(stat_tile("Access", &m.access_summary, &m.access_detail, p));
 
-    let e_console = emit_clone();
-    let e_reconn = emit_clone();
-    let e_close_con = emit_clone();
     let e_rdp = emit_clone();
     let e_signin = emit_clone();
 
-    let console_ctrl = if m.console.open {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(if m.console.ended {
-                clickable_btn("ov-con-reconn", "Reconnect", BtnKind::Primary, true, p, move |_, w, cx| {
-                    e_reconn(UiAction::ReconnectConsole, w, cx)
-                })
-            } else {
-                clickable_btn("ov-con-show", "Show", BtnKind::Secondary, true, p, move |_, w, cx| {
-                    e_console(UiAction::OpenConsole, w, cx)
-                })
-            })
-            .child(clickable_btn("ov-con-close", "Close", BtnKind::Ghost, true, p, move |_, w, cx| {
-                e_close_con(UiAction::CloseConsole, w, cx)
-            }))
-            .into_any_element()
-    } else {
-        clickable_btn(
-            "ov-con-open",
-            "Open Console",
-            BtnKind::Secondary,
-            m.console.can_open,
-            p,
-            move |_, w, cx| e_console(UiAction::OpenConsole, w, cx),
-        )
-        .into_any_element()
-    };
+    let mut connect_card = card(p).child(card_header("Connect & Access", None, p));
+    if let Some(console) = &m.console {
+        connect_card = connect_card.child(console_row(console, p, emit_clone));
+    }
 
-    let console_sub = if m.console.open && !m.console.status.is_empty() {
-        format!("{} · {}", m.console.status, m.console.about)
-    } else {
-        m.console.about.clone()
-    };
-
-    let mut connect_card = card(p).child(card_header("Connect & Access", None, p)).child(setting_row(
-        "Console",
-        &console_sub,
-        console_ctrl,
-        p,
-    ));
-
-    if m.is_windows {
+    if m.is_windows && (m.can_rdp || !m.rdp_note.is_empty()) {
         connect_card = connect_card.child(setting_row(
             "Remote Desktop",
             &m.rdp_note,
@@ -156,7 +115,7 @@ pub fn render_overview(
                 .into_any_element(),
                 p,
             ));
-    } else {
+    } else if !m.no_account {
         connect_card = connect_card.child(setting_row(
             "User and password",
             "The guest administrator credentials generated for this machine.",
@@ -176,7 +135,7 @@ pub fn render_overview(
         .overflow_y_scroll()
         .overflow_x_hidden()
         .rounded(px(8.0))
-        .bg(gpui::rgba(0x050507cc))
+        .bg(p.well_bg)
         .border_1()
         .border_color(p.border)
         .p(px(12.0))
@@ -188,22 +147,34 @@ pub fn render_overview(
         log_body = log_body
             .child(div().text_size(px(12.0)).text_color(p.muted).child("No recent machine activity yet."));
     } else {
-        for line in &m.activity_lines {
+        // A click on a line copies it; Copy in the header copies them all.
+        for (n, line) in m.activity_lines.iter().enumerate() {
+            let e_line = emit_clone();
+            let copied = line.clone();
             log_body = log_body.child(
-                div()
-                    .flex_shrink_0()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_size(px(12.0))
-                    .text_color(p.text)
-                    .child(line.clone()),
+                crate::components::copy_line(("activity-line", n), line, p, move |_, w, cx| {
+                    e_line(UiAction::CopyText(copied.clone()), w, cx)
+                })
+                .text_size(px(12.0))
+                .text_color(p.text),
             );
         }
     }
 
     let e_watch = emit_clone();
     let mut act_right = div().flex().items_center().gap(px(8.0));
+    if !m.activity_lines.is_empty() {
+        let e_all = emit_clone();
+        let all = m.activity_lines.join("\n");
+        act_right = act_right.child(clickable_btn(
+            "ov-copy-log",
+            "Copy",
+            BtnKind::Secondary,
+            true,
+            p,
+            move |_, w, cx| e_all(UiAction::CopyText(all.clone()), w, cx),
+        ));
+    }
     if m.log_problem_count > 0 {
         let lbl = if m.log_problem_count == 1 {
             "1 problem".to_owned()
@@ -248,7 +219,61 @@ pub fn render_overview(
     if let Some(banner) = &m.needs_restart_banner {
         col = col.child(notice_banner(banner, false, p));
     }
-    col.child(hero).child(grid).child(connect_card).child(activity)
+    // A machine with nothing to connect with (a plain VM on Linux) has no card for it.
+    let has_connect = m.console.is_some()
+        || (m.is_windows && (m.can_rdp || !m.rdp_note.is_empty()))
+        || (!m.is_windows && !m.ssh_lines.is_empty())
+        || m.credentials.is_some()
+        || !m.no_account;
+    col.child(hero).child(grid).children(has_connect.then_some(connect_card)).child(activity)
+}
+
+/// The Console row: open the machine's console in a window of its own, show it, or reconnect.
+fn console_row(
+    console: &ConsoleVm,
+    p: &Palette,
+    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
+) -> Div {
+    let e_console = emit_clone();
+    let e_reconn = emit_clone();
+    let e_close_con = emit_clone();
+
+    let console_ctrl = if console.open {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(if console.ended {
+                clickable_btn("ov-con-reconn", "Reconnect", BtnKind::Primary, true, p, move |_, w, cx| {
+                    e_reconn(UiAction::ReconnectConsole, w, cx)
+                })
+            } else {
+                clickable_btn("ov-con-show", "Show", BtnKind::Secondary, true, p, move |_, w, cx| {
+                    e_console(UiAction::OpenConsole, w, cx)
+                })
+            })
+            .child(clickable_btn("ov-con-close", "Close", BtnKind::Ghost, true, p, move |_, w, cx| {
+                e_close_con(UiAction::CloseConsole, w, cx)
+            }))
+            .into_any_element()
+    } else {
+        clickable_btn(
+            "ov-con-open",
+            "Open Console",
+            BtnKind::Secondary,
+            console.can_open,
+            p,
+            move |_, w, cx| e_console(UiAction::OpenConsole, w, cx),
+        )
+        .into_any_element()
+    };
+
+    let console_sub = if console.open && !console.status.is_empty() {
+        format!("{} · {}", console.status, console.about)
+    } else {
+        console.about.clone()
+    };
+    setting_row("Console", &console_sub, console_ctrl, p)
 }
 
 fn render_hero_preview(
@@ -256,11 +281,11 @@ fn render_hero_preview(
     p: &Palette,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
-    let name_stop = m.name.clone();
-    let name_start = m.name.clone();
-    let name_screen = m.name.clone();
-    let name_card = m.name.clone();
-    let name_cancel = m.name.clone();
+    let name_stop = m.key().to_owned();
+    let name_start = m.key().to_owned();
+    let name_screen = m.key().to_owned();
+    let name_card = m.key().to_owned();
+    let name_cancel = m.key().to_owned();
     let e_stop = emit_clone();
     let e_start = emit_clone();
     let e_screen = emit_clone();
@@ -518,12 +543,10 @@ fn render_hero_preview(
                 .items_center()
                 .justify_between()
                 .child(pill_badge(&m.status.label(), status_fg, status_bg, false))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(p.muted)
-                        .child("Start this machine to open its screen preview"),
-                ),
+                .child(div().text_size(px(12.0)).text_color(p.muted).child(match m.status {
+                    MachineStatus::Stopping => "The screen preview ends as the machine stops",
+                    _ => "Start this machine to open its screen preview",
+                })),
         )
         .child(
             div()
