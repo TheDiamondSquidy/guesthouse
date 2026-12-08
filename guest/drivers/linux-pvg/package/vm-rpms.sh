@@ -157,6 +157,8 @@ done
 # their desktop, whichever it is.
 mkdir -p "$g/usr/lib/udev/rules.d" "$g/usr/lib/systemd/user/graphical-session.target.wants"
 cp "$t/desktop/72-guesthouse-clipboard.rules" "$g/usr/lib/udev/rules.d/"
+# weston again when the Mac's graphics helper was replaced while the machine runs.
+cp "$t/desktop/73-guesthouse-desktop-again.rules" "$g/usr/lib/udev/rules.d/"
 cp "$t/desktop/guesthouse-clipboard.service" "$g/usr/lib/systemd/user/"
 ln -s ../guesthouse-clipboard.service "$g/usr/lib/systemd/user/graphical-session.target.wants/"
 # FEX's ordering as the Mac's processors run, set before anyone signs in, whichever desktop: on
@@ -188,10 +190,13 @@ copyright "$n" guesthouse-gnome
 
 # guesthouse-plasma.
 k=$work/plasma
-mkdir -p "$k/usr/lib/systemd/system" "$k/usr/libexec/guesthouse" "$k/usr/lib/environment.d" "$k/etc/xdg"
-cp "$t/plasma/guesthouse-plasma-prepare@.service" "$t/plasma/guesthouse-plasma-up@.service" "$k/usr/lib/systemd/system/"
-cp "$t/plasma/plasma-prepare" "$k/usr/libexec/guesthouse/"
-chmod 755 "$k/usr/libexec/guesthouse/plasma-prepare"
+mkdir -p "$k/usr/lib/systemd/system" "$k/usr/libexec/guesthouse" "$k/usr/lib/environment.d" "$k/usr/lib/udev/rules.d" "$k/etc/xdg"
+cp "$t/plasma/guesthouse-plasma-prepare@.service" "$t/plasma/guesthouse-plasma-up@.service" \
+	"$t/plasma/guesthouse-plasma-again.service" "$k/usr/lib/systemd/system/"
+cp "$t/plasma/plasma-prepare" "$t/plasma/plasma-again" "$k/usr/libexec/guesthouse/"
+chmod 755 "$k/usr/libexec/guesthouse/plasma-prepare" "$k/usr/libexec/guesthouse/plasma-again"
+# KWin again when the Mac's graphics helper was replaced while the machine runs.
+cp "$t/plasma/73-guesthouse-plasma-again.rules" "$k/usr/lib/udev/rules.d/"
 cp "$t/plasma/environment.conf" "$k/usr/lib/environment.d/90-guesthouse-plasma.conf"
 cp "$t/plasma/kscreenlockerrc" "$k/etc/xdg/"
 copyright "$k" guesthouse-plasma
