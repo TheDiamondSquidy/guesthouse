@@ -94,6 +94,7 @@ fn main() -> ExitCode {
     let look_only = env::var_os(LOOK_ONLY).is_some();
     if !look_only {
         context.keep_private();
+        guesthouse_app_core::app_windows::launcher::refresh_exec_paths(&context);
     }
     // Before anything of GPUI's: it panics where no window can open.
     if let Err(why) = guesthouse_ui::check_window() {
@@ -147,7 +148,7 @@ fn main() -> ExitCode {
         .name("app-controller".into())
         .spawn(move || app::run(app, messages, controller_models))
         .expect("spawn the controller");
-    window::run(main_asks, inbox, models);
+    window::run(context, look_only, main_asks, inbox, models);
     let _ = controller.join();
     let _ = std::fs::remove_file(socket);
     ExitCode::SUCCESS
