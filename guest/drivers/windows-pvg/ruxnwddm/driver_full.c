@@ -238,10 +238,9 @@ static NTSTATUS node_metadata(const HANDLE adapter, UINT node, DXGKARG_GETNODEME
 static NTSTATUS calibrate_gpu_clock(const HANDLE adapter, UINT32 node, UINT32 engine,
 				    DXGKARG_CALIBRATEGPUCLOCK *args)
 {
-	UNREFERENCED_PARAMETER(adapter);
 	UNREFERENCED_PARAMETER(node);
 	UNREFERENCED_PARAMETER(engine);
-	return ruxnwddm_calibrate_clock(args);
+	return ruxnwddm_calibrate_clock((RUXNWDDM_ADAPTER *)adapter, args);
 }
 
 static void set_stable_power_state(const HANDLE adapter, const DXGKARG_SETSTABLEPOWERSTATE *args)

@@ -676,7 +676,7 @@ index 039c106..599afb2 100644
    GetLib() {
      return command_library;
 diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
-index 0897a7d..f86acc3 100644
+index 0897a7d..97e4c18 100644
 --- a/src/d3d12/d3d12_device.hpp
 +++ b/src/d3d12/d3d12_device.hpp
 @@ -104,8 +104,37 @@ public:
@@ -744,7 +744,7 @@ index 0897a7d..f86acc3 100644
  
    WMT::Reference<WMT::RenderPipelineState> render_resolver;
    WMT::Reference<WMT::ComputePipelineState> compute_resolver;
-@@ -124,6 +173,12 @@ public:
+@@ -124,6 +173,13 @@ public:
  
  class MTLD3D12QueryHeap : public ID3D12QueryHeap {
  public:
@@ -754,10 +754,11 @@ index 0897a7d..f86acc3 100644
 +  D3D12_QUERY_HEAP_TYPE Type;
 +  uint32_t Count;
 +  std::vector<WMT::Reference<WMT::Buffer>> Visibility;
++  obj_handle_t CounterHeap = 0;
  };
  
  class MTLD3D12PipelineState : public ID3D12PipelineState {
-@@ -134,6 +189,8 @@ public:
+@@ -134,6 +190,8 @@ public:
    InitializeShader(D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl);
  };
  
@@ -766,7 +767,7 @@ index 0897a7d..f86acc3 100644
  class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
  public:
    uint32_t slot_mask = 0;
-@@ -147,6 +204,24 @@ public:
+@@ -147,6 +205,24 @@ public:
    uint32_t forced_sample_count;
    bool is_geometry = 0;
    bool is_tess = 0;
@@ -791,7 +792,7 @@ index 0897a7d..f86acc3 100644
    uint32_t tess_threads_per_patch;
  
    virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
-@@ -187,10 +262,37 @@ public:
+@@ -187,10 +263,37 @@ public:
  
    virtual BufferAllocation *LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
  
@@ -829,7 +830,7 @@ index 0897a7d..f86acc3 100644
    EventListener event_listener;
  
    WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
-@@ -278,7 +380,7 @@ void PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_S
+@@ -278,7 +381,7 @@ void PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_S
  
  inline std::tuple<MTLD3D12RenderTargetDescriptorHeap *, UINT>
  GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
@@ -838,7 +839,7 @@ index 0897a7d..f86acc3 100644
    EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
    return {impl.extract<MTLD3D12RenderTargetDescriptorHeap>(), (UINT)impl.Descriptor};
  #else
-@@ -289,7 +391,7 @@ GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle)
+@@ -289,7 +392,7 @@ GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle)
  
  inline D3D12_CPU_DESCRIPTOR_HANDLE
  GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index) {
@@ -847,7 +848,7 @@ index 0897a7d..f86acc3 100644
    return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
  #else
    IMPLEMENT_ME
-@@ -299,7 +401,7 @@ GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index)
+@@ -299,7 +402,7 @@ GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index)
  
  inline std::tuple<MTLD3D12DescriptorHeap *, UINT>
  GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
@@ -856,7 +857,7 @@ index 0897a7d..f86acc3 100644
    EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
    return {impl.extract<MTLD3D12DescriptorHeap>(), (UINT)impl.Descriptor};
  #else
-@@ -310,7 +412,7 @@ GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HAN
+@@ -310,7 +413,7 @@ GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HAN
  
  inline D3D12_CPU_DESCRIPTOR_HANDLE
  GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
@@ -865,7 +866,7 @@ index 0897a7d..f86acc3 100644
    return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
  #else
    IMPLEMENT_ME
-@@ -321,7 +423,7 @@ GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
+@@ -321,7 +424,7 @@ GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
  
  inline std::tuple<MTLD3D12SamplerDescriptorHeap *, UINT>
  GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
@@ -874,7 +875,7 @@ index 0897a7d..f86acc3 100644
    EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
    return {impl.extract<MTLD3D12SamplerDescriptorHeap>(), (UINT)impl.Descriptor};
  #else
-@@ -332,7 +434,7 @@ GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Ha
+@@ -332,7 +435,7 @@ GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Ha
  
  inline D3D12_CPU_DESCRIPTOR_HANDLE
  GetSamplerDescriptor(MTLD3D12SamplerDescriptorHeap *pHeap, UINT Index) {

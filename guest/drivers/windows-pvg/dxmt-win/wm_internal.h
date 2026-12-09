@@ -92,6 +92,7 @@ enum kind {
 	K_SHADER,
 	K_HEAP,
 	K_RESIDENCY_SET,
+	K_COUNTER_HEAP,
 	K_OTHER,
 };
 

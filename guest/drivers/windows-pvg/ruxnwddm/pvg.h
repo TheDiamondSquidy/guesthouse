@@ -463,5 +463,7 @@ void kosm_irq(struct _RUXNWDDM_KOSM *kosm);
 void kosm_dpc(struct _RUXNWDDM_KOSM *kosm);
 NTSTATUS kosm_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, void *data, UINT size);
 void kosm_device_close(RUXNWDDM_DEVICE *dev);
+BOOLEAN kosm_calibrate_clock(RUXNWDDM_ADAPTER *a, UINT64 *gpu_clock,
+			     UINT64 *cpu_clock, UINT64 *gpu_freq);
 
 #endif

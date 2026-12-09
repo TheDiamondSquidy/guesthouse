@@ -213,7 +213,7 @@ NTSTATUS ruxnwddm_query_current_fence(RUXNWDDM_ADAPTER *a, DXGKARG_QUERYCURRENTF
 NTSTATUS ruxnwddm_query_engine_status(RUXNWDDM_ADAPTER *a, DXGKARG_QUERYENGINESTATUS *args);
 NTSTATUS ruxnwddm_reset_engine(RUXNWDDM_ADAPTER *a, DXGKARG_RESETENGINE *args);
 NTSTATUS ruxnwddm_node_metadata(UINT node, DXGKARG_GETNODEMETADATA *args);
-NTSTATUS ruxnwddm_calibrate_clock(DXGKARG_CALIBRATEGPUCLOCK *args);
+NTSTATUS ruxnwddm_calibrate_clock(RUXNWDDM_ADAPTER *a, DXGKARG_CALIBRATEGPUCLOCK *args);
 
 // flip.c
 NTSTATUS ruxnwddm_flip_start(RUXNWDDM_ADAPTER *a);

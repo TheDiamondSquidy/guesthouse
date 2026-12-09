@@ -75,9 +75,13 @@ struct wm_kosm_enc {
 	uint64_t vs_base[KOSM_ARG_MAX_BUFFERS];
 	uint64_t fs_base[KOSM_ARG_MAX_BUFFERS];
 	uint64_t cs_base[KOSM_ARG_MAX_BUFFERS];
+	uint64_t os_base[KOSM_ARG_MAX_BUFFERS];
+	uint64_t ms_base[KOSM_ARG_MAX_BUFFERS];
 	bool vs_dirty;
 	bool fs_dirty;
 	bool cs_dirty;
+	bool os_dirty;
+	bool ms_dirty;
 	bool has_pipeline;
 	bool blending;
 	bool persistent_compute;
