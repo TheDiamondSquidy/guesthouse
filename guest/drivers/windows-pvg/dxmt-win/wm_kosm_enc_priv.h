@@ -51,6 +51,8 @@ struct wm_kosm_cb {
 
 	obj_handle_t open_encoder;
 	uint64_t commit_no;
+	uint32_t pending_for_render;
+	uint32_t pending_for_compute;
 	bool has_work;
 	bool has_non_empty_encoder;
 	bool committed;

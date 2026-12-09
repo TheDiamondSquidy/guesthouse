@@ -277,6 +277,12 @@ static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd
 			ts->index = c->index;
 		}
 		wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_COMPUTE_BEGIN, 0);
+		if (e->sub_ops > 0) {
+			cb->pending_for_render |= (KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT);
+			wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES,
+					     KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT,
+					     KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT);
+		}
 		e->cs_dirty = true;
 		e->has_pipeline = false;
 		e->sub_ops = 0;
@@ -322,6 +328,7 @@ static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd
 			}
 		}
 		wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES, KOSM_MTL_STAGE_BLIT, KOSM_MTL_STAGE_ALL);
+		cb->pending_for_render |= (KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT);
 		e->cs_dirty = true;
 		e->has_pipeline = false;
 		e->sub_ops++;
