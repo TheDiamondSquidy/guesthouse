@@ -20,14 +20,15 @@ test_host_plans_a_fresh_host_in_a_dry_run_and_changes_nothing() {
     said " 2. Put guesthouse in the groups kvm,render."
     said " 3. Turn lingering on for guesthouse"
     said " 4. Put Guesthouse's signing key, 80BE19F31995110352B875E22425E7C41C3ACA45"
-    said " 5. Add Guesthouse's repository"
-    said " 6. apt-get update, then apt-get install --no-remove --no-install-recommends guesthouse"
+    said " 5. Add pkg.ruxn.com/proxmox, stable, in /etc/apt/sources.list.d/guesthouse-gpupv.sources. It has a pve-qemu-kvm with GPU-PV too, so a pin in /etc/apt/preferences.d/guesthouse-gpupv keeps that out"
+    said " 6. apt-get update, then apt-get install --no-remove --no-install-recommends guesthouse, from stable"
     said " 7. Put lsm=landlock,lockdown,yama,apparmor on the kernel's line in /etc/default/grub"
     said "To undo: userdel --remove guesthouse."
     said "That was a dry run, so nothing was changed."
     after=$(cd "$T" && find root state -exec stat -c '%n %s %Y %a' {} + | sort | sha256sum)
     [ "$before" = "$after" ] || fail "the host's files changed"
     [ ! -s "$T/calls" ] || fail "it ran: $(cat "$T/calls")"
+    grep -qx 'curl https://pkg.ruxn.com/proxmox/dists/stable/main/binary-amd64/Packages' "$T/reads" || fail "it didn't read stable's index"
 }
 
 test_host_sets_a_fresh_host_up_and_a_second_run_does_nothing() {
@@ -46,7 +47,11 @@ test_host_sets_a_fresh_host_up_and_a_second_run_does_nothing() {
     grep -qx 'GRUB_CMDLINE_LINUX_DEFAULT="quiet lsm=landlock,lockdown,yama,apparmor"' "$R/etc/default/grub" ||
         fail "GRUB's line is $(grep CMDLINE_LINUX_DEFAULT "$R/etc/default/grub")"
     grep -qx 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"' "$R/etc/default/grub.guesthouse-pve" || fail "the old GRUB file isn't kept"
-    grep -qx 'URIs: https://pkg.ruxn.com/guesthouse/apt' "$R/etc/apt/sources.list.d/guesthouse.sources" || fail "no sources"
+    [ "$(cat "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources")" = "$(printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/ruxn-pkg.gpg')" ] ||
+        fail "the sources are $(cat "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources")"
+    [ "$(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")" = "$(printf 'Package: pve-qemu-kvm\nPin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm\nPin-Priority: 100')" ] ||
+        fail "the pin is $(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")"
+    [ ! -e "$R/etc/apt/sources.list.d/guesthouse.sources" ] || fail "it added Guesthouse's own apt repository"
     [ -f "$R/etc/apt/keyrings/ruxn-pkg.gpg" ] || fail "no key"
     [ ! -e "$R/etc/apt/keyrings/ruxn-pkg.gpg.new" ] || fail "the new key's file is left"
     grep -q 'landlock: done. To undo:' "$R/var/log/guesthouse-pve.log" || fail "the log lacks the steps"
@@ -55,9 +60,10 @@ test_host_sets_a_fresh_host_up_and_a_second_run_does_nothing() {
     run_host --yes
     exit_was 0
     said "Landlock is on the kernel's line in /etc/default/grub already. It counts from the next boot."
-    said "Guesthouse's package is installed, 0.11.0-1."
+    said "Guesthouse's package is installed, 0.11.0-1. apt upgrade brings what stable has."
     said "Nothing to do"
     [ ! -s "$T/calls" ] || fail "the second run ran: $(cat "$T/calls")"
+    [ "$(wc -l <"$T/reads")" = 1 ] || fail "the second run read the index again"
 }
 
 test_host_on_systemd_boot_puts_landlock_in_place_of_the_old_lsm() {
@@ -343,4 +349,199 @@ test_host_gives_the_user_a_home_that_was_there() {
     run_host --user alice --yes
     exit_was 0
     called "chown alice: $R/home/alice"
+}
+
+test_host_takes_the_suite_testing_names() {
+    make_fresh_host
+    run_host --suite testing --yes
+    exit_was 0
+    grep -qx 'Suites: testing' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "the suite isn't testing"
+    grep -q 'dists/testing/' "$T/reads" || fail "it didn't read testing's index"
+    called "apt-get install -y --no-remove --no-install-recommends guesthouse"
+}
+
+test_host_refuses_a_suite_it_does_not_know() {
+    run_host --suite unstable --yes
+    exit_was 2
+    said "--suite takes stable or testing, not unstable."
+}
+
+test_host_stops_before_any_change_when_stable_has_no_guesthouse() {
+    make_fresh_host
+    printf 'Package: pve-qemu-kvm\nVersion: 11.1.3-4+gpupv2\n' >"$S/repo-stable"
+    run_host --yes
+    exit_was 2
+    said "pkg.ruxn.com/proxmox's stable has no Guesthouse yet. It gets one once a release has run on a card with its pve-qemu-kvm. --suite testing takes each release the day it's out"
+    [ ! -s "$T/calls" ] || fail "it ran: $(cat "$T/calls")"
+    run_host --suite testing --yes
+    exit_was 0
+    called "apt-get install -y --no-remove --no-install-recommends guesthouse"
+}
+
+test_host_stops_when_the_suite_is_not_there() {
+    make_fresh_host
+    rm "$S/repo-stable"
+    run_host --dry-run
+    exit_was 2
+    said "pkg.ruxn.com/proxmox has no stable yet, and apt update would fail at it."
+    rm "$S/repo-testing"
+    run_host --suite testing --dry-run
+    said "pkg.ruxn.com/proxmox has no testing yet, and apt update would fail at it. It gets each release the day it's out. Try again later."
+    touch "$S/offline"
+    run_host --dry-run
+    exit_was 2
+    said "pkg.ruxn.com/proxmox couldn't be reached, to see what stable has."
+}
+
+test_host_says_so_when_apt_finds_no_guesthouse_after_the_update() {
+    make_fresh_host
+    sed -i "s|then touch \"$S/apt-known\"|then :|" "$T/bin/apt-get"
+    run_host --yes
+    exit_was 1
+    said "apt finds no guesthouse after the update, so pkg.ruxn.com/proxmox's stable hasn't got it."
+    not_called "apt-get install -y"
+}
+
+# What host from before left: the user guesthouse, the key, Guesthouse's own apt repository and its package.
+host_with_guesthouse_s_own_repository() {
+    printf 'guesthouse:x:1001:1001::/home/guesthouse:/bin/bash\n' >>"$R/etc/passwd"
+    printf 'kvm:x:103:alice,guesthouse\nrender:x:104:alice,guesthouse\n' >"$R/etc/group"
+    touch "$R/var/lib/systemd/linger/guesthouse"
+    mkdir -p "$R/home/guesthouse" "$R/etc/apt/keyrings" "$R/etc/apt/sources.list.d" "$R/var/log"
+    echo 'made-up key 80BE19F31995110352B875E22425E7C41C3ACA45' >"$R/etc/apt/keyrings/ruxn-pkg.gpg"
+    printf 'Types: deb\nURIs: https://pkg.ruxn.com/guesthouse/apt\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/ruxn-pkg.gpg\n' \
+        >"$R/etc/apt/sources.list.d/guesthouse.sources"
+    echo "guesthouse ii 0.12.0-1" >>"$S/packages"
+}
+
+test_host_moves_guesthouse_s_own_repository_aside() {
+    host_with_guesthouse_s_own_repository
+    d=$R/etc/apt/sources.list.d
+    cp -p "$d/guesthouse.sources" "$T/own-before"
+    run_host --dry-run
+    exit_was 2
+    said " 1. Add pkg.ruxn.com/proxmox, stable, in /etc/apt/sources.list.d/guesthouse-gpupv.sources."
+    said " 2. Move /etc/apt/sources.list.d/guesthouse.sources aside, to /etc/apt/sources.list.d/guesthouse.sources.guesthouse-pve.save. It's Guesthouse's own apt repository"
+    said "The installed 0.12.0-1 stays until stable has a newer one."
+    said "To undo: mv /etc/apt/sources.list.d/guesthouse.sources.guesthouse-pve.save /etc/apt/sources.list.d/guesthouse.sources, then apt-get update."
+    said " 3. apt-get update, so apt reads stable. It installs nothing"
+    not_said "Put Guesthouse's signing key"
+    run_host --yes
+    exit_was 0
+    [ ! -e "$d/guesthouse.sources" ] || fail "guesthouse.sources is still there"
+    cmp -s "$d/guesthouse.sources.guesthouse-pve.save" "$T/own-before" || fail "the old file isn't kept as it was"
+    grep -qx 'Suites: stable' "$d/guesthouse-gpupv.sources" || fail "no Proxmox repository"
+    called "apt-get update"
+    not_called "apt-get install"
+    grep -q 'own_sources: done. To undo: mv' "$R/var/log/guesthouse-pve.log" || fail "the log lacks the step"
+    : >"$T/calls"
+    run_host --yes
+    exit_was 0
+    said "Nothing to do"
+    [ ! -s "$T/calls" ] || fail "the second run ran: $(cat "$T/calls")"
+}
+
+test_host_says_an_installed_guesthouse_stays_when_the_suite_has_none() {
+    host_with_guesthouse_s_own_repository
+    printf 'Package: pve-qemu-kvm\nVersion: 11.1.3-4+gpupv2\n' >"$S/repo-stable"
+    run_host --dry-run
+    exit_was 2
+    said "pkg.ruxn.com/proxmox's stable has no Guesthouse yet, so 0.12.0-1 stays until it has a newer one."
+    said "Move /etc/apt/sources.list.d/guesthouse.sources aside"
+}
+
+test_host_leaves_guesthouse_s_own_repository_in_another_file_by_hand() {
+    host_with_guesthouse_s_own_repository
+    rm "$R/etc/apt/sources.list.d/guesthouse.sources"
+    echo 'deb [signed-by=/etc/apt/keyrings/ruxn-pkg.gpg] https://pkg.ruxn.com/guesthouse/apt stable main' >"$R/etc/apt/sources.list.d/mine.list"
+    printf 'Types: deb\nURIs: https://pkg.ruxn.com/guesthouse/apt\nSuites: stable\nComponents: main\n\nTypes: deb\nURIs: http://example.org/debian\nSuites: trixie\nComponents: main\n' \
+        >"$R/etc/apt/sources.list.d/guesthouse.sources"
+    run_host --yes
+    exit_was 1
+    said "/etc/apt/sources.list.d/mine.list names Guesthouse's own apt repository. Turn it off there"
+    said "/etc/apt/sources.list.d/guesthouse.sources names Guesthouse's own apt repository."
+    not_called "mv "
+    grep -q 'example.org' "$R/etc/apt/sources.list.d/guesthouse.sources" || fail "guesthouse.sources changed"
+}
+
+test_host_keeps_a_pin_that_is_there() {
+    make_fresh_host
+    printf 'Package: pve-qemu-kvm\nPin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm\nPin-Priority: 1001\n' >"$R/etc/apt/preferences.d/guesthouse-gpupv"
+    cp -p "$R/etc/apt/preferences.d/guesthouse-gpupv" "$T/pin-before"
+    run_host --yes
+    exit_was 0
+    said "/etc/apt/preferences.d/guesthouse-gpupv is there already, and stays as it is."
+    not_said "so a pin in"
+    cmp -s "$R/etc/apt/preferences.d/guesthouse-gpupv" "$T/pin-before" || fail "the pin changed"
+}
+
+test_host_changes_the_suite_only_when_told() {
+    make_fresh_host
+    mkdir -p "$R/etc/apt/sources.list.d"
+    printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: testing\nComponents: main\nSigned-By: /etc/apt/keyrings/ruxn-pkg.gpg\n' \
+        >"$R/etc/apt/sources.list.d/guesthouse-gpupv.sources"
+    run_host --dry-run
+    said "/etc/apt/sources.list.d/guesthouse-gpupv.sources has testing, which stays. --suite stable changes it."
+    said "guesthouse, from testing"
+    not_said "Change /etc/apt"
+    printf 'Package: pve-qemu-kvm\nPin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm\nPin-Priority: 1001\n' >"$R/etc/apt/preferences.d/guesthouse-gpupv"
+    run_host --suite stable --dry-run
+    said "Change /etc/apt/sources.list.d/guesthouse-gpupv.sources from testing to stable. What's installed from testing stays until stable has a newer one. The pin in /etc/apt/preferences.d/guesthouse-gpupv holds pve-qemu-kvm to this repository at 1000 or more"
+    run_host --suite stable --yes
+    exit_was 0
+    grep -qx 'Suites: stable' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "the suite isn't stable"
+}
+
+test_host_leaves_a_repository_file_of_other_words() {
+    make_fresh_host
+    mkdir -p "$R/etc/apt/sources.list.d"
+    printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: testing\nComponents: main\n' >"$R/etc/apt/sources.list.d/guesthouse-gpupv.sources"
+    run_host --suite stable --dry-run
+    said "guesthouse-gpupv.sources is there and differs from docs/proxmox.md's. It's left as it is"
+    not_said "Change /etc/apt"
+}
+
+test_host_keeps_guesthouse_s_own_repository_when_the_proxmox_one_is_off() {
+    host_with_guesthouse_s_own_repository
+    printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/ruxn-pkg.gpg\nEnabled: no\n' \
+        >"$R/etc/apt/sources.list.d/guesthouse-gpupv.sources"
+    run_host --yes
+    exit_was 1
+    said "guesthouse-gpupv.sources is there, but has pkg.ruxn.com/proxmox off or doesn't name it."
+    said "Guesthouse's own apt repository stays on"
+    not_said "Move /etc/apt/sources.list.d/guesthouse.sources aside"
+    [ -e "$R/etc/apt/sources.list.d/guesthouse.sources" ] || fail "guesthouse.sources was moved"
+    not_called "mv "
+    # Without the package, nothing installs it from Guesthouse's own repository either.
+    sed -i '/^guesthouse /d' "$S/packages"
+    : >"$T/calls"
+    run_host --yes
+    exit_was 1
+    said "Guesthouse's package isn't installed, as no source here brings it"
+    not_called "apt-get install"
+}
+
+test_host_leaves_the_proxmox_repository_in_another_file() {
+    make_fresh_host
+    mkdir -p "$R/etc/apt/sources.list.d"
+    echo 'deb [signed-by=/etc/apt/keyrings/ruxn-pkg.gpg] https://pkg.ruxn.com/proxmox testing main' >"$R/etc/apt/sources.list.d/mine.list"
+    run_host --dry-run
+    exit_was 2
+    said "/etc/apt/sources.list.d/mine.list names pkg.ruxn.com/proxmox already. The sources are left as they are"
+    said "guesthouse, from testing"
+    not_said "Add pkg.ruxn.com/proxmox"
+    [ ! -e "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" ] || fail "a second file names the repository"
+}
+
+test_host_installs_nothing_while_guesthouse_s_own_repository_is_on_elsewhere() {
+    host_with_guesthouse_s_own_repository
+    sed -i '/^guesthouse /d' "$S/packages"
+    rm "$R/etc/apt/sources.list.d/guesthouse.sources"
+    echo 'deb [signed-by=/etc/apt/keyrings/ruxn-pkg.gpg] https://pkg.ruxn.com/guesthouse/apt stable main' >"$R/etc/apt/sources.list.d/mine.list"
+    run_host --yes
+    exit_was 1
+    said "/etc/apt/sources.list.d/mine.list names Guesthouse's own apt repository. Turn it off there"
+    said "Guesthouse's package isn't installed until Guesthouse's own apt repository is off"
+    not_called "apt-get install"
+    grep -qx 'Suites: stable' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "no Proxmox repository"
 }

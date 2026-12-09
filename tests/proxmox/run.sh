@@ -172,6 +172,8 @@ make_host_stand_ins() {
     b=$T/bin
     : >"$T/calls"
     echo 80BE19F31995110352B875E22425E7C41C3ACA45 >"$S/key"
+    printf 'Package: pve-qemu-kvm\nVersion: 11.1.3-4+gpupv2\n\nPackage: guesthouse\nVersion: 0.11.0-1\n' >"$S/repo-stable"
+    cp "$S/repo-stable" "$S/repo-testing"
     printf 'Inst guesthouse (0.11.0-1 pkg.ruxn.com:stable [amd64])\n' >"$S/apt-sim"
     echo 0 >"$S/apt-sim-status"
     cat >"$b/useradd" <<EOF
@@ -198,10 +200,21 @@ EOF
 echo "loginctl \$*" >>"$T/calls"
 touch "$R/var/lib/systemd/linger/\$2"
 EOF
+    # curl -o FILE fetches the key. Without -o it reads a suite's index, from repo-SUITE, and changes
+    # nothing: 22 as for a 404 when there's no such file, and 6 when the host is offline.
     cat >"$b/curl" <<EOF
 #!/bin/sh
-echo "curl \$*" >>"$T/calls"
+out='' args=\$*
+for word; do url=\$word; done
 while [ \$# -gt 0 ]; do [ "\$1" = -o ] && out=\$2; shift; done
+if [ -z "\$out" ]; then
+    echo "curl \$url" >>"$T/reads"
+    [ ! -e "$S/offline" ] || exit 6
+    suite=\${url#*/dists/}
+    cat "$S/repo-\${suite%%/*}" 2>/dev/null || exit 22
+    exit 0
+fi
+echo "curl \$args" >>"$T/calls"
 printf 'made-up key %s\\n' "\$(cat "$S/key")" >"\$out"
 EOF
     cat >"$b/gpg" <<'EOF'
@@ -225,7 +238,9 @@ if [ "\$1" = -s ]; then
 fi
 echo "apt-get \$*" >>"$T/calls"
 case "\$1" in
-    update) [ ! -e "$R/etc/apt/sources.list.d/guesthouse.sources" ] || touch "$S/apt-known" ;;
+    update)
+        suite=\$(sed -n 's/^Suites: //p' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" 2>/dev/null)
+        if grep -qx 'Package: guesthouse' "$S/repo-\$suite" 2>/dev/null; then touch "$S/apt-known"; else rm -f "$S/apt-known"; fi ;;
     install) echo "guesthouse ii 0.11.0-1" >>"$S/packages" ;;
 esac
 EOF
@@ -740,6 +755,24 @@ test_check_says_a_package_wants_a_user() {
     exit_was 1
     said "Its package is installed, and no ordinary user is in the group kvm to use it."
     said "guesthouse-pve.sh host --user NAME"
+}
+
+test_check_says_where_guesthouse_s_package_comes_from() {
+    run_check
+    not_said "Guesthouse's source"
+    echo "guesthouse ii 0.18.0-1" >>"$S/packages"
+    run_check
+    said "warning  Guesthouse's source: Its package is installed, 0.18.0-1, and no source brings its updates."
+    mkdir -p "$R/etc/apt/sources.list.d"
+    printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: testing\nComponents: main\n' >"$R/etc/apt/sources.list.d/guesthouse-gpupv.sources"
+    run_check
+    said "ok       Guesthouse's source: pkg.ruxn.com/proxmox, testing, in /etc/apt/sources.list.d/guesthouse-gpupv.sources."
+    printf 'Types: deb\nURIs: https://pkg.ruxn.com/guesthouse/apt\nSuites: stable\nComponents: main\n' >"$R/etc/apt/sources.list.d/guesthouse.sources"
+    run_check
+    said "warning  Guesthouse's source: Guesthouse's own apt repository is on, in /etc/apt/sources.list.d/guesthouse.sources."
+    printf 'Enabled: no\n' >>"$R/etc/apt/sources.list.d/guesthouse.sources"
+    run_check
+    said "ok       Guesthouse's source: pkg.ruxn.com/proxmox, testing"
 }
 
 # host's tests, on the same made-up hosts.
