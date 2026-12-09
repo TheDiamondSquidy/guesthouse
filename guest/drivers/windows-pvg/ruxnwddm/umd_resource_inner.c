@@ -247,7 +247,7 @@ static HRESULT make_nv12_inner(UMD_DEVICE *dev, UMD_RESOURCE *r, D3D11_USAGE usa
 	y.Format = DXGI_FORMAT_R8_UNORM;
 	y.SampleDesc.Count = 1;
 	y.Usage = D3D11_USAGE_DEFAULT;
-	y.BindFlags = (bind & ~D3D11_BIND_DECODER) ? (bind & ~D3D11_BIND_DECODER) : D3D11_BIND_SHADER_RESOURCE;
+	y.BindFlags = (bind & ~D3D11_BIND_DECODER) | D3D11_BIND_SHADER_RESOURCE;
 	hr = ID3D11Device1_CreateTexture2D(dev->inner, &y, NULL, (ID3D11Texture2D **)&r->inner);
 	if (FAILED(hr))
 		return hr;

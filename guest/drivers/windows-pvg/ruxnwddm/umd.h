@@ -69,6 +69,7 @@ typedef struct umd_device {
 	UINT bound_rtv_count;
 	struct umd_view *bound_dsv;
 	struct umd_blt *blt;		// the copier of blt presents (umd_blt.c)
+	void *video;			// video processor shader/state cache (umd_video.c)
 	struct umd_shader *vs;		// bound vertex shader and element layout
 	struct umd_layout *layout;
 } UMD_DEVICE;
@@ -144,6 +145,7 @@ void umd_fill_dxgi_stubs(void *table, SIZE_T bytes);
 
 // umd_video.c
 void umd_video_init(D3D10DDIARG_CREATEDEVICE *args);
+void umd_video_destroy(UMD_DEVICE *dev);
 
 // umd12_diag.c: a shader handed over, logged and dumped when asked for;
 // returns its hash.
