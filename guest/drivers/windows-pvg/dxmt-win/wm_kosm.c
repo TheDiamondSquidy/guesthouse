@@ -7,9 +7,15 @@
 #include "wm_kosm.h"
 #include "ruxnwddm_escape.h"
 
+#ifdef _WIN64
 #define SLAB_BYTES		(16u << 20)
 #define STREAM_SLAB_BYTES	(4u << 20)
 #define STAGE_BYTES		(4u << 20)
+#else
+#define SLAB_BYTES		(4u << 20)
+#define STREAM_SLAB_BYTES	(1u << 20)
+#define STAGE_BYTES		(1u << 20)
+#endif
 #define STREAM_CHUNK_BYTES	(256u << 10)
 #define MOST_SLABS		256u
 #define MOST_FREE_BLOCKS	1024u
@@ -613,6 +619,32 @@ static void slab_return_block(struct wm_kosm_slab *s, uint32_t offset, uint32_t 
 	s->free_count++;
 }
 
+static unsigned count_slabs_kind(bool streams)
+{
+	unsigned n = 0;
+
+	for (unsigned i = 0; i < MOST_SLABS; i++)
+		if (slabs[i].used && slabs[i].streams == streams)
+			n++;
+	return n;
+}
+
+static void maybe_free_empty_slab(struct wm_kosm_slab *s)
+{
+	struct ruxnwddm_escape_kosm_region_free rf;
+
+	if (!s || !s->used || s->free_count != 1 || s->free[0].offset != 0 ||
+	    s->free[0].length != s->size)
+		return;
+	if (count_slabs_kind(s->streams) <= 1)
+		return;
+	memset(&rf, 0, sizeof(rf));
+	rf.region = s->region_id;
+	rf.serial = s->region_serial;
+	pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION_FREE, &rf, sizeof(rf), NULL);
+	memset(s, 0, sizeof(*s));
+}
+
 void wm_kosm_reap(void)
 {
 	uint64_t done = wm_kosm_completed();
@@ -632,6 +664,7 @@ void wm_kosm_reap(void)
 			wm_kosm_free_id(it.id);
 		} else if (it.kind == RETIRE_SLAB_BLOCK) {
 			slab_return_block(it.slab, it.offset, it.length);
+			maybe_free_empty_slab(it.slab);
 		} else if (it.kind == RETIRE_REGION) {
 			struct ruxnwddm_escape_kosm_region_free rf;
 
@@ -903,8 +936,13 @@ bool wm_kosm_try_open(void)
 	memset(&esc, 0, sizeof(esc));
 	esc.version = KOSM_VERSION;
 	esc.queues = 1;
+#ifdef _WIN64
 	esc.ring_size = 262144u;
 	esc.values_count = 262144u;
+#else
+	esc.ring_size = 131072u;
+	esc.values_count = 65536u;
+#endif
 	esc.events_count = 2048u;
 	esc.compl_count = 256u;
 	if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_OPEN, &esc, sizeof(esc), &st)) {
