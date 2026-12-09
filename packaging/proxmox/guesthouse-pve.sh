@@ -3,7 +3,8 @@
 # docs/proxmox.md says what each part is for.
 #
 # Usage: packaging/proxmox/guesthouse-pve.sh check [--report]
-#        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--no-subscription] [--dry-run] [--yes]
+#        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--suite stable|testing] [--no-subscription] [--dry-run]
+#                [--yes]
 #        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--amd-driver PATH]
 #                [--card PCI] [--cores N] [--ram GIB] [--disk GIB] [--storage STORAGE] [--network nat|bridge]
 #                [--rdp-port PORT] [--agent-port PORT] [--bridge BRIDGE] [--prepare|--finish]
@@ -18,17 +19,20 @@
 # or stops Guesthouse from making the guest, with 0 if not, and with 2 if it can't tell.
 #
 # host does what check would say for the host itself, and only what isn't done yet: an ordinary user (NAME,
-# guesthouse if not given) in the groups kvm and render, with lingering on; Guesthouse's signed apt
-# repository and its package, unless the user has an install of install.sh's already; and Landlock on the
-# kernel's line. It shows each change and how to undo it, waits for yes, and writes what it did to
+# guesthouse if not given) in the groups kvm and render, with lingering on; the signed repository
+# pkg.ruxn.com/proxmox, stable unless --suite says, and Guesthouse's package from it, unless the user has an
+# install of install.sh's already; and Landlock on the kernel's line. Guesthouse's own apt repository, in
+# guesthouse.sources, is moved aside, as apt would take each release from there before the suite has it.
+# It shows each change and how to undo it, waits for yes, and writes what it did to
 # /var/log/guesthouse-pve.log. --dry-run shows the plan and stops, and --yes doesn't ask. It never reboots:
-# a new kernel line counts from the next boot, and it says so. It leaves pve-qemu-kvm and the VMs alone. It
-# stops before changing anything on a host in a cluster or with HA, or with Proxmox's enterprise repository
-# on and no subscription, as apt can't update then. With --no-subscription it turns that repository off
-# instead (Enabled: no), with the same as no-subscription in a file beside it, and keeps the old file. It
-# leaves a kernel line it can't change safely to be changed by hand. It ends with 0 when the host has everything or
-# got it, with 1 when a change failed or something is left to do by hand, and with 2 when it was a dry run
-# or the answer was no.
+# a new kernel line counts from the next boot, and it says so. It leaves pve-qemu-kvm and the VMs alone, and
+# a pin keeps the repository's pve-qemu-kvm out until it's asked for. It stops before changing anything on
+# a host in a cluster or with HA, with Proxmox's enterprise repository on and no subscription, as apt can't
+# update then, or when the suite has no Guesthouse yet and none is installed. With --no-subscription it
+# turns that repository off instead (Enabled: no), with the same as no-subscription in a file beside it,
+# and keeps the old file. It leaves a kernel line it can't change safely to be changed by hand. It ends
+# with 0 when the host has everything or got it, with 1 when a change failed or something is left to do by
+# hand, and with 2 when it was a dry run or the answer was no.
 #
 # vm new makes a Proxmox VM of a new Guesthouse machine, in two parts with a reboot between them if need
 # be. --prepare, as the user: the machine, with guesthouse-vm new and AMD's driver unpacked, made for a
@@ -65,6 +69,14 @@ CHECK_SECONDS=60
 # Where Guesthouse's Debian package puts the release, for every user. An install of install.sh's is in a
 # user's home and comes first for that user, as the app has it.
 PACKAGE_PROGRAM=/usr/libexec/guesthouse
+# Where that package comes from on Proxmox: this repository, with the pve-qemu-kvm it was checked with, in
+# the file docs/proxmox.md has for it. Guesthouse's own apt repository, as docs/install.md has it, brings each
+# release before that, and a Proxmox host doesn't take it.
+PROXMOX_REPO=https://pkg.ruxn.com/proxmox
+PROXMOX_REPO_PATTERN='pkg[.]ruxn[.]com/proxmox/?([[:space:]]|$)'
+GPUPV_SOURCES=/etc/apt/sources.list.d/guesthouse-gpupv.sources
+OWN_REPO_PATTERN='pkg[.]ruxn[.]com/guesthouse/apt/?([[:space:]]|$)'
+OWN_SOURCES=/etc/apt/sources.list.d/guesthouse.sources
 
 # The results are kept split by the unit separator, as a tab would let read join empty fields.
 sep=$(printf '\037')
@@ -165,29 +177,46 @@ check_cluster() {
     fi
 }
 
-# The enabled sources that name Proxmox's enterprise repository, one file on each line. A .sources file
-# holds stanzas split by blank lines, and Enabled: no turns one off.
-enterprise_sources() {
+# The enabled sources whose URIs match the pattern, one "file suite..." for each. A .list file has a deb line
+# for each, and a .sources file stanzas split by blank lines, where Enabled: no turns one off.
+sources_of() {
     for list in "$(file /etc/apt/sources.list)" "$(file /etc/apt/sources.list.d)"/*.list; do
         [ -f "$list" ] || continue
-        grep -Eq '^[[:space:]]*deb[[:space:]].*enterprise\.proxmox\.com' "$list" && printf '%s\n' "${list#"$ROOT"}"
+        awk -v name="${list#"$ROOT"}" -v pattern="$1" '
+            /^[[:space:]]*deb[[:space:]]/ && $0 ~ pattern {
+                sub(/^[[:space:]]*deb[[:space:]]+(\[[^]]*\][[:space:]]+)?/, "")
+                print name, $2
+            }
+        ' "$list"
     done
     for sources in "$(file /etc/apt/sources.list.d)"/*.sources; do
         [ -f "$sources" ] || continue
-        awk -v name="${sources#"$ROOT"}" '
+        awk -v name="${sources#"$ROOT"}" -v pattern="$1" '
             function stanza() {
-                if (uris ~ /enterprise\.proxmox\.com/ && tolower(enabled) != "no")
-                    found = 1
+                if (uris ~ pattern && tolower(enabled) != "no")
+                    print name, suites
                 uris = ""
+                suites = ""
                 enabled = ""
             }
             /^[[:space:]]*$/ { stanza(); next }
             /^#/ { next }
             tolower($1) == "uris:" { uris = $0 }
+            tolower($1) == "suites:" { suites = $0; sub(/^[^:]*:[[:space:]]*/, "", suites) }
             tolower($1) == "enabled:" { enabled = $2 }
-            END { stanza(); if (found) print name }
+            END { stanza() }
         ' "$sources"
     done
+}
+
+# The files of those, each once.
+files_of() {
+    sources_of "$1" | awk '!seen[$1]++ { print $1 }'
+}
+
+# The enabled sources that name Proxmox's enterprise repository, one file on each line.
+enterprise_sources() {
+    files_of 'enterprise[.]proxmox[.]com'
 }
 
 # Whether the host has an active subscription, with which the enterprise repositories work.
@@ -206,6 +235,23 @@ check_sources() {
     else
         warning "Package sources" "Proxmox's enterprise repository is on, in $enterprise." \
             "Without a subscription apt update fails at it. host --no-subscription turns it off (Enabled: no) and adds the no-subscription one, as Proxmox's docs on package repositories say."
+    fi
+}
+
+# Where Guesthouse's package gets its updates. With its own apt repository on, apt takes each release from
+# there the day it's out, as it's newer, and not the one the Proxmox repository has with its pve-qemu-kvm.
+check_guesthouse_source() {
+    own=$(files_of "$OWN_REPO_PATTERN" | tr '\n' ' ' | sed 's/ $//')
+    ours=$(sources_of "$PROXMOX_REPO_PATTERN" | head -n 1)
+    package=$(installed guesthouse)
+    if [ -n "$own" ]; then
+        warning "Guesthouse's source" "Guesthouse's own apt repository is on, in $own." \
+            "apt takes each release from there the day it's out, before ${PROXMOX_REPO#https://} has it with the pve-qemu-kvm it ran with on a card. host moves $OWN_SOURCES aside. Another file, take it out by hand."
+    elif [ -n "$ours" ]; then
+        ok "Guesthouse's source" "${PROXMOX_REPO#https://}, ${ours#* }, in ${ours%% *}."
+    elif [ -n "$package" ]; then
+        warning "Guesthouse's source" "Its package is installed, $package, and no source brings its updates." \
+            "host adds ${PROXMOX_REPO#https://}, as docs/proxmox.md says."
     fi
 }
 
@@ -806,6 +852,7 @@ check() {
     check_qemu
     check_packages
     check_swtpm_rule
+    check_guesthouse_source
     check_guesthouse
     check_vms
     print_results | private

@@ -2,16 +2,19 @@
 # set ROOT, sep and the functions check uses. It isn't run on its own. guesthouse-pve.sh says what host does.
 # shellcheck shell=sh disable=SC2154
 
-# Guesthouse's apt repository, as docs/install.md has it. The app's update reads the list by this name.
+# Guesthouse's package comes from the Proxmox repository, in the file docs/proxmox.md has for it, so the
+# steps for pve-qemu-kvm take the same suite. Its key is the one Guesthouse's own packages have.
 PKG_KEY_URL=https://pkg.ruxn.com/ruxn-pkg.gpg
 PKG_KEY_FINGERPRINT=80BE19F31995110352B875E22425E7C41C3ACA45
 PKG_KEYRING=/etc/apt/keyrings/ruxn-pkg.gpg
-PKG_SOURCES=/etc/apt/sources.list.d/guesthouse.sources
-PKG_SOURCES_TEXT='Types: deb
-URIs: https://pkg.ruxn.com/guesthouse/apt
-Suites: stable
-Components: main
-Signed-By: /etc/apt/keyrings/ruxn-pkg.gpg'
+SUITES='stable testing'
+# The repository has a pve-qemu-kvm with GPU-PV too, which sorts above Proxmox's own of the same version.
+# This pin keeps it out until it's asked for: Proxmox's has 500, so apt takes that one, and takes away no
+# build of ours that's installed. The steps for pve-qemu-kvm put their own pin in this file in its place.
+PIN=/etc/apt/preferences.d/guesthouse-gpupv
+PIN_TEXT='Package: pve-qemu-kvm
+Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm
+Pin-Priority: 100'
 HOST_LOG=/var/log/guesthouse-pve.log
 
 # The plan: one step on each line, its name, what it does and how to undo it, split by the unit separator.
@@ -224,31 +227,72 @@ plan_user() {
         step linger "Turn lingering on for $user, so the daemon has its runtime folder without a login." "loginctl disable-linger $user"
 }
 
+# The text of the repository's file for a suite, as docs/proxmox.md has it.
+sources_text() {
+    printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: main\nSigned-By: %s\n' "$PROXMOX_REPO" "$1" "$PKG_KEYRING"
+}
+
+# What a suite's index says of Guesthouse, read before anything changes: with, without, or missing when the
+# suite isn't there at all, as stable isn't before its first set. It only decides whether to go on, so it
+# isn't checked: apt checks what it installs.
+suite_state() {
+    index=$(curl -fsSL --proto '=https' --max-time 30 "$PROXMOX_REPO/dists/$1/main/binary-amd64/Packages" 2>/dev/null)
+    case $? in
+        0) if printf '%s\n' "$index" | grep -qx 'Package: guesthouse'; then echo with; else echo without; fi ;;
+        22) echo missing ;;
+        *) echo unreachable ;;
+    esac
+}
+
+# When a suite gets Guesthouse, for the user who finds none there.
+suite_hint() {
+    case $1 in
+        stable) printf '%s' " It gets one once a release has run on a card with its pve-qemu-kvm. --suite testing takes each release the day it's out, before that run." ;;
+        *) printf '%s' " It gets each release the day it's out. Try again later." ;;
+    esac
+}
+
 # Guesthouse from its package, unless the user has an install of install.sh's: the two shouldn't both be
-# there, and the user's own comes first.
+# there, and the user's own comes first. The package comes from the suite, and Guesthouse's own apt
+# repository goes, also for a package that's installed already.
 plan_guesthouse() {
     home=$(user_home "$user")
     if [ -n "$home" ] && [ -x "$(file "$home/.local/lib/guesthouse/current/guesthouse-vm")" ]; then
         host_note "$user has Guesthouse from install.sh, in $home/.local/lib/guesthouse. It stays, and the package isn't installed beside it."
         return
     fi
-    if [ -n "$(installed guesthouse)" ]; then
-        host_note "Guesthouse's package is installed, $(installed guesthouse). apt upgrade brings its updates."
-        return
-    fi
+    package=$(installed guesthouse)
+    sources_changed=''
     keyring=$(file "$PKG_KEYRING")
     if [ ! -f "$keyring" ] || ! fingerprints "$keyring" | grep -qx "$PKG_KEY_FINGERPRINT"; then
         gpg_first=''
         has gpg || gpg_first=' It installs gpg first, to check the key.'
         step key "Put Guesthouse's signing key, $PKG_KEY_FINGERPRINT, in $PKG_KEYRING, from $PKG_KEY_URL.$gpg_first" "rm $PKG_KEYRING"
     fi
-    sources=$(file "$PKG_SOURCES")
-    if [ ! -f "$sources" ]; then
-        step sources "Add Guesthouse's repository, pkg.ruxn.com/guesthouse/apt, stable, in $PKG_SOURCES." "rm $PKG_SOURCES"
-    elif [ "$(cat "$sources")" != "$PKG_SOURCES_TEXT" ]; then
-        host_note "$PKG_SOURCES is there and differs from docs/install.md's. It's left as it is."
+    proxmox_on=''
+    plan_sources
+    own_left=''
+    if [ -n "$proxmox_on" ]; then
+        plan_own_sources
+    elif [ -n "$(files_of "$OWN_REPO_PATTERN")" ]; then
+        host_note "Guesthouse's own apt repository stays on, as no source here brings Guesthouse from ${PROXMOX_REPO#https://}."
     fi
-    # apt knows the package before the update only if its repository was there already.
+    if [ -z "$proxmox_on" ] && [ -z "$package" ]; then
+        host_note "Guesthouse's package isn't installed, as no source here brings it from ${PROXMOX_REPO#https://}."
+        return
+    fi
+    if [ -n "$own_left" ] && [ -z "$package" ]; then
+        host_note "Guesthouse's package isn't installed until Guesthouse's own apt repository is off, as apt would take it from there."
+        return
+    fi
+    if [ -n "$package" ]; then
+        host_note "Guesthouse's package is installed, $package. apt upgrade brings what $suite has."
+        [ -z "$sources_changed" ] ||
+            step refresh "apt-get update, so apt reads $suite. It installs nothing: apt upgrade brings Guesthouse from there once it's newer than $package." \
+                "the steps above, then apt-get update"
+        return
+    fi
+    # apt knows the package before the update only if a repository with it was there already.
     if ! simulated=$(package_dry_run) && printf '%s\n' "$simulated" | grep -q "Unable to locate package guesthouse"; then
         brings="How much that brings, apt's dry run says after the update, and $HOST_LOG keeps it. On a fresh Proxmox VE 9.3 it was 78 new packages, about 1.1 GB on disk, gcc and GTK 4 among them."
     elif ! printf '%s\n' "$simulated" | grep -q '^Remv ' && printf '%s\n' "$simulated" | grep -q '^Inst '; then
@@ -256,7 +300,119 @@ plan_guesthouse() {
     else
         brings="apt's dry run here can't install it without removing something. After the update it's tried again, and it stops if that's still so."
     fi
-    step package "apt-get update, then apt-get install --no-remove --no-install-recommends guesthouse, once a dry run of it removes nothing. $brings Its dependencies bring swtpm, 7zip and genisoimage, and it adds swtpm's rules for AppArmor. What it only recommends, pkexec with polkit and passt, is for the app on a desktop and stays out." "apt-get remove guesthouse"
+    step package "apt-get update, then apt-get install --no-remove --no-install-recommends guesthouse, from $suite, once a dry run of it removes nothing. $brings Its dependencies bring swtpm, 7zip and genisoimage, and it adds swtpm's rules for AppArmor. What it only recommends, pkexec with polkit and passt, is for the app on a desktop and stays out." "apt-get remove guesthouse"
+}
+
+# The repository's file: added with the suite, or changed to the suite --suite names. A file with other
+# words, or another file that names the repository, is left as it is. When the package or the suite is
+# still to come, the suite's index says first whether it has Guesthouse, so nothing changes for a suite that
+# can't give it. proxmox_on says whether a source here brings the repository after the plan.
+plan_sources() {
+    sources=$(file "$GPUPV_SOURCES")
+    others=$(files_of "$PROXMOX_REPO_PATTERN" | grep -vxF "$GPUPV_SOURCES" | tr '\n' ' ' | sed 's/ $//')
+    if [ -n "$others" ]; then
+        proxmox_on=1
+        # What the step for the package names: the suite apt takes, as the first of those says it.
+        suite=$(sources_of "$PROXMOX_REPO_PATTERN" | grep -vF "$GPUPV_SOURCES " | head -n 1 | cut -d ' ' -f 2-)
+        host_note "$others names ${PROXMOX_REPO#https://} already. The sources are left as they are, and apt takes Guesthouse from what they name."
+        return
+    fi
+    proxmox_on=1
+    change=add
+    if [ -f "$sources" ]; then
+        change=other
+        for name in $SUITES; do
+            [ "$(cat "$sources")" != "$(sources_text "$name")" ] || change=$name
+        done
+    fi
+    case $change in
+        other)
+            if files_of "$PROXMOX_REPO_PATTERN" | grep -qxF "$GPUPV_SOURCES"; then
+                host_note "$GPUPV_SOURCES is there and differs from docs/proxmox.md's. It's left as it is, and apt takes Guesthouse from what it names."
+            else
+                proxmox_on=''
+                host_by_hand "$GPUPV_SOURCES is there, but has ${PROXMOX_REPO#https://} off or doesn't name it. Turn it on there, or remove the file so host adds it."
+            fi
+            return ;;
+        "$suite") change='' ;;
+        add) ;;
+        *)
+            if [ -z "$suite_given" ]; then
+                host_note "$GPUPV_SOURCES has $change, which stays. --suite $suite changes it."
+                suite=$change
+                change=''
+            fi ;;
+    esac
+    repo=${PROXMOX_REPO#https://}
+    if [ -n "$change" ] || [ -z "$package" ]; then
+        case $(suite_state "$suite") in
+            unreachable) die "$repo couldn't be reached, to see what $suite has. Is the host online?" ;;
+            missing) die "$repo has no $suite yet, and apt update would fail at it.$(suite_hint "$suite")" ;;
+            without)
+                [ -n "$package" ] || die "$repo's $suite has no Guesthouse yet.$(suite_hint "$suite")"
+                host_note "$repo's $suite has no Guesthouse yet, so $package stays until it has a newer one." ;;
+        esac
+    fi
+    [ -z "$change" ] || sources_changed=1
+    case $change in
+        '') ;;
+        add)
+            if [ -e "$(file "$PIN")" ]; then
+                host_note "$PIN is there already, and stays as it is. It says where apt takes pve-qemu-kvm from."
+                step sources "Add $repo, $suite, in $GPUPV_SOURCES." "rm $GPUPV_SOURCES, then apt-get update"
+            else
+                step sources "Add $repo, $suite, in $GPUPV_SOURCES. It has a pve-qemu-kvm with GPU-PV too, so a pin in $PIN keeps that out, and apt keeps Proxmox's until it's asked for." \
+                    "rm $GPUPV_SOURCES $PIN, then apt-get update"
+            fi ;;
+        *)
+            older=''
+            [ "$suite" != stable ] || older=" What's installed from $change stays until stable has a newer one."
+            if [ "$suite" = stable ] && grep -Eq '^Pin-Priority:[[:space:]]*[0-9]{4,}' "$(file "$PIN")" 2>/dev/null; then
+                older="$older The pin in $PIN holds pve-qemu-kvm to this repository at 1000 or more, so apt upgrade takes stable's in its place even when it's older."
+            fi
+            step suite "Change $GPUPV_SOURCES from $change to $suite.$older" "put back Suites: $change in $GPUPV_SOURCES, then apt-get update" ;;
+    esac
+}
+
+# Guesthouse's own apt repository has each release the day it's out, and apt would take that, the newer
+# one, over the suite's. The file docs/install.md has for it, which host made before too, is moved aside,
+# with .save at the end, which apt passes over. The app's update reads that file alone when it's there,
+# and every source when it isn't. Another file that names the repository is left to be changed by hand.
+plan_own_sources() {
+    moved=''
+    for name in $(files_of "$OWN_REPO_PATTERN"); do
+        if [ "$name" = "$OWN_SOURCES" ] && only_own "$(file "$name")"; then
+            moved=1
+        else
+            own_left=1
+            host_by_hand "$name names Guesthouse's own apt repository. Turn it off there (Enabled: no, or a # before its line), so apt takes Guesthouse from ${PROXMOX_REPO#https://}."
+        fi
+    done
+    [ -n "$moved" ] || return 0
+    sources_changed=1
+    own_kept=$OWN_SOURCES.guesthouse-pve.save
+    [ ! -e "$(file "$own_kept")" ] || own_kept=$OWN_SOURCES.guesthouse-pve.$(date +%Y%m%d%H%M%S).save
+    stays=''
+    [ -z "$package" ] || stays=" The installed $package stays until $suite has a newer one."
+    step own_sources "Move $OWN_SOURCES aside, to $own_kept. It's Guesthouse's own apt repository, and apt would take each release from there the day it's out, before $suite has it with the pve-qemu-kvm it ran with.$stays" \
+        "mv $own_kept $OWN_SOURCES, then apt-get update"
+}
+
+# Whether each stanza of a .sources file names Guesthouse's own apt repository and nothing else.
+only_own() {
+    awk -v pattern="$OWN_REPO_PATTERN" '
+        function stanza() {
+            if (n && uris !~ pattern)
+                other = 1
+            n = 0
+            uris = ""
+        }
+        /^[[:space:]]*$/ { stanza(); next }
+        /^#/ { next }
+        { n++ }
+        tolower($1) == "uris:" { uris = $0 }
+        END { stanza(); exit other }
+    ' "$1"
 }
 
 package_dry_run() {
@@ -388,8 +544,23 @@ do_key() {
 }
 
 do_sources() {
-    run install -d -m 755 "$(file "${PKG_SOURCES%/*}")" || return 1
-    printf '%s\n' "$PKG_SOURCES_TEXT" >"$(file "$PKG_SOURCES")" && log "sources: $PKG_SOURCES"
+    run install -d -m 755 "$(file "${GPUPV_SOURCES%/*}")" || return 1
+    sources_text "$suite" >"$(file "$GPUPV_SOURCES")" && log "sources: $GPUPV_SOURCES, $suite" || return 1
+    [ ! -e "$(file "$PIN")" ] || return 0
+    run install -d -m 755 "$(file "${PIN%/*}")" || return 1
+    printf '%s\n' "$PIN_TEXT" >"$(file "$PIN")" && log "pin: $PIN keeps the repository's pve-qemu-kvm out"
+}
+
+do_suite() {
+    sources_text "$suite" >"$(file "$GPUPV_SOURCES")" && log "suite: $GPUPV_SOURCES now has $suite"
+}
+
+do_own_sources() {
+    run mv "$(file "$OWN_SOURCES")" "$(file "$own_kept")" && log "own_sources: $OWN_SOURCES is $own_kept now"
+}
+
+do_refresh() {
+    run apt-get update
 }
 
 # The lines of apt's dry run that say what it would do, or why it can't, for the log.
@@ -404,6 +575,10 @@ do_package() {
     # brings.
     simulated=$(package_dry_run) || {
         log_dry_run
+        if printf '%s\n' "$simulated" | grep -q "Unable to locate package guesthouse"; then
+            say "  apt finds no guesthouse after the update, so ${PROXMOX_REPO#https://}'s $suite hasn't got it.$(suite_hint "$suite")"
+            return 1
+        fi
         printf '%s\n' "$simulated" | tail -n 5
         say "  apt can't install guesthouse here without removing something, so it isn't installed."
         return 1
@@ -494,10 +669,17 @@ print_plan() {
 }
 
 host() {
-    user=guesthouse dry_run='' yes='' no_subscription=''
+    user=guesthouse dry_run='' yes='' no_subscription='' suite=stable suite_given=''
     while [ $# -gt 0 ]; do
         case $1 in
             --no-subscription) no_subscription=1 && shift ;;
+            --suite)
+                [ $# -gt 1 ] || die "--suite takes stable or testing."
+                case " $SUITES " in
+                    *" $2 "*) suite=$2 && suite_given=1 ;;
+                    *) die "--suite takes stable or testing, not $2." ;;
+                esac
+                shift 2 ;;
             --user)
                 [ $# -gt 1 ] || die "--user takes a name."
                 user=$2
