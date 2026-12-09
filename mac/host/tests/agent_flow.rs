@@ -151,8 +151,7 @@ fn start_run_and_shut_down() {
         format!("socket,id=guestagent,path={},server=on,wait=off", run.join("agent.sock").display());
     assert!(args.contains(&agent_chardev));
     assert!(args.iter().any(|a| a.starts_with("virtserialport,chardev=guestagent,")));
-    let vdec_chardev =
-        format!("socket,id=vdec,path={},server=on,wait=off", run.join("vdec.sock").display());
+    let vdec_chardev = format!("socket,id=vdec,path={},server=on,wait=off", run.join("vdec.sock").display());
     assert!(args.contains(&vdec_chardev));
     assert!(args.last().unwrap().starts_with("virtserialport,chardev=vdec,"));
     assert!(run.join("machine.pid").exists());
