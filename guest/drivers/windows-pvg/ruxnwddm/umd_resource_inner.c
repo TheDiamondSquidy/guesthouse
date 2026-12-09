@@ -474,8 +474,16 @@ static void APIENTRY open_resource(D3D10DDI_HDEVICE h, const D3D10DDIARG_OPENRES
 	r->height = info->height;
 	r->format = info->format;
 	r->surface_token = (info->flags & RUXNWDDM_ALLOC_SURFACE) ? info->surface_token : 0;
-	import_next = (SURFACE_IMPORT_NEXT)(void *)GetProcAddress(GetModuleHandleW(L"winemetal.dll"),
-								 "RuxnSurfaceImportNext");
+	HMODULE wm = GetModuleHandleW(
+#ifdef _WIN64
+		L"winemetal.dll"
+#else
+		L"winemetal32.dll"
+#endif
+	);
+	if (!wm)
+		wm = GetModuleHandleW(L"winemetal.dll");
+	import_next = (SURFACE_IMPORT_NEXT)(void *)GetProcAddress(wm, "RuxnSurfaceImportNext");
 	umd_zero(&d, sizeof(d));
 	d.Width = r->width;
 	d.Height = r->height;

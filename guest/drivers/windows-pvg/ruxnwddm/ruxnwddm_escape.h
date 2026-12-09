@@ -118,6 +118,8 @@ struct ruxnwddm_escape_blt_dest {
 	unsigned long long dst_token;	// out: 0 if no blt of it was seen
 	unsigned int width, height, format;	// out: the destination's
 	unsigned int reserved;
+	int src_left, src_top, src_right, src_bottom;
+	int dst_left, dst_top, dst_right, dst_bottom;
 };
 
 // A task control of ruxnpvg's (RUXNPVG_IOCTL_* of ruxnpvg_ioctl.h), sent on

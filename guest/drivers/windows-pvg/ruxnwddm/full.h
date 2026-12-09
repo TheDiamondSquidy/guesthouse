@@ -151,6 +151,8 @@ typedef struct _RUXNWDDM_BLT_DEST {
 	ULONG process;
 	ULONG64 src_token, dst_token;
 	UINT width, height, format;
+	int src_left, src_top, src_right, src_bottom;
+	int dst_left, dst_top, dst_right, dst_bottom;
 	ULONG64 presents;
 } RUXNWDDM_BLT_DEST;
 

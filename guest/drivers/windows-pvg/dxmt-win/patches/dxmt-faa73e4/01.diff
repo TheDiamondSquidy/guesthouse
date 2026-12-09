@@ -539,7 +539,7 @@ index 238ff2d..819f703 100644
    register_file input{};
    register_file output{};
 diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
-index cba4153..6ff0336 100644
+index cba4153..b33f89d 100644
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
 @@ -8,10 +8,12 @@
@@ -565,7 +565,15 @@ index cba4153..6ff0336 100644
      default:
        return unsupported(
            "dxil: unsupported vertex shader output semantic " + std::to_string((uint32_t)element.semantic_kind)
-@@ -409,9 +414,28 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -385,6 +390,7 @@ to_air_interpolation(InterpolationMode mode) {
+   switch (mode) {
+   case InterpolationMode::Constant:
+     return Interpolation::flat;
++  case InterpolationMode::Undefined:
+   case InterpolationMode::Linear:
+     return Interpolation::center_perspective;
+   case InterpolationMode::LinearCentroid:
+@@ -409,9 +415,28 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
    const EntryPoint &entry = shader->dxil_entry;
    uint32_t input_count = (uint32_t)entry.inputs.size();
    uint32_t max_input_register = 0;
@@ -594,7 +602,7 @@ index cba4153..6ff0336 100644
      if (element.semantic_kind == SemanticKind::SampleIndex) {
        using namespace shader::common;
        shader->signature_handlers.push_back([=](SignatureContext &ctx) {
-@@ -450,6 +474,20 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -450,6 +475,20 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
          auto user = element_attribute_name(element, row);
          if (auto err = user.takeError())
            return err;
@@ -615,7 +623,7 @@ index cba4153..6ff0336 100644
          shader->signature_handlers.push_back([=, user = *user, reg = reg + row,
                                                interpolation = *interpolation](SignatureContext &ctx) {
            bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << i)) && interpolation != air::Interpolation::flat;
-@@ -529,6 +567,9 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -529,6 +568,9 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
        });
        break;
      }
@@ -625,7 +633,7 @@ index cba4153..6ff0336 100644
      default:
        return unsupported(
            "dxil: unsupported pixel shader input semantic " + std::to_string((uint32_t)element.semantic_kind)
-@@ -728,6 +769,9 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -728,6 +770,9 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
        });
        break;
      }
@@ -635,7 +643,7 @@ index cba4153..6ff0336 100644
      default:
        return unsupported(
            "dxil: unsupported geometry shader output semantic " + std::to_string((uint32_t)element.semantic_kind)
-@@ -897,6 +941,9 @@ initialize_domain_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -897,6 +942,9 @@ initialize_domain_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
        }
        break;
      }
@@ -645,7 +653,7 @@ index cba4153..6ff0336 100644
      default:
        return unsupported(
            "dxil: unsupported domain shader output semantic " + std::to_string((uint32_t)element.semantic_kind)
-@@ -1130,6 +1177,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
+@@ -1130,6 +1178,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
          break;
        case kOpSampleCmp:
        case kOpSampleCmpLevelZero:
@@ -653,7 +661,7 @@ index cba4153..6ff0336 100644
        case kOpTextureGatherCmp:
          if (auto err = record_usage(false, false, true, true))
            return err;
-@@ -1173,6 +1221,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
+@@ -1173,6 +1222,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
    }}
    // clang-format on
  

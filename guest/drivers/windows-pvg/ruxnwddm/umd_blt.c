@@ -14,29 +14,25 @@
 // d3dcompiler_47.dll at the first such present.
 
 #include "umd_inner.h"
-#include <d3dcompiler.h>
+#include "umd_blt_shaders.h"
 
 // How often the destination is asked again, in presents: a window that
 // changes size gets a new surface.
 #define ASK_EVERY	32
 
 typedef BOOL(WINAPI *SURFACE_IMPORT_NEXT)(ULONG64 token, UINT width, UINT height);
-typedef HRESULT(WINAPI *D3D_COMPILE)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *, LPCSTR,
-				     LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
 
-static const char shader_text[] =
-	"cbuffer rect : register(b0) { float4 uv_rect; };\n"
-	"Texture2D picture : register(t0);\n"
-	"SamplerState sampled : register(s0);\n"
-	"struct v { float4 at : SV_Position; float2 uv : TEXCOORD0; };\n"
-	"v vs(uint id : SV_VertexID) {\n"
-	"	float2 raw = float2((id << 1) & 2, id & 2);\n"
-	"	v o;\n"
-	"	o.uv = uv_rect.xy + raw * uv_rect.zw;\n"
-	"	o.at = float4(raw * float2(2, -2) + float2(-1, 1), 0, 1);\n"
-	"	return o;\n"
-	"}\n"
-	"float4 ps(v i) : SV_Target { return float4(picture.Sample(sampled, i.uv).rgb, 1); }\n";
+static HMODULE winemetal_module(void)
+{
+	HMODULE wm = GetModuleHandleW(
+#ifdef _WIN64
+		L"winemetal.dll"
+#else
+		L"winemetal32.dll"
+#endif
+	);
+	return wm ? wm : GetModuleHandleW(L"winemetal.dll");
+}
 
 #define UMD_BLT_CACHE	8
 
@@ -60,6 +56,7 @@ struct umd_blt {
 	BOOL broken;			// something could not be made: no more tries
 	struct umd_blt_pair pairs[UMD_BLT_CACHE];
 	struct umd_blt_pair *copy_pair;
+	RECT last_src, last_dst;
 	ULONG use_clock;
 	ULONG presents;
 };
@@ -145,47 +142,18 @@ static BOOL ask(UMD_DEVICE *dev, ULONG64 src_token, struct ruxnwddm_escape_blt_d
 	return SUCCEEDED(dev->kt->pfnEscapeCb(dev->adapter->runtime.handle, &esc)) && q->dst_token;
 }
 
-static HRESULT compile(D3D_COMPILE fn, const char *entry, const char *target, ID3DBlob **code)
-{
-	ID3DBlob *errors = NULL;
-	HRESULT hr = fn(shader_text, sizeof(shader_text) - 1, "ruxn blt", NULL, NULL, entry, target, 0, 0, code,
-			&errors);
-
-	if (errors)
-		ID3D10Blob_Release(errors);
-	return hr;
-}
-
 // The copier's device, shaders, constant buffer and sampler, once.
 static HRESULT make_copier(struct umd_blt *b)
 {
 	D3D11_BUFFER_DESC bd;
 	D3D11_SAMPLER_DESC sd;
-	ID3DBlob *code = NULL;
-	D3D_COMPILE fn;
-	HMODULE compiler;
 	HRESULT hr;
 
-	compiler = LoadLibraryW(L"d3dcompiler_47.dll");
-	fn = compiler ? (D3D_COMPILE)(void *)GetProcAddress(compiler, "D3DCompile") : NULL;
-	if (!fn)
-		return E_FAIL;
 	hr = umd_inner_make(&b->device, &b->context);
 	if (SUCCEEDED(hr))
-		hr = compile(fn, "vs", "vs_4_0", &code);
-	if (SUCCEEDED(hr)) {
-		hr = ID3D11Device1_CreateVertexShader(b->device, ID3D10Blob_GetBufferPointer(code),
-						      ID3D10Blob_GetBufferSize(code), NULL, &b->vs);
-		ID3D10Blob_Release(code);
-		code = NULL;
-	}
+		hr = ID3D11Device1_CreateVertexShader(b->device, g_blt_vs_dxbc, sizeof(g_blt_vs_dxbc), NULL, &b->vs);
 	if (SUCCEEDED(hr))
-		hr = compile(fn, "ps", "ps_4_0", &code);
-	if (SUCCEEDED(hr)) {
-		hr = ID3D11Device1_CreatePixelShader(b->device, ID3D10Blob_GetBufferPointer(code),
-						     ID3D10Blob_GetBufferSize(code), NULL, &b->ps);
-		ID3D10Blob_Release(code);
-	}
+		hr = ID3D11Device1_CreatePixelShader(b->device, g_blt_ps_dxbc, sizeof(g_blt_ps_dxbc), NULL, &b->ps);
 	if (SUCCEEDED(hr)) {
 		umd_zero(&bd, sizeof(bd));
 		bd.ByteWidth = 16;
@@ -226,7 +194,7 @@ static HRESULT surface_texture(struct umd_blt *b, ULONG64 token, UINT width, UIN
 			       ID3D11Texture2D **out)
 {
 	SURFACE_IMPORT_NEXT import_next =
-		(SURFACE_IMPORT_NEXT)(void *)GetProcAddress(GetModuleHandleW(L"winemetal.dll"), "RuxnSurfaceImportNext");
+		(SURFACE_IMPORT_NEXT)(void *)GetProcAddress(winemetal_module(), "RuxnSurfaceImportNext");
 	D3D11_TEXTURE2D_DESC d;
 
 	if (!import_next || !import_next(token, width, height))
@@ -356,18 +324,56 @@ void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src)
 		umd_unlock(dev);
 		return;
 	}
-	if ((!b->copy_pair || b->copy_pair->src_token != src_tok || ++b->presents % ASK_EVERY == 0) &&
-	    ask(dev, src->surface_token, &q) &&
-	    (!b->copy_pair || q.dst_token != b->copy_pair->dst_token || src_tok != b->copy_pair->src_token)) {
-		b->copy_pair = get_pair(b, src_tok, src->width, src->height, concrete_format(src->format), q.dst_token,
-					q.width, q.height, concrete_format(q.format));
-		umd_log("blt: destination token, and the result of taking it", q.dst_token);
-		umd_log("blt: destination format, width, height", (ULONG64)q.format << 32 | q.width << 16 | q.height);
+	if (!b->copy_pair || b->copy_pair->src_token != src_tok || ++b->presents % ASK_EVERY == 0) {
+		static BOOL ask_logged;
+
+		if (ask(dev, src->surface_token, &q)) {
+			if (!ask_logged) {
+				ask_logged = TRUE;
+				umd_log("blt: destination token, and the result of taking it", q.dst_token);
+				umd_log("blt: destination format, width, height",
+					(ULONG64)q.format << 32 | q.width << 16 | q.height);
+			}
+			if (!b->copy_pair || q.dst_token != b->copy_pair->dst_token ||
+			    src_tok != b->copy_pair->src_token || q.width != b->copy_pair->width ||
+			    q.height != b->copy_pair->height) {
+				b->copy_pair = get_pair(b, src_tok, src->width, src->height,
+							concrete_format(src->format), q.dst_token, q.width, q.height,
+							concrete_format(q.format));
+			}
+			b->last_src = (RECT){ q.src_left, q.src_top, q.src_right, q.src_bottom };
+			b->last_dst = (RECT){ q.dst_left, q.dst_top, q.dst_right, q.dst_bottom };
+		} else if (!ask_logged && ++b->presents > 2) {
+			ask_logged = TRUE;
+			umd_log("blt: ask returned 0 for src token", src->surface_token);
+		}
 	}
 	if (b->copy_pair) {
+		float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+		float dx = 0.0f, dy = 0.0f, dw = (float)b->copy_pair->width, dh = (float)b->copy_pair->height;
+
+		if (b->last_src.right > b->last_src.left && b->last_src.bottom > b->last_src.top &&
+		    src->width && src->height) {
+			u0 = (float)b->last_src.left / (float)src->width;
+			v0 = (float)b->last_src.top / (float)src->height;
+			u1 = (float)b->last_src.right / (float)src->width;
+			v1 = (float)b->last_src.bottom / (float)src->height;
+		}
+		if (b->last_dst.right > b->last_dst.left && b->last_dst.bottom > b->last_dst.top) {
+			LONG dl = b->last_dst.left < 0 ? 0 : b->last_dst.left;
+			LONG dt = b->last_dst.top < 0 ? 0 : b->last_dst.top;
+			LONG dr = b->last_dst.right > (LONG)b->copy_pair->width ? (LONG)b->copy_pair->width : b->last_dst.right;
+			LONG db = b->last_dst.bottom > (LONG)b->copy_pair->height ? (LONG)b->copy_pair->height : b->last_dst.bottom;
+
+			if (dr > dl && db > dt) {
+				dx = (float)dl;
+				dy = (float)dt;
+				dw = (float)(dr - dl);
+				dh = (float)(db - dt);
+			}
+		}
 		b->copy_pair->last_used = ++b->use_clock;
-		draw_rect(b, b->copy_pair, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, (float)b->copy_pair->width,
-			  (float)b->copy_pair->height);
+		draw_rect(b, b->copy_pair, u0, v0, u1, v1, dx, dy, dw, dh);
 	}
 	umd_unlock(dev);
 }

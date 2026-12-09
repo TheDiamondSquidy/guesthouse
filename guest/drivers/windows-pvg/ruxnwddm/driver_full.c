@@ -158,7 +158,7 @@ static NTSTATUS present(const HANDLE context, DXGKARG_PRESENT *args)
 	}
 	// Where a blt went, for the user-mode driver's copy (blt_present.c).
 	if (src && dst)
-		ruxnwddm_blt_note(a, src, dst);
+		ruxnwddm_blt_note(a, src, dst, &args->SrcRect, &args->DstRect);
 	if (n <= 4)
 		ruxnwddm_record_ulong(n == 1 ? L"PresentFlags1" : L"PresentFlagsLater", args->Flags.Value);
 	return STATUS_SUCCESS;

@@ -56,15 +56,46 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 			    ((ULONG64)src->desc.Height << 32) | src->desc.Format);
 
 	umd12_probe_present(cl, q, src);
+	if (!dst && src && src->inner && !src->allocation && !src->surface_token && !src->display && cl &&
+	    cl->dev && umd12_fits_surface(&src->desc, TRUE)) {
+		umd12_lock(cl->dev);
+		if (!src->display)
+			umd12_present_make_display(cl->dev, src);
+		umd12_unlock(cl->dev);
+		if (src->surface_token)
+			umd12_allocate_kernel_surface(cl->dev, src, TRUE);
+	}
 	// A buffer of a format the display cannot show: drawn into its BGRA8
 	// texture over the surface first (umd12_present_convert.c).
-	if (src && src->display && cl)
-		umd12_present_convert(cl->dev, q, src);
+	if (src && src->display && cl) {
+		if (umd12_present_convertible(&src->desc)) {
+			umd12_present_convert(cl->dev, q, src);
+		} else if (cl->inner && src->inner && src->desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+			D3D12_RESOURCE_BARRIER b;
+
+			umd_zero(&b, sizeof(b));
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition.pResource = src->display;
+			b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+			b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+			b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+			ID3D12GraphicsCommandList_ResourceBarrier(cl->inner, 1, &b);
+			ID3D12GraphicsCommandList_CopyResource(cl->inner, src->display, src->inner);
+			b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+			b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+			ID3D12GraphicsCommandList_ResourceBarrier(cl->inner, 1, &b);
+			cl->has_present = TRUE;
+			out->AddedGpuWork = TRUE;
+		}
+	}
 	if (dst && dst->inner && src && src->inner && dst != src && cl && cl->inner) {
 		ID3D12GraphicsCommandList_CopyResource(cl->inner, dst->inner, src->inner);
 		cl->has_present = TRUE;
 		out->AddedGpuWork = TRUE;
-	} else {
+	} else if (!dst && src && src->surface_token && cl && cl->inner && umd12_blt_copy_cl(cl, q, src)) {
+		cl->has_present = TRUE;
+		out->AddedGpuWork = TRUE;
+	} else if (!out->AddedGpuWork) {
 		present_ready(cl ? cl->dev : NULL, q);
 		out->AddedGpuWork = FALSE;
 	}
@@ -92,6 +123,8 @@ static HRESULT APIENTRY dxgi_present12(DXGI_DDI_ARG_PRESENT *args)
 	if (!dev || !dev->kt || !dev->kt->pfnPresentCb)
 		return E_FAIL;
 	present_ready(dev, dev->last_queue);
+	if (!dst && src && src->surface_token)
+		umd12_blt_copy_queue(dev, dev->last_queue, src);
 	umd_zero(&cb, sizeof(cb));
 	cb.hSrcAllocation = src ? src->allocation : 0;
 	cb.hDstAllocation = dst ? dst->allocation : 0;
@@ -111,6 +144,8 @@ static HRESULT APIENTRY dxgi_present1_12(DXGI_DDI_ARG_PRESENT1 *args)
 	if (args->SurfacesToPresent && args->phSurfacesToPresent)
 		src = (UMD12_RESOURCE *)args->phSurfacesToPresent[0].hSurface;
 	present_ready(dev, dev->last_queue);
+	if (!dst && src && src->surface_token)
+		umd12_blt_copy_queue(dev, dev->last_queue, src);
 	umd_zero(&cb, sizeof(cb));
 	cb.hSrcAllocation = src ? src->allocation : 0;
 	cb.hDstAllocation = dst ? dst->allocation : 0;
