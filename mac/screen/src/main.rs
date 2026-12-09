@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Standalone guest screen viewer binary entrypoint (`guesthouse-screen`).
 
+#[cfg(target_os = "macos")]
 mod chord;
+#[cfg(target_os = "macos")]
 mod cli;
+#[cfg(target_os = "macos")]
 mod cursor;
+#[cfg(target_os = "macos")]
 mod pipeline;
+#[cfg(target_os = "macos")]
 mod sizing;
+#[cfg(target_os = "macos")]
 mod status;
 
 #[cfg(target_os = "macos")]
