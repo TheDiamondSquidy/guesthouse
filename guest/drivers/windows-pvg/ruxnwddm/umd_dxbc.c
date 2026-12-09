@@ -53,11 +53,13 @@ static UINT component_type(const D3D11_1DDIARG_SIGNATURE_ENTRY2 *e)
 	}
 }
 
-// The names of D3D10_SB_NAME 1 to 10, which signatures share.
+// The names of D3D10_SB_NAME 1 to 22 (11..22 are D3D11 tessellation factors).
 static const char *const system_names[] = {
 	NULL, "SV_Position", "SV_ClipDistance", "SV_CullDistance", "SV_RenderTargetArrayIndex",
 	"SV_ViewportArrayIndex", "SV_VertexID", "SV_PrimitiveID", "SV_InstanceID", "SV_IsFrontFace",
-	"SV_SampleIndex",
+	"SV_SampleIndex", "SV_TessFactor", "SV_TessFactor", "SV_TessFactor", "SV_TessFactor",
+	"SV_InsideTessFactor", "SV_InsideTessFactor", "SV_TessFactor", "SV_TessFactor",
+	"SV_TessFactor", "SV_InsideTessFactor", "SV_TessFactor", "SV_TessFactor",
 };
 
 static SIZE_T text_length(const char *s)
@@ -164,39 +166,49 @@ void *umd_dxbc_input_signature(const D3D11_1DDIARG_SIGNATURE_ENTRY2 *entries, UI
 	return out;
 }
 
-// A container for a shader of the given stage. pixel says the output
-// signature is a pixel shader's (render targets). Freed with umd_free.
-void *umd_dxbc_build(const UINT *code, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *sig, BOOL pixel,
-		     SIZE_T *bytes)
+static void *build_container(const UINT *code, const D3D11_1DDIARG_SIGNATURE_ENTRY2 *in_e, UINT in_n,
+			     const D3D11_1DDIARG_SIGNATURE_ENTRY2 *out_e, UINT out_n, BOOL pixel,
+			     BOOL has_pcs, const D3D11_1DDIARG_SIGNATURE_ENTRY2 *pcs_e, UINT pcs_n,
+			     BOOL pcs_output, SIZE_T *bytes)
 {
-	UINT in = sig ? sig->NumInputSignatureEntries : 0;
-	UINT out_count = sig ? sig->NumOutputSignatureEntries : 0;
-	SIZE_T isgn = write_signature(NULL, in ? sig->pInputSignature : NULL, in, FALSE, FALSE);
-	SIZE_T osgn = write_signature(NULL, out_count ? sig->pOutputSignature : NULL, out_count, TRUE, pixel);
+	SIZE_T isgn = write_signature(NULL, in_n ? in_e : NULL, in_n, FALSE, FALSE);
+	SIZE_T osgn = write_signature(NULL, out_n ? out_e : NULL, out_n, TRUE, pixel);
+	SIZE_T pcsg = has_pcs ? write_signature(NULL, pcs_n ? pcs_e : NULL, pcs_n, pcs_output, FALSE) : 0;
 	SIZE_T program = (SIZE_T)code[1] * sizeof(UINT);
-	SIZE_T chunks_at = DXBC_HEAD_BYTES + 3 * 4;
-	SIZE_T isgn_at = chunks_at, osgn_at = isgn_at + CHUNK_HEAD_BYTES + isgn;
-	SIZE_T program_at = osgn_at + CHUNK_HEAD_BYTES + osgn;
+	UINT chunks = has_pcs ? 4 : 3;
+	SIZE_T chunks_at = DXBC_HEAD_BYTES + (SIZE_T)chunks * 4;
+	SIZE_T isgn_at = chunks_at;
+	SIZE_T osgn_at = isgn_at + CHUNK_HEAD_BYTES + isgn;
+	SIZE_T pcsg_at = osgn_at + CHUNK_HEAD_BYTES + osgn;
+	SIZE_T program_at = pcsg_at + (has_pcs ? CHUNK_HEAD_BYTES + pcsg : 0);
 	SIZE_T total = program_at + CHUNK_HEAD_BYTES + program;
 	UINT major = (code[0] >> 4) & 0xf;
 	UCHAR *out = umd_alloc(total);
+	UINT ci = 0;
 
 	if (!out)
 		return NULL;
 	put32(out, FOURCC('D', 'X', 'B', 'C'));
 	put32(out + 20, 1);
 	put32(out + 24, (UINT)total);
-	put32(out + 28, 3);
-	put32(out + 32, (UINT)isgn_at);
-	put32(out + 36, (UINT)osgn_at);
-	put32(out + 40, (UINT)program_at);
+	put32(out + 28, chunks);
+	put32(out + DXBC_HEAD_BYTES + (SIZE_T)ci++ * 4, (UINT)isgn_at);
+	put32(out + DXBC_HEAD_BYTES + (SIZE_T)ci++ * 4, (UINT)osgn_at);
+	if (has_pcs)
+		put32(out + DXBC_HEAD_BYTES + (SIZE_T)ci++ * 4, (UINT)pcsg_at);
+	put32(out + DXBC_HEAD_BYTES + (SIZE_T)ci++ * 4, (UINT)program_at);
 	put32(out + isgn_at, FOURCC('I', 'S', 'G', 'N'));
 	put32(out + isgn_at + 4, (UINT)isgn);
-	write_signature(out + isgn_at + CHUNK_HEAD_BYTES, in ? sig->pInputSignature : NULL, in, FALSE, FALSE);
+	write_signature(out + isgn_at + CHUNK_HEAD_BYTES, in_n ? in_e : NULL, in_n, FALSE, FALSE);
 	put32(out + osgn_at, FOURCC('O', 'S', 'G', 'N'));
 	put32(out + osgn_at + 4, (UINT)osgn);
-	write_signature(out + osgn_at + CHUNK_HEAD_BYTES, out_count ? sig->pOutputSignature : NULL, out_count,
-			TRUE, pixel);
+	write_signature(out + osgn_at + CHUNK_HEAD_BYTES, out_n ? out_e : NULL, out_n, TRUE, pixel);
+	if (has_pcs) {
+		put32(out + pcsg_at, FOURCC('P', 'C', 'S', 'G'));
+		put32(out + pcsg_at + 4, (UINT)pcsg);
+		write_signature(out + pcsg_at + CHUNK_HEAD_BYTES, pcs_n ? pcs_e : NULL, pcs_n,
+				pcs_output, FALSE);
+	}
 	put32(out + program_at, major >= 6 ? FOURCC('D', 'X', 'I', 'L')
 				: major == 5 ? FOURCC('S', 'H', 'E', 'X') : FOURCC('S', 'H', 'D', 'R'));
 	put32(out + program_at + 4, (UINT)program);
@@ -204,4 +216,28 @@ void *umd_dxbc_build(const UINT *code, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *
 	umd_dxbc_checksum(out, total, out + 4);
 	*bytes = total;
 	return out;
+}
+
+// A container for a shader of the given stage. pixel says the output
+// signature is a pixel shader's (render targets). Freed with umd_free.
+void *umd_dxbc_build(const UINT *code, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *sig, BOOL pixel,
+		     SIZE_T *bytes)
+{
+	return build_container(code,
+			       sig ? sig->pInputSignature : NULL, sig ? sig->NumInputSignatureEntries : 0,
+			       sig ? sig->pOutputSignature : NULL, sig ? sig->NumOutputSignatureEntries : 0,
+			       pixel, FALSE, NULL, 0, FALSE, bytes);
+}
+
+// A container for a hull or domain shader, carrying ISGN, OSGN and PCSG.
+void *umd_dxbc_build_tess(const UINT *code, const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *sig, BOOL hull,
+			  SIZE_T *bytes)
+{
+	return build_container(code,
+			       sig ? sig->pInputSignature : NULL, sig ? sig->NumInputSignatureEntries : 0,
+			       sig ? sig->pOutputSignature : NULL, sig ? sig->NumOutputSignatureEntries : 0,
+			       FALSE, TRUE,
+			       sig ? sig->pPatchConstantSignature : NULL,
+			       sig ? sig->NumPatchConstantSignatureEntries : 0,
+			       hull, bytes);
 }

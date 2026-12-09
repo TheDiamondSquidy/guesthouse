@@ -305,6 +305,10 @@ static void set_constants(D3D10DDI_HDEVICE h, UINT stage, UINT start, UINT count
 		ID3D11DeviceContext1_VSSetConstantBuffers1(dev->context_inner, start, count, inner, first, number);
 	else if (stage == UMD_STAGE_GEOMETRY)
 		ID3D11DeviceContext1_GSSetConstantBuffers1(dev->context_inner, start, count, inner, first, number);
+	else if (stage == UMD_STAGE_HULL)
+		ID3D11DeviceContext1_HSSetConstantBuffers1(dev->context_inner, start, count, inner, first, number);
+	else if (stage == UMD_STAGE_DOMAIN)
+		ID3D11DeviceContext1_DSSetConstantBuffers1(dev->context_inner, start, count, inner, first, number);
 	else if (stage == UMD_STAGE_COMPUTE)
 		ID3D11DeviceContext1_CSSetConstantBuffers1(dev->context_inner, start, count, inner, first, number);
 	else
@@ -347,6 +351,10 @@ static void set_samplers(D3D10DDI_HDEVICE h, UINT stage, UINT start, UINT count,
 		ID3D11DeviceContext1_VSSetSamplers(dev->context_inner, start, count, inner);
 	else if (stage == UMD_STAGE_GEOMETRY)
 		ID3D11DeviceContext1_GSSetSamplers(dev->context_inner, start, count, inner);
+	else if (stage == UMD_STAGE_HULL)
+		ID3D11DeviceContext1_HSSetSamplers(dev->context_inner, start, count, inner);
+	else if (stage == UMD_STAGE_DOMAIN)
+		ID3D11DeviceContext1_DSSetSamplers(dev->context_inner, start, count, inner);
 	else if (stage == UMD_STAGE_COMPUTE)
 		ID3D11DeviceContext1_CSSetSamplers(dev->context_inner, start, count, inner);
 	else
@@ -369,10 +377,32 @@ static void APIENTRY ps_samplers(D3D10DDI_HDEVICE h, UINT s, UINT n, const D3D10
 	set_samplers(h, UMD_STAGE_PIXEL, s, n, v);
 }
 
+static void APIENTRY hs_constants(D3D10DDI_HDEVICE h, UINT s, UINT n, const D3D10DDI_HRESOURCE *b, const UINT *f,
+				  const UINT *c)
+{
+	set_constants(h, UMD_STAGE_HULL, s, n, b, f, c);
+}
+
+static void APIENTRY ds_constants(D3D10DDI_HDEVICE h, UINT s, UINT n, const D3D10DDI_HRESOURCE *b, const UINT *f,
+				  const UINT *c)
+{
+	set_constants(h, UMD_STAGE_DOMAIN, s, n, b, f, c);
+}
+
 static void APIENTRY cs_constants(D3D10DDI_HDEVICE h, UINT s, UINT n, const D3D10DDI_HRESOURCE *b, const UINT *f,
 				  const UINT *c)
 {
 	set_constants(h, UMD_STAGE_COMPUTE, s, n, b, f, c);
+}
+
+static void APIENTRY hs_samplers(D3D10DDI_HDEVICE h, UINT s, UINT n, const D3D10DDI_HSAMPLER *v)
+{
+	set_samplers(h, UMD_STAGE_HULL, s, n, v);
+}
+
+static void APIENTRY ds_samplers(D3D10DDI_HDEVICE h, UINT s, UINT n, const D3D10DDI_HSAMPLER *v)
+{
+	set_samplers(h, UMD_STAGE_DOMAIN, s, n, v);
 }
 
 static void APIENTRY cs_samplers(D3D10DDI_HDEVICE h, UINT s, UINT n, const D3D10DDI_HSAMPLER *v)
@@ -404,9 +434,13 @@ void umd_fill_states(D3DWDDM2_0DDI_DEVICEFUNCS *f)
 	f->pfnIaSetIndexBuffer = set_index_buffer;
 	f->pfnVsSetConstantBuffers = vs_constants;
 	f->pfnGsSetConstantBuffers = gs_constants;
+	f->pfnHsSetConstantBuffers = hs_constants;
+	f->pfnDsSetConstantBuffers = ds_constants;
 	f->pfnPsSetConstantBuffers = ps_constants;
 	f->pfnVsSetSamplers = vs_samplers;
 	f->pfnGsSetSamplers = gs_samplers;
+	f->pfnHsSetSamplers = hs_samplers;
+	f->pfnDsSetSamplers = ds_samplers;
 	f->pfnCsSetConstantBuffers = cs_constants;
 	f->pfnCsSetSamplers = cs_samplers;
 	f->pfnPsSetSamplers = ps_samplers;

@@ -26,6 +26,8 @@
 #define UMD_STAGE_GEOMETRY	1
 #define UMD_STAGE_PIXEL		2
 #define UMD_STAGE_COMPUTE	3
+#define UMD_STAGE_HULL		4
+#define UMD_STAGE_DOMAIN	5
 
 // What a view is a view of, for the view objects' common part.
 #define UMD_VIEW_RENDER_TARGET	1
@@ -115,6 +117,9 @@ void umd_fill_states(D3DWDDM2_0DDI_DEVICEFUNCS *f);
 
 // umd_shader.c
 void umd_fill_shaders(D3DWDDM2_0DDI_DEVICEFUNCS *f);
+void umd_shader_create_inner(UMD_DEVICE *dev, UINT stage, UMD_SHADER *s, const UINT *code,
+			     void *dxbc, SIZE_T bytes);
+void umd_set_shader(D3D10DDI_HDEVICE h, UINT stage, D3D10DDI_HSHADER hs);
 
 // umd_draw.c
 void umd_fill_draws(D3DWDDM2_0DDI_DEVICEFUNCS *f);
@@ -126,6 +131,8 @@ void umd_fill_drawing(D3DWDDM2_0DDI_DEVICEFUNCS *f);
 // umd_dxbc.c
 void *umd_dxbc_build(const UINT *code, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *sig, BOOL pixel,
 		     SIZE_T *bytes);
+void *umd_dxbc_build_tess(const UINT *code, const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *sig, BOOL hull,
+			  SIZE_T *bytes);
 void *umd_dxbc_input_signature(const D3D11_1DDIARG_SIGNATURE_ENTRY2 *entries, UINT count, SIZE_T *bytes);
 
 // umd_md5.c
