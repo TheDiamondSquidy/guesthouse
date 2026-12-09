@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
 // Which programs winemetal puts on Kosmodrom: all user applications and games
-// by default, except Windows system/shell UI processes unless RUXN_KOSM=1,
-// and never dwm.exe unless RUXN_KOSM_DWM=1.
+// and dwm.exe by default (RUXN_KOSM_DWM=0 keeps dwm.exe off it), except
+// Windows system/shell UI processes unless RUXN_KOSM=1.
 
 #include "wm_internal.h"
 #include "wm_kosm.h"
@@ -37,9 +37,9 @@ static bool is_system_ui_process(const WCHAR *path)
 }
 
 // Kosmodrom is on by default for all non-system programs (games, benchmarks,
-// browsers, tools). The desktop compositor (dwm.exe) and Windows shell/inbox
-// UI stay on PVG by default. RUXN_KOSM=1 puts any program except dwm.exe on
-// Kosmodrom; RUXN_KOSM=0 keeps any program off it (checked by the caller).
+// browsers, tools) and dwm.exe. Other Windows shell/inbox UI stay on PVG by
+// default unless RUXN_KOSM=1; RUXN_KOSM=0 keeps any program off it (checked by
+// the caller), and RUXN_KOSM_DWM=0 keeps dwm.exe off it.
 bool wm_kosm_process_skipped(void)
 {
 	WCHAR path[MAX_PATH], *base;
@@ -49,9 +49,12 @@ bool wm_kosm_process_skipped(void)
 		return false;
 	base = wcsrchr(path, L'\\');
 	base = base ? base + 1 : path;
-	if (_wcsicmp(base, L"dwm.exe") == 0 && !wm_kosm_env_is("RUXN_KOSM_DWM", '1')) {
-		pvg_log("kosm: skipping dwm.exe (set RUXN_KOSM_DWM=1 to override)");
-		return true;
+	if (_wcsicmp(base, L"dwm.exe") == 0) {
+		if (wm_kosm_env_is("RUXN_KOSM_DWM", '0')) {
+			pvg_log("kosm: skipping dwm.exe (RUXN_KOSM_DWM=0)");
+			return true;
+		}
+		return false;
 	}
 	if (wm_kosm_env_is("RUXN_KOSM", '1'))
 		return false;

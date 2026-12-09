@@ -746,7 +746,10 @@ obj_handle_t wm_kosm_new_texture(struct WMTTextureInfo *info)
 			wm_kosm_free_id(tid);
 			return 0;
 		}
-		if (!send_create_texture(tid, info, reg, 0, sw, shh, 0, 0, &res_id, &levels)) {
+		(void)sw;
+		(void)shh;
+		(void)spitch;
+		if (!send_create_texture(tid, info, reg, 0, info->width, info->height, 0, 0, &res_id, &levels)) {
 			wm_kosm_defer_id_destroy(tid, wm_kosm_last_commit());
 			wm_kosm_region_free_deferred(reg, ser, wm_kosm_last_commit());
 			wm_surface_release(sh);
