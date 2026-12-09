@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const OBJECTIVE_C: [&str; 4] = ["shim/presenter.m", "shim/window.m", "shim/helpers.m", "shim/xpc.m"];
+const C_SOURCES: [&str; 2] = ["../rmframes/rmframes_sub.c", "../rmframes/rmframes_peer.c"];
+const HEADERS: [&str; 4] = [
+    "shim/screen_shim.h",
+    "../rmframes/rmframes.h",
+    "../rmframes/rmframes_sub.h",
+    "../rmframes/rmframes_peer.h",
+];
+const FRAMEWORKS: [&str; 9] = [
+    "AppKit",
+    "QuartzCore",
+    "CoreGraphics",
+    "Carbon",
+    "Metal",
+    "IOSurface",
+    "Foundation",
+    "CoreFoundation",
+    "Security",
+];
+
+fn run(command: &mut Command) {
+    let status = command.status().unwrap_or_else(|e| panic!("{command:?} failed to start: {e}"));
+    assert!(status.success(), "{command:?} failed with {status}");
+}
+
+fn compile(source: &str, arc: bool, out: &Path) -> PathBuf {
+    let stem = Path::new(source).file_stem().expect("file name").to_string_lossy().into_owned();
+    let object = out.join(format!("{stem}.o"));
+    let mut command = Command::new("xcrun");
+    command.arg("clang").args([
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        "-g",
+        "-mmacosx-version-min=27.0",
+        "-Ishim",
+        "-I../rmframes",
+    ]);
+    if arc {
+        command.arg("-fobjc-arc");
+    }
+    run(command.args(["-c", source, "-o"]).arg(&object));
+    object
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Info.plist");
+    for file in OBJECTIVE_C.iter().chain(&C_SOURCES).chain(&HEADERS) {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let mut objects: Vec<PathBuf> = OBJECTIVE_C.iter().map(|s| compile(s, true, &out)).collect();
+    objects.extend(C_SOURCES.iter().map(|s| compile(s, false, &out)));
+
+    let library = out.join("libscreen_shim.a");
+    let _ = std::fs::remove_file(&library);
+    run(Command::new("xcrun").args(["ar", "crs"]).arg(&library).args(&objects));
+
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=screen_shim");
+    for framework in FRAMEWORKS {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    println!(
+        "cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+        manifest.join("Info.plist").display()
+    );
+}

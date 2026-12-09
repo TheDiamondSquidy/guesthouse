@@ -345,8 +345,13 @@ unsafe extern "C" fn show(
     let sent = !matches!(texture, Some(None))
         && shared.export.as_ref().is_some_and(|export| {
             let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let show =
-                Show { surface, format: show_format(format), seq, told: Arc::clone(&told), texture: texture.flatten() };
+            let show = Show {
+                surface,
+                format: show_format(format),
+                seq,
+                told: Arc::clone(&told),
+                texture: texture.flatten(),
+            };
             export.send(Shown::Surface(show)).is_ok()
         });
     if !sent {

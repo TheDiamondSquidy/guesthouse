@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Guesthouse for macOS: GPUI desktop app (`app/`, crate `guesthouse-app-mac`, copied from
-# `build/Guesthouse`), plus Swift helpers (`guesthouse-agent`, `guesthouse-screen`) on the Rust
-# core (`build/GuesthouseCore.xcframework`, made by `./build-core.sh`). Generate the Xcode project
-# with `xcodegen generate`, then build with xcodebuild; README.md has the commands.
+# `build/Guesthouse`), Rust screen viewer (`screen/`, crate `guesthouse-screen-mac`), and the Swift
+# agent (`guesthouse-agent`) on the Rust core (`build/GuesthouseCore.xcframework`, made by
+# `./build-core.sh`). Generate the Xcode project with `xcodegen generate`, then build with xcodebuild;
+# README.md has the commands.
 name: Guesthouse
 options:
   bundleIdPrefix: com.ruxn.guesthouse
@@ -37,8 +38,6 @@ targets:
         embed: true
         copy:
           destination: executables
-      - target: guesthouse-screen
-        embed: false
     postBuildScripts:
       - name: Install Rust Guesthouse binary
         script: |
@@ -60,10 +59,10 @@ targets:
       - name: Copy guesthouse-screen helper
         script: |
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-          cp "$BUILT_PRODUCTS_DIR/guesthouse-screen" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-screen"
+          cp "$SRCROOT/build/guesthouse-screen" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-screen"
           chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-screen"
         inputFiles:
-          - $(BUILT_PRODUCTS_DIR)/guesthouse-screen
+          - $(SRCROOT)/build/guesthouse-screen
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-screen
       - name: Copy guesthouse-share helper
@@ -151,58 +150,13 @@ targets:
         ENABLE_APP_SANDBOX: NO
         CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
         SKIP_INSTALL: YES
-  # Standalone guest screen viewer: zero-copy Metal + IOSurface presentation, QMP input,
-  # clipboard and file drop in its own process. Bundled in Contents/Helpers/guesthouse-screen.
-  guesthouse-screen:
-    type: tool
-    platform: macOS
-    sources:
-      - path: Screen
-        excludes:
-          - Screen-Bridging.h
-      - Shared
-      - path: build/wording.json
-        buildPhase: resources
-      - path: rmframes/rmframes_sub.c
-        group: rmframes
-      - path: rmframes/rmframes_peer.c
-        group: rmframes
-    dependencies:
-      - framework: build/GuesthouseCore.xcframework
-        embed: false
-    settings:
-      base:
-        PRODUCT_NAME: guesthouse-screen
-        PRODUCT_BUNDLE_IDENTIFIER: com.ruxn.guesthouse.screen
-        GENERATE_INFOPLIST_FILE: YES
-        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
-        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
-        ENABLE_HARDENED_RUNTIME: YES
-        ENABLE_APP_SANDBOX: NO
-        CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
-        SWIFT_OBJC_BRIDGING_HEADER: Screen/Screen-Bridging.h
-        HEADER_SEARCH_PATHS: $(SRCROOT)/rmframes
-        SKIP_INSTALL: YES
-  # Tests of the plain-words logic, which is compiled in directly so no app has to be started
-  # to run them: `xcodebuild -scheme GuesthouseTests test`.
+  # Tests of code-signing requirement logic, which runs without starting the app:
+  # `xcodebuild -scheme GuesthouseTests test`.
   GuesthouseTests:
     type: bundle.unit-test
     platform: macOS
     sources:
       - Tests
-      - Screen/MachineStatus.swift
-      - Screen/MachineFormat.swift
-      - Screen/ShareStatus.swift
-      - Screen/ScreenStatus.swift
-      - Screen/GraphicsCounts.swift
-      - Screen/ScreenCursor.swift
-      - Screen/ScreenSizing.swift
-      - Screen/Phase4Text.swift
-      - Screen/PresenterPace.swift
-      - Screen/FramePipeline.swift
-      - Screen/MetalScreenPresenter.swift
-      - Screen/ReleaseChord.swift
-      - Screen/Wording.swift
       - Shared/CodeRequirement.swift
     settings:
       base:

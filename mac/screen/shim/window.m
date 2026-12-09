@@ -1,0 +1,516 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#import "screen_shim.h"
+
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+
+@interface GHMetalPresenter : NSObject
+@property (nonatomic, strong) CAMetalLayer *metalLayer;
+@property (nonatomic, strong) CALayer *pictureLayer;
+@property (nonatomic, strong) id<MTLSharedEvent> sharedEvent;
+- (nullable instancetype)initWithParentLayer:(nullable CALayer *)parentLayer;
+- (GHPixelFormat)updateSlotsGeneration:(uint32_t)gen width:(uint32_t)w height:(uint32_t)h count:(uint32_t)cnt surfaces:(IOSurfaceRef const *)surfaces;
+- (void)clearSlots;
+- (BOOL)presentLayerSurface:(nullable IOSurfaceRef)surface format:(GHPixelFormat)fmt;
+- (BOOL)presentMetalSlot:(uint32_t)slot
+              generation:(uint32_t)gen
+               waitValue:(uint64_t)waitValue
+                hostTime:(uint64_t)hostTime
+             onCompleted:(void (*)(void *, uint32_t, uint32_t))onCompleted
+             onPresented:(void (*)(void *, uint64_t, double))onPresented
+                   cbCtx:(void *)cbCtx;
+- (void)clear;
+@end
+
+@interface GHAppDelegate : NSObject <NSApplicationDelegate>
+@property (nonatomic, assign) double quitAfterSecs;
+@property (nonatomic, assign) void (*onReady)(void *);
+@property (nonatomic, assign) void *readyCtx;
+@property (nonatomic, assign) void (*onWillTerminate)(void *);
+@property (nonatomic, assign) void *termCtx;
+@end
+
+static GHAppDelegate *gAppDelegate = nil;
+
+@implementation GHAppDelegate
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    (void)notification;
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+
+    NSMenu *mainMenu = [[NSMenu alloc] init];
+    NSMenuItem *appItem = [[NSMenuItem alloc] init];
+    NSMenu *appMenu = [[NSMenu alloc] init];
+    [appMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"Quit Guesthouse Screen" action:@selector(terminate:) keyEquivalent:@"q"];
+    appItem.submenu = appMenu;
+    [mainMenu addItem:appItem];
+    NSApp.mainMenu = mainMenu;
+
+    if (self.onReady) self.onReady(self.readyCtx);
+
+    if (self.quitAfterSecs > 0.0) {
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(self.quitAfterSecs * NSEC_PER_SEC)),
+            dispatch_get_main_queue(),
+            ^{ [NSApp terminate:nil]; }
+        );
+    }
+    [NSApp activate];
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+    (void)sender;
+    return YES;
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    if (self.onWillTerminate) self.onWillTerminate(self.termCtx);
+}
+@end
+
+static NSCursor *make_hidden_cursor(void) {
+    NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
+    return [[NSCursor alloc] initWithImage:img hotSpot:NSZeroPoint];
+}
+
+static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color) {
+    NSTextField *tf = [NSTextField labelWithString:@""];
+    tf.font = [NSFont systemFontOfSize:size weight:weight];
+    tf.textColor = color;
+    tf.lineBreakMode = NSLineBreakByWordWrapping;
+    tf.maximumNumberOfLines = 0;
+    tf.translatesAutoresizingMaskIntoConstraints = NO;
+    return tf;
+}
+
+@interface GHScreenView : NSView <NSToolbarDelegate>
+@property (nonatomic, assign) GHScreenCallbacks cb;
+@property (nonatomic, strong) GHMetalPresenter *presenter;
+@property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, strong) NSMutableArray<id> *windowObservers;
+@property (nonatomic, strong) id motionMonitor;
+@property (nonatomic, assign) BOOL captured;
+@property (nonatomic, assign) BOOL pointerTaken;
+@property (nonatomic, assign) int cursorAppearance;
+@property (nonatomic, strong) NSCursor *cachedGuestCursor;
+@property (nonatomic, strong) NSCursor *hiddenCursor;
+@property (nonatomic, assign) uint32_t cursorKeyW, cursorKeyH, cursorKeyHx, cursorKeyHy;
+@property (nonatomic, assign) double cursorKeyScale;
+@property (nonatomic, strong) NSData *cursorKeyData;
+
+@property (nonatomic, strong) NSView *emptyOverlay;
+@property (nonatomic, strong) NSTextField *emptyLabel;
+@property (nonatomic, strong) NSButton *emptyActionBtn;
+@property (nonatomic, assign) int emptyActionKind;
+
+@property (nonatomic, strong) NSView *statsPill;
+@property (nonatomic, strong) NSTextField *statsLabel;
+@property (nonatomic, strong) NSView *notePill;
+@property (nonatomic, strong) NSTextField *noteLabel;
+@property (nonatomic, strong) NSView *viewerPill;
+@property (nonatomic, strong) NSTextField *viewerLabel;
+
+@property (nonatomic, strong) NSView *badgePill;
+@property (nonatomic, strong) NSTextField *badgeLabel;
+@property (nonatomic, strong) NSPopUpButton *sendKeysBtn;
+@property (nonatomic, strong) NSButton *pointerBtn;
+@property (nonatomic, strong) NSButton *fullscreenBtn;
+@property (nonatomic, strong) NSButton *shutdownBtn;
+@property (nonatomic, weak) NSWindow *ownerWindow;
+@end
+
+@implementation GHScreenView
+
+- (instancetype)initWithCallbacks:(GHScreenCallbacks)cb {
+    self = [super initWithFrame:NSMakeRect(0, 0, 1280, 760)];
+    if (!self) return nil;
+    _cb = cb;
+    _windowObservers = [[NSMutableArray alloc] init];
+    _hiddenCursor = make_hidden_cursor();
+
+    CALayer *root = [CALayer layer];
+    CGColorRef black = CGColorCreateSRGB(0, 0, 0, 1);
+    root.backgroundColor = black;
+    if (black) CGColorRelease(black);
+    root.opaque = YES;
+    self.layer = root;
+    self.wantsLayer = YES;
+    self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+
+    _presenter = [[GHMetalPresenter alloc] initWithParentLayer:root];
+    [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    [self buildOverlays];
+    [self buildToolbarControls];
+    return self;
+}
+
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return _captured; }
+
+- (void)buildOverlays {
+    _emptyOverlay = [[NSView alloc] initWithFrame:NSZeroRect];
+    _emptyOverlay.translatesAutoresizingMaskIntoConstraints = NO;
+    _emptyLabel = make_label(18, NSFontWeightRegular, [NSColor colorWithWhite:1.0 alpha:0.65]);
+    _emptyLabel.alignment = NSTextAlignmentCenter;
+    _emptyActionBtn = [NSButton buttonWithTitle:@"Start" target:self action:@selector(onEmptyAction:)];
+    _emptyActionBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    _emptyActionBtn.hidden = YES;
+    [_emptyOverlay addSubview:_emptyLabel];
+    [_emptyOverlay addSubview:_emptyActionBtn];
+    [self addSubview:_emptyOverlay];
+
+    _statsPill = [self makePillWithBackground:[NSColor colorWithWhite:0 alpha:0.72] radius:8];
+    _statsLabel = make_label(11, NSFontWeightRegular, NSColor.whiteColor);
+    _statsLabel.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+    [self embedLabel:_statsLabel inPill:_statsPill padX:10 padY:8];
+    _statsPill.hidden = YES;
+    [self addSubview:_statsPill];
+
+    _notePill = [self makePillWithBackground:[NSColor colorWithWhite:0 alpha:0.82] radius:15];
+    _noteLabel = make_label(13, NSFontWeightSemibold, NSColor.whiteColor);
+    [self embedLabel:_noteLabel inPill:_notePill padX:14 padY:6];
+    _notePill.hidden = YES;
+    [self addSubview:_notePill];
+
+    _viewerPill = [self makePillWithBackground:[NSColor colorWithWhite:0 alpha:0.82] radius:12];
+    _viewerLabel = make_label(11, NSFontWeightRegular, NSColor.whiteColor);
+    [self embedLabel:_viewerLabel inPill:_viewerPill padX:10 padY:4];
+    _viewerPill.hidden = YES;
+    [self addSubview:_viewerPill];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_emptyOverlay.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+        [_emptyOverlay.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_emptyOverlay.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-48],
+        [_emptyLabel.topAnchor constraintEqualToAnchor:_emptyOverlay.topAnchor],
+        [_emptyLabel.leadingAnchor constraintEqualToAnchor:_emptyOverlay.leadingAnchor],
+        [_emptyLabel.trailingAnchor constraintEqualToAnchor:_emptyOverlay.trailingAnchor],
+        [_emptyActionBtn.topAnchor constraintEqualToAnchor:_emptyLabel.bottomAnchor constant:14],
+        [_emptyActionBtn.centerXAnchor constraintEqualToAnchor:_emptyOverlay.centerXAnchor],
+        [_emptyActionBtn.bottomAnchor constraintEqualToAnchor:_emptyOverlay.bottomAnchor],
+
+        [_statsPill.topAnchor constraintEqualToAnchor:self.topAnchor constant:14],
+        [_statsPill.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:14],
+
+        [_notePill.topAnchor constraintEqualToAnchor:self.topAnchor constant:14],
+        [_notePill.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+
+        [_viewerPill.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-12],
+        [_viewerPill.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-12],
+    ]];
+}
+
+- (NSView *)makePillWithBackground:(NSColor *)bg radius:(CGFloat)radius {
+    NSView *v = [[NSView alloc] initWithFrame:NSZeroRect];
+    v.translatesAutoresizingMaskIntoConstraints = NO;
+    v.wantsLayer = YES;
+    v.layer.backgroundColor = bg.CGColor;
+    v.layer.cornerRadius = radius;
+    return v;
+}
+
+- (void)embedLabel:(NSTextField *)tf inPill:(NSView *)pill padX:(CGFloat)px padY:(CGFloat)py {
+    [pill addSubview:tf];
+    [NSLayoutConstraint activateConstraints:@[
+        [tf.topAnchor constraintEqualToAnchor:pill.topAnchor constant:py],
+        [tf.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-py],
+        [tf.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:px],
+        [tf.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-px],
+    ]];
+}
+
+- (void)buildToolbarControls {
+    _badgePill = [self makePillWithBackground:NSColor.controlAccentColor radius:10];
+    _badgeLabel = make_label(11, NSFontWeightSemibold, NSColor.whiteColor);
+    [self embedLabel:_badgeLabel inPill:_badgePill padX:10 padY:3];
+    _badgePill.hidden = YES;
+
+    _sendKeysBtn = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:YES];
+    _sendKeysBtn.bezelStyle = NSBezelStyleToolbar;
+    [_sendKeysBtn addItemWithTitle:@"Send Keys"];
+    _sendKeysBtn.target = self;
+    _sendKeysBtn.action = @selector(onSendKeys:);
+    _sendKeysBtn.enabled = NO;
+
+    _pointerBtn = [NSButton buttonWithTitle:@"Take the Pointer" target:self action:@selector(onTogglePointer:)];
+    _pointerBtn.bezelStyle = NSBezelStyleToolbar;
+    _pointerBtn.enabled = NO;
+
+    _fullscreenBtn = [NSButton buttonWithTitle:@"Full Screen" target:self action:@selector(onToggleFullscreen:)];
+    _fullscreenBtn.bezelStyle = NSBezelStyleToolbar;
+
+    _shutdownBtn = [NSButton buttonWithTitle:@"Shut Down" target:self action:@selector(onShutDown:)];
+    _shutdownBtn.bezelStyle = NSBezelStyleToolbar;
+    _shutdownBtn.image = [NSImage imageWithSystemSymbolName:@"power" accessibilityDescription:@"Shut Down"];
+    _shutdownBtn.imagePosition = NSImageLeft;
+    _shutdownBtn.enabled = NO;
+}
+
+- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
+    (void)toolbar;
+    return @[ @"badge", NSToolbarFlexibleSpaceItemIdentifier, @"sendKeys", @"pointer", @"fullscreen", @"shutdown" ];
+}
+
+- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
+    return [self toolbarDefaultItemIdentifiers:toolbar];
+}
+
+- (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)ident willBeInsertedIntoToolbar:(BOOL)flag {
+    (void)toolbar; (void)flag;
+    NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:ident];
+    if ([ident isEqualToString:@"badge"]) item.view = _badgePill;
+    else if ([ident isEqualToString:@"sendKeys"]) { item.view = _sendKeysBtn; item.label = @"Send Keys"; }
+    else if ([ident isEqualToString:@"pointer"]) { item.view = _pointerBtn; item.label = @"Pointer"; }
+    else if ([ident isEqualToString:@"fullscreen"]) { item.view = _fullscreenBtn; item.label = @"Full Screen"; }
+    else if ([ident isEqualToString:@"shutdown"]) { item.view = _shutdownBtn; item.label = @"Shut Down"; }
+    return item;
+}
+
+- (void)onEmptyAction:(id)sender {
+    (void)sender;
+    if (_emptyActionKind == 1 && _cb.on_start_machine) _cb.on_start_machine(_cb.ctx);
+    else if (_emptyActionKind == 2 && _cb.on_report_problem) _cb.on_report_problem(_cb.ctx);
+}
+
+- (void)onSendKeys:(NSPopUpButton *)sender {
+    NSInteger idx = sender.indexOfSelectedItem;
+    if (idx >= 1 && _cb.on_send_keys_index) {
+        _cb.on_send_keys_index(_cb.ctx, (int)(idx - 1));
+    }
+    [sender selectItemAtIndex:0];
+}
+
+- (void)onTogglePointer:(id)sender {
+    (void)sender;
+    if (_cb.on_toggle_pointer) _cb.on_toggle_pointer(_cb.ctx);
+}
+
+- (void)onToggleFullscreen:(id)sender {
+    (void)sender;
+    [self.window toggleFullScreen:nil];
+}
+
+- (void)onShutDown:(id)sender {
+    (void)sender;
+    if (_cb.on_shut_down) _cb.on_shut_down(_cb.ctx);
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [_displayLink invalidate];
+    _displayLink = nil;
+    for (id obs in _windowObservers) {
+        [NSNotificationCenter.defaultCenter removeObserver:obs];
+    }
+    [_windowObservers removeAllObjects];
+
+    NSWindow *win = self.window;
+    if (!win) {
+        if (_cb.on_live_resize) _cb.on_live_resize(_cb.ctx, false);
+        if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, false);
+        return;
+    }
+
+    CADisplayLink *link = [self displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+    [self refreshDisplayLinkRate:link forWindow:win];
+    link.paused = YES;
+    [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    _displayLink = link;
+
+    __weak GHScreenView *weakSelf = self;
+    void (^watch)(NSNotificationName, void (^)(GHScreenView *)) = ^(NSNotificationName name, void (^block)(GHScreenView *)) {
+        id token = [NSNotificationCenter.defaultCenter addObserverForName:name object:win queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            (void)n;
+            GHScreenView *strong = weakSelf;
+            if (strong) block(strong);
+        }];
+        [_windowObservers addObject:token];
+    };
+
+    watch(NSWindowDidBecomeKeyNotification, ^(GHScreenView *v) {
+        if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, true);
+    });
+    watch(NSWindowDidResignKeyNotification, ^(GHScreenView *v) {
+        if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, false);
+        if (v.cb.on_release_keyboard) v.cb.on_release_keyboard(v.cb.ctx, false);
+    });
+    watch(NSWindowWillStartLiveResizeNotification, ^(GHScreenView *v) {
+        if (v.cb.on_live_resize) v.cb.on_live_resize(v.cb.ctx, true);
+    });
+    watch(NSWindowDidEndLiveResizeNotification, ^(GHScreenView *v) {
+        if (v.cb.on_live_resize) v.cb.on_live_resize(v.cb.ctx, false);
+        [v emitSizeSettled];
+    });
+    watch(NSWindowDidChangeScreenNotification, ^(GHScreenView *v) {
+        if (v.displayLink && v.window) [v refreshDisplayLinkRate:v.displayLink forWindow:v.window];
+        [v emitSizeSettled];
+    });
+    watch(NSWindowDidEnterFullScreenNotification, ^(GHScreenView *v) { [v emitSizeSettled]; });
+    watch(NSWindowDidExitFullScreenNotification, ^(GHScreenView *v) { [v emitSizeSettled]; });
+
+    [self viewDidChangeBackingProperties];
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf emitSizeSettled]; });
+}
+
+- (void)refreshDisplayLinkRate:(CADisplayLink *)link forWindow:(NSWindow *)win {
+    NSInteger hz = win.screen ? win.screen.maximumFramesPerSecond : (NSScreen.mainScreen ? NSScreen.mainScreen.maximumFramesPerSecond : 60);
+    if (hz <= 0) hz = 60;
+    if (hz > 240) hz = 240;
+    link.preferredFrameRateRange = CAFrameRateRangeMake((float)hz, (float)hz, (float)hz);
+}
+
+- (void)onDisplayLink:(CADisplayLink *)link {
+    if (_cb.on_release_leaving) _cb.on_release_leaving(_cb.ctx);
+    link.paused = YES;
+}
+
+- (void)emitSizeSettled {
+    NSSize b = self.bounds.size;
+    if (b.width <= 0 || b.height <= 0) return;
+    NSScreen *scr = self.window.screen ?: NSScreen.mainScreen;
+    NSInteger hz = scr ? scr.maximumFramesPerSecond : 60;
+    CGFloat scale = self.window ? self.window.backingScaleFactor : 2.0;
+    if (_cb.on_size_settled) _cb.on_size_settled(_cb.ctx, b.width, b.height, (int)hz, scale);
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    [self updateLayerGeometry];
+}
+
+- (void)layout {
+    [super layout];
+    [self updateLayerGeometry];
+}
+
+- (void)updateLayerGeometry {
+    CGFloat scale = self.window ? self.window.backingScaleFactor : 2.0;
+    NSSize b = self.bounds.size;
+    CGFloat dw = MAX(1.0, round(b.width * scale));
+    CGFloat dh = MAX(1.0, round(b.height * scale));
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.contentsScale = scale;
+    _presenter.pictureLayer.frame = self.bounds;
+    _presenter.pictureLayer.contentsScale = scale;
+    if (_presenter.metalLayer) {
+        _presenter.metalLayer.frame = self.bounds;
+        _presenter.metalLayer.contentsScale = scale;
+        _presenter.metalLayer.drawableSize = CGSizeMake(dw, dh);
+    }
+    [CATransaction commit];
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *ta in self.trackingAreas) [self removeTrackingArea:ta];
+    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect;
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:self userInfo:nil]];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, true, p.x, p.y);
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, false, p.x, p.y);
+}
+
+- (void)cursorUpdate:(NSEvent *)event {
+    (void)event;
+    if (_cursorAppearance == GH_CURSOR_HIDDEN) [_hiddenCursor set];
+    else if (_cursorAppearance == GH_CURSOR_GUEST_HARDWARE && _cachedGuestCursor) [_cachedGuestCursor set];
+    else [[NSCursor arrowCursor] set];
+}
+
+- (void)emitMove:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (_cb.on_mouse_move) _cb.on_mouse_move(_cb.ctx, p.x, p.y, self.bounds.size.width, self.bounds.size.height);
+}
+
+- (void)mouseMoved:(NSEvent *)event { [self emitMove:event]; }
+- (void)mouseDragged:(NSEvent *)event { [self emitMove:event]; }
+- (void)rightMouseDragged:(NSEvent *)event { [self emitMove:event]; }
+- (void)otherMouseDragged:(NSEvent *)event { [self emitMove:event]; }
+
+- (void)mouseDown:(NSEvent *)event {
+    [self emitMove:event];
+    if (!_captured) {
+        if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
+        return;
+    }
+    if (_cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, true);
+}
+- (void)mouseUp:(NSEvent *)event { [self emitMove:event]; if (_captured && _cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, false); }
+- (void)rightMouseDown:(NSEvent *)event { [self emitMove:event]; if (_captured && _cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, true); }
+- (void)rightMouseUp:(NSEvent *)event { [self emitMove:event]; if (_captured && _cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, false); }
+- (void)otherMouseDown:(NSEvent *)event { [self emitMove:event]; if (_captured && _cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, true); }
+- (void)otherMouseUp:(NSEvent *)event { [self emitMove:event]; if (_captured && _cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, false); }
+
+- (void)scrollWheel:(NSEvent *)event {
+    if (!_captured) { [super scrollWheel:event]; return; }
+    uint32_t gesture = 0;
+    if ((event.phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) != 0) gesture = 1;
+    else if (((event.phase | event.momentumPhase) & (NSEventPhaseEnded | NSEventPhaseCancelled)) != 0) gesture = 2;
+    if (_cb.on_scroll) _cb.on_scroll(_cb.ctx, event.scrollingDeltaX, event.scrollingDeltaY, event.hasPreciseScrollingDeltas, gesture);
+}
+
+- (void)keyDown:(NSEvent *)event {
+    if (!_captured) { [super keyDown:event]; return; }
+    if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat);
+}
+- (void)keyUp:(NSEvent *)event {
+    if (!_captured) { [super keyUp:event]; return; }
+    if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, false, false);
+}
+- (void)flagsChanged:(NSEvent *)event {
+    if (!_captured) { [super flagsChanged:event]; return; }
+    if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, event.keyCode, (uint64_t)event.modifierFlags);
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (_captured && self.window.firstResponder == self && event.type == NSEventTypeKeyDown && _cb.on_key_equivalent) {
+        NSString *lower = [event.charactersIgnoringModifiers lowercaseString];
+        if (_cb.on_key_equivalent(_cb.ctx, event.keyCode, (uint64_t)event.modifierFlags, lower.UTF8String)) {
+            return YES;
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
+- (BOOL)resignFirstResponder {
+    if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, true);
+    return YES;
+}
+
+- (NSArray<NSURL *> *)droppedURLs:(id<NSDraggingInfo>)sender {
+    NSArray *urls = [sender.draggingPasteboard readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    NSMutableArray<NSURL *> *out = [[NSMutableArray alloc] init];
+    for (NSURL *u in urls) if (u.isFileURL) [out addObject:u];
+    return out;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    return ([self droppedURLs:sender].count > 0 && _cb.on_drop_files) ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    NSArray<NSURL *> *urls = [self droppedURLs:sender];
+    if (urls.count == 0 || !_cb.on_drop_files) return NO;
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
+    for (NSURL *u in urls) [paths addObject:u.path];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:paths options:0 error:nil];
+    if (!json) return NO;
+    NSString *s = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    _cb.on_drop_files(_cb.ctx, s.UTF8String);
+    return YES;
+}
+@end
+
+struct GHScreenUI {
+    GHScreenView *view;
+    NSWindow *window;
+    GHMetalPresenter *presenter;
+};

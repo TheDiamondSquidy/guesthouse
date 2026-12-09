@@ -12,5 +12,5 @@ xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc \
     -framework CoreVideo -framework VideoToolbox \
     -o "$out/guesthouse-vdec"
 
-codesign --force --sign - "$out/guesthouse-vdec"
+codesign --force --options runtime --sign - "$out/guesthouse-vdec"
 echo "built $out/guesthouse-vdec"
