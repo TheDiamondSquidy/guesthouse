@@ -49,7 +49,7 @@ fn guarded() -> Launch {
 }
 
 /// The clipboard and guest-agent ports, which a Windows or Linux machine gets after everything run.sh has.
-const CLIPBOARD_PORT_ARGS: [&str; 10] = [
+const CLIPBOARD_PORT_ARGS: [&str; 14] = [
     "-device",
     "virtio-serial-pci,id=ports",
     "-chardev",
@@ -60,6 +60,10 @@ const CLIPBOARD_PORT_ARGS: [&str; 10] = [
     "socket,id=guestagent,path=/s/Run/win/agent.sock,server=on,wait=off",
     "-device",
     "virtserialport,chardev=guestagent,name=com.ruxn.guesthouse.agent",
+    "-chardev",
+    "socket,id=vdec,path=/s/Run/win/vdec.sock,server=on,wait=off",
+    "-device",
+    "virtserialport,chardev=vdec,name=com.ruxn.guesthouse.vdec",
 ];
 
 fn with_clipboard_port<T: ToString>(run_sh: &[T]) -> Vec<String> {
@@ -217,6 +221,7 @@ fn a_linux_machine_gets_a_network_its_scale_and_sound_and_nothing_else_changes()
         want[rtc + 1] = "base=utc".into();
         let scale = ["-fw_cfg", "name=opt/com.ruxn.guesthouse/scale,string=1"];
         want.splice(rtc + 2..rtc + 2, scale.map(String::from));
+        want.truncate(want.len() - 4);
         for (index, (got, want)) in got.iter().zip(&want).enumerate() {
             assert_eq!(got, want, "argument {index}");
         }
@@ -237,6 +242,11 @@ fn a_windows_machine_gets_the_clipboard_port_last_and_other_kinds_none() {
         let other = Launch { kind: "other".into(), ..windows.clone() };
         assert!(
             !qemu_args(&other).iter().any(|arg| arg.contains("virtio-serial") || arg.contains("clipboard"))
+        );
+        let linux = Launch { kind: LINUX.into(), ..windows.clone() };
+        assert!(
+            !qemu_args(&linux).iter().any(|arg| arg.contains("com.ruxn.guesthouse.vdec")),
+            "Linux guests do not get the Windows vdec port"
         );
     }
     let long_socket = PathBuf::from("/x".repeat(60));

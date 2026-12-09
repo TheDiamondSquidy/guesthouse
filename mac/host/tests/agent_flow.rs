@@ -142,7 +142,7 @@ fn start_run_and_shut_down() {
     assert!(args.contains(&format!("unix:{},server,nowait", run.join("qmp.sock").display())));
     assert!(args.contains(&format!("unix:{},server,nowait", run.join("input.sock").display())));
     assert!(args.iter().any(|arg| arg.contains(r#""frame-export":"guesthouse.win""#)));
-    // A Windows machine gets the clipboard and guest-agent ports in the run folder, last on the line.
+    // A Windows machine gets the clipboard, guest-agent, and vdec ports in the run folder, last on the line.
     let clipboard =
         format!("socket,id=clipboard,path={},server=on,wait=off", run.join("clip.sock").display());
     assert!(args.contains(&clipboard));
@@ -150,7 +150,11 @@ fn start_run_and_shut_down() {
     let agent_chardev =
         format!("socket,id=guestagent,path={},server=on,wait=off", run.join("agent.sock").display());
     assert!(args.contains(&agent_chardev));
-    assert!(args.last().unwrap().starts_with("virtserialport,chardev=guestagent,"));
+    assert!(args.iter().any(|a| a.starts_with("virtserialport,chardev=guestagent,")));
+    let vdec_chardev =
+        format!("socket,id=vdec,path={},server=on,wait=off", run.join("vdec.sock").display());
+    assert!(args.contains(&vdec_chardev));
+    assert!(args.last().unwrap().starts_with("virtserialport,chardev=vdec,"));
     assert!(run.join("machine.pid").exists());
 
     assert!(op(&agent, "shutdown", "win").ok);
