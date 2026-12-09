@@ -312,6 +312,16 @@ unsafe extern "C" fn retain_surface(user: *mut c_void, mapping_id: u32) -> *mut 
     }
 }
 
+/// Maps Kosmodrom's `MTLPixelFormat` (`115` = `RGBA16Float`) to the `rmframes` slot format.
+fn show_format(mtl_format: u32) -> u32 {
+    const MTL_PIXEL_FORMAT_RGBA16_FLOAT: u32 = 115;
+    if mtl_format == MTL_PIXEL_FORMAT_RGBA16_FLOAT {
+        crate::export::FORMAT_RGHA
+    } else {
+        crate::export::FORMAT_BGRA
+    }
+}
+
 /// `kosm_host_show_fn`: the guest's kernel says the display shows this surface from now on. The
 /// words are the guest's; the export's thread checks them against the mapper before it reads
 /// anything, and answers through the gate. With no export thread left the answer is "not shown".
@@ -321,7 +331,7 @@ unsafe extern "C" fn show(
     width: u32,
     height: u32,
     pitch: u32,
-    _format: u32,
+    format: u32,
     seq: u64,
 ) {
     // SAFETY: as in `map`.
@@ -335,7 +345,13 @@ unsafe extern "C" fn show(
     let sent = !matches!(texture, Some(None))
         && shared.export.as_ref().is_some_and(|export| {
             let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let show = Show { surface, seq, told: Arc::clone(&told), texture: texture.flatten() };
+            let show = Show {
+                surface,
+                format: show_format(format),
+                seq,
+                told: Arc::clone(&told),
+                texture: texture.flatten(),
+            };
             export.send(Shown::Surface(show)).is_ok()
         });
     if !sent {
@@ -605,6 +621,13 @@ mod tests {
     fn a_dylib_that_does_not_load_is_not_offered() {
         let why = check(std::ffi::OsStr::new("/nowhere/libkosm_host.dylib")).unwrap_err();
         assert!(why.starts_with("dlopen /nowhere/libkosm_host.dylib"), "{why}");
+    }
+
+    #[test]
+    fn k_show_maps_rgba16f_to_rgha_and_others_to_bgra() {
+        assert_eq!(show_format(115), u32::from_be_bytes(*b"RGhA"));
+        assert_eq!(show_format(80), u32::from_be_bytes(*b"BGRA"));
+        assert_eq!(show_format(0), u32::from_be_bytes(*b"BGRA"));
     }
 
     #[test]

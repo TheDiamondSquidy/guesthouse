@@ -100,7 +100,8 @@ static BOOL fits_surface(const UMD_RESOURCE *r, const D3D11DDIARG_CREATERESOURCE
 	return r->type == D3D10DDIRESOURCE_TEXTURE2D && r->mip_levels == 1 && r->array_size == 1 &&
 	       args->SampleDesc.Count <= 1 &&
 	       (r->format == DXGI_FORMAT_B8G8R8A8_UNORM || r->format == DXGI_FORMAT_B8G8R8X8_UNORM ||
-		r->format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || r->format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+		r->format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || r->format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+		r->format == DXGI_FORMAT_B8G8R8A8_TYPELESS || r->format == DXGI_FORMAT_B8G8R8X8_TYPELESS ||
 		r->format == DXGI_FORMAT_R16G16B16A16_FLOAT || r->format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
 		r->format == DXGI_FORMAT_A8_UNORM || r->format == DXGI_FORMAT_R8_UNORM ||
 		// RGBA8 / R10G10B10A2 share 4 bytes/pixel read identically by

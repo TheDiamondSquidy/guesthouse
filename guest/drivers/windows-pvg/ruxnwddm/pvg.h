@@ -225,6 +225,7 @@ struct pvg_surface {
 	volatile LONG objects;	// kind 11 objects, of any task, that name it
 	// The device may still read it: its memory is never given back.
 	BOOLEAN kept;
+	BOOLEAN kosm_shown;	// shown through Kosmodrom: unshow before unmap
 };
 
 // Who owns the screen, and how.
@@ -253,6 +254,8 @@ struct pvg_display {
 	ULONG sequence;
 	ULONG first_mode;
 	ULONG shown_id;
+	ULONG shown_width;
+	ULONG shown_height;
 
 	// The early framebuffer's bank as read before turning it off, put back
 	// as it was when the screen is given back.
@@ -465,5 +468,14 @@ NTSTATUS kosm_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, void *data, UINT
 void kosm_device_close(RUXNWDDM_DEVICE *dev);
 BOOLEAN kosm_calibrate_clock(RUXNWDDM_ADAPTER *a, UINT64 *gpu_clock,
 			     UINT64 *cpu_clock, UINT64 *gpu_freq);
+
+// pvg_kosm_display.c
+BOOLEAN kosm_display_all(RUXNWDDM_ADAPTER *a);
+void kosm_display_take(RUXNWDDM_ADAPTER *a);
+void kosm_display_release(RUXNWDDM_ADAPTER *a);
+BOOLEAN kosm_display_show(RUXNWDDM_ADAPTER *a, struct pvg_surface *surface);
+void kosm_display_flush_cursor(RUXNWDDM_ADAPTER *a, RUXNWDDM_PVG *pvg);
+void kosm_display_unshow(RUXNWDDM_ADAPTER *a, const struct pvg_surface *surface);
+void kosm_display_poll_modes(RUXNWDDM_ADAPTER *a);
 
 #endif

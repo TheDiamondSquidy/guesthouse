@@ -34,6 +34,7 @@ mod share;
 mod shared_folder;
 mod start_over;
 mod tpm;
+mod vdec;
 
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
 pub const PID_FILE: &str = "machine.pid";
@@ -91,6 +92,8 @@ pub struct Config {
     pub pvg_host: Option<PathBuf>,
     /// The WebDAV shared-folder helper when a request names none (`GUESTHOUSE_SHARE`).
     pub share: Option<PathBuf>,
+    /// The VideoToolbox decode helper for Windows machines (`GUESTHOUSE_VDEC`).
+    pub vdec: Option<PathBuf>,
     /// What installing a guest needs beyond the above.
     pub install: InstallConfig,
     /// The agent's code carries a Developer ID signature: it runs the programs of its own bundle
@@ -129,6 +132,7 @@ impl Config {
             },
             pvg_host: programs.pvg_host,
             share: programs.share,
+            vdec: programs.vdec,
             signed,
             shutdown_timeout: millis("GUESTHOUSE_SHUTDOWN_TIMEOUT_MS", 60_000),
             second_press_after: SECOND_PRESS_AFTER,
@@ -147,6 +151,8 @@ struct Slot {
     pid: Option<Pid>,
     /// The graphics process of a guarded machine.
     host: Option<Pid>,
+    /// The VideoToolbox decode helper of a Windows machine.
+    vdec: Option<Pid>,
     /// When a graphics process was started in the place of one that ended (`guard`).
     host_restarts: Vec<Instant>,
     /// The machine's screen sharing, when there is any.
@@ -668,6 +674,9 @@ impl Agent {
             &run_dir.join(PID_FILE),
             &run_dir.join(crate::security::TPM_PID_FILE),
             &run_dir.join(crate::security::TPM_SOCKET),
+            &run_dir.join(vdec::VDEC_SOCKET_FILE),
+            &run_dir.join(vdec::VDEC_PID_FILE),
+            &run_dir.join(vdec::VDEC_LOG_FILE),
         ] {
             let _ = fs::remove_file(stale);
         }
@@ -676,7 +685,9 @@ impl Agent {
             return self
                 .start_tpm(&launch)
                 .and_then(|()| {
-                    self.spawn_qemu(id, run, &launch, &qemu).inspect_err(|_| self.stop_tpm(&run_dir))
+                    self.spawn_qemu(id, run, &launch, &qemu)
+                        .inspect(|()| self.start_vdec(id, &launch))
+                        .inspect_err(|_| self.stop_tpm(&run_dir))
                 })
                 .inspect_err(|_| {
                     crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, &run_dir, false);
@@ -689,9 +700,12 @@ impl Agent {
                 agent
                     .start_tpm(&launch)
                     .and_then(|()| {
-                        agent.spawn_qemu(&id, run, &launch, &qemu).inspect_err(|_| {
-                            agent.stop_tpm(&launch.run_dir);
-                        })
+                        agent
+                            .spawn_qemu(&id, run, &launch, &qemu)
+                            .inspect(|()| agent.start_vdec(&id, &launch))
+                            .inspect_err(|_| {
+                                agent.stop_tpm(&launch.run_dir);
+                            })
                     })
                     .inspect_err(|_| agent.stop_host(&id))
             });
@@ -752,6 +766,7 @@ impl Agent {
             Err(error) => Event::Exited { clean: false, reason: format!("cannot wait for QEMU: {error}") },
         };
         self.share_stop(id);
+        self.stop_vdec(id, run_dir);
         self.stop_host(id);
         self.stop_tpm(run_dir);
         crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
@@ -804,6 +819,7 @@ impl Agent {
                 let _ = fs::remove_file(&file);
                 // A graphics process left without its QEMU is of no use to anyone.
                 self.end_leftover_host(&id_of(&entry.path()), &entry.path());
+                self.end_leftover_vdec(&id_of(&entry.path()), &entry.path());
                 continue;
             }
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
@@ -816,6 +832,7 @@ impl Agent {
                 slot.run
             };
             self.adopt_host(&id, run, &entry.path());
+            self.adopt_vdec(&id, &entry.path());
             self.adopt_share(&id, &entry.path());
             // A machine found running with sharing allowed and no rmhost is shared now.
             if self.share_state(&id).is_none() && self.shared.config.rmhost.is_some() {
@@ -836,6 +853,9 @@ impl Agent {
         let _ = fs::remove_file(pid_file);
         // The exit status of a process that is not our child is not ours to know.
         self.share_stop(id);
+        if let Some(run_dir) = pid_file.parent() {
+            self.stop_vdec(id, run_dir);
+        }
         self.stop_host(id);
         if let Some(run_dir) = pid_file.parent() {
             self.stop_tpm(run_dir);

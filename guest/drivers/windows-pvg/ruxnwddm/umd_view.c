@@ -432,6 +432,10 @@ static void set_srvs(D3D10DDI_HDEVICE h, UINT stage, UINT start, UINT count,
 		ID3D11DeviceContext1_VSSetShaderResources(dev->context_inner, start, count, views);
 	else if (stage == UMD_STAGE_GEOMETRY)
 		ID3D11DeviceContext1_GSSetShaderResources(dev->context_inner, start, count, views);
+	else if (stage == UMD_STAGE_HULL)
+		ID3D11DeviceContext1_HSSetShaderResources(dev->context_inner, start, count, views);
+	else if (stage == UMD_STAGE_DOMAIN)
+		ID3D11DeviceContext1_DSSetShaderResources(dev->context_inner, start, count, views);
 	else if (stage == UMD_STAGE_COMPUTE)
 		ID3D11DeviceContext1_CSSetShaderResources(dev->context_inner, start, count, views);
 	else
@@ -596,6 +600,16 @@ static void APIENTRY cs_uavs(D3D10DDI_HDEVICE h, UINT start, UINT count, const D
 	umd_unlock(dev);
 }
 
+static void APIENTRY hs_srvs(D3D10DDI_HDEVICE h, UINT start, UINT count, const D3D10DDI_HSHADERRESOURCEVIEW *v)
+{
+	set_srvs(h, UMD_STAGE_HULL, start, count, v);
+}
+
+static void APIENTRY ds_srvs(D3D10DDI_HDEVICE h, UINT start, UINT count, const D3D10DDI_HSHADERRESOURCEVIEW *v)
+{
+	set_srvs(h, UMD_STAGE_DOMAIN, start, count, v);
+}
+
 static void APIENTRY cs_srvs(D3D10DDI_HDEVICE h, UINT start, UINT count, const D3D10DDI_HSHADERRESOURCEVIEW *v)
 {
 	set_srvs(h, UMD_STAGE_COMPUTE, start, count, v);
@@ -615,6 +629,8 @@ void umd_fill_views(D3DWDDM2_0DDI_DEVICEFUNCS *f)
 	f->pfnSetRenderTargets = set_render_targets;
 	f->pfnVsSetShaderResources = vs_srvs;
 	f->pfnGsSetShaderResources = gs_srvs;
+	f->pfnHsSetShaderResources = hs_srvs;
+	f->pfnDsSetShaderResources = ds_srvs;
 	f->pfnPsSetShaderResources = ps_srvs;
 	f->pfnClearRenderTargetView = clear_rtv;
 	f->pfnClearDepthStencilView = clear_dsv;

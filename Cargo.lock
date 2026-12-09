@@ -3064,6 +3064,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-screen-mac"
+version = "0.19.1"
+dependencies = [
+ "guesthouse-host-mac",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "guesthouse-screen-windows"
 version = "0.19.1"
 dependencies = [

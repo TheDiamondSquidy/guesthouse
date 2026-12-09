@@ -13,6 +13,7 @@ members = [
     "mac/host",
     "mac/pvg-host",
     "mac/pvg-sys",
+    "mac/screen",
     "guest/linux/kosm-panel",
     "guest/linux/presenter",
     "guest/nvapi-shim",

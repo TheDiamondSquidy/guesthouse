@@ -532,6 +532,8 @@ NTSTATUS pvg_display_swap(RUXNWDDM_CLIENT *client, struct pvg_surface *surface,
 		goto out;
 	InterlockedIncrement64(&pvg->screen.swaps);
 	display->shown_id = surface->id;
+	display->shown_width = surface->width;
+	display->shown_height = surface->height;
 	// The event is set before the stamp is.
 	take_events(pvg);
 	*swap_done = pvg->screen.swap_done != done_before;
@@ -549,6 +551,7 @@ static void let_go(RUXNWDDM_PVG *pvg)
 	NTSTATUS let_go_status;
 
 	if (display->mode == SCREEN_DISPLAY) {
+		kosm_display_release(pvg->adapter);
 		state_words(display)[STATE_EVENT_MASK] = 0;
 		// Page number 0 lets the display go; it also unmaps the mapping
 		// on show.
@@ -827,6 +830,11 @@ NTSTATUS pvg_display_set_pointer_position(RUXNWDDM_PVG *pvg, const DXGKARG_SETPO
 	x = display->cursor_x;
 	y = display->cursor_y;
 	KeReleaseSpinLock(&display->cursor_lock, irql);
+
+	if (kosm_display_all(pvg->adapter)) {
+		kosm_display_flush_cursor(pvg->adapter, pvg);
+		return STATUS_SUCCESS;
+	}
 
 	if (InterlockedCompareExchange(&display->live, 0, 0) != 0) {
 		ruxnwddm_lock(&display->lock);

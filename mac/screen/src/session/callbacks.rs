@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! C callbacks bridging Cocoa/AppKit events and rmframes reader events to `ScreenSession`.
+
+use super::*;
+use crate::ffi::gh_screen_presenter_update_slots;
+use std::sync::Weak;
+
+unsafe fn weak_session(ctx: *mut c_void) -> Option<Arc<ScreenSession>> {
+    if ctx.is_null() {
+        return None;
+    }
+    let w = unsafe { &*(ctx as *const Weak<ScreenSession>) };
+    w.upgrade()
+}
+
+unsafe fn ref_session<'a>(ctx: *mut c_void) -> Option<&'a ScreenSession> {
+    if ctx.is_null() {
+        return None;
+    }
+    Some(unsafe { &*(ctx as *const ScreenSession) })
+}
+
+pub unsafe extern "C" fn cb_refresh_ui(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
+        s.refresh_ui();
+    }
+}
+
+pub unsafe extern "C" fn cb_retry_attach(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
+        s.attach_frames();
+    }
+}
+
+pub unsafe extern "C" fn cb_sync_event_fetched(ctx: *mut c_void, handle: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
+    if !handle.is_null() {
+        unsafe { gh_screen_presenter_set_shared_event(s.ui, handle) };
+    }
+}
+
+pub unsafe extern "C" fn cb_metal_completed(ctx: *mut c_void, generation: u32, slot: u32) {
+    if ctx.is_null() {
+        return;
+    }
+    let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
+    let tok = FrameSlotToken { generation, slot, width: 0, height: 0 };
+    let rel = s.metal.0.lock().unwrap().gpu_slots.finish_gpu_read(tok);
+    if let Some(r) = rel {
+        s.release_slot(r.generation, r.slot);
+    }
+}
+
+pub unsafe extern "C" fn cb_metal_presented(ctx: *mut c_void, host_time: u64, presented_secs: c_double) {
+    let Some(s) = (unsafe { ref_session(ctx) }) else {
+        return;
+    };
+    let mut f = s.frames.lock().unwrap();
+    let tb = f.timebase;
+    f.present_latency.record(host_time, presented_secs, tb);
+}
+
+pub unsafe extern "C" fn cb_on_slots(
+    ctx: *mut c_void,
+    generation: u32,
+    width: u32,
+    height: u32,
+    count: u32,
+    surfaces: *const IOSurfaceRef,
+) {
+    let Some(s) = (unsafe { ref_session(ctx) }) else {
+        return;
+    };
+    let slice = if count > 0 && !surfaces.is_null() {
+        unsafe { std::slice::from_raw_parts(surfaces, count as usize) }
+    } else {
+        &[]
+    };
+    let fmt_int =
+        unsafe { gh_screen_presenter_update_slots(s.ui, generation, width, height, count, surfaces) };
+    let fmt = match fmt_int {
+        1 => SurfaceFormat::HdrPq10,
+        2 => SurfaceFormat::HdrExtendedLinear16F,
+        _ => SurfaceFormat::SdrBgra8,
+    };
+
+    {
+        let mut m = s.metal.0.lock().unwrap();
+        m.active_generation = generation;
+        let _ = m.mailbox.clear_pending();
+        m.gpu_slots.reset_for_new_generation();
+    }
+
+    let mut f = s.frames.lock().unwrap();
+    for old in f.slots.drain(..) {
+        if !old.is_null() {
+            unsafe { CFRelease(old) };
+        }
+    }
+    for &surf in slice {
+        if !surf.is_null() {
+            unsafe { CFRetain(surf) };
+        }
+        f.slots.push(surf);
+    }
+    f.generation = generation;
+    f.format = fmt;
+    f.ring.reset_for_new_generation();
+    *s.refused_reason.lock().unwrap() = None;
+}
+
+pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFrameMsg) {
+    let Some(s) = (unsafe { ref_session(ctx) }) else {
+        return;
+    };
+    if frame_ptr.is_null() {
+        return;
+    }
+    let frame = unsafe { *frame_ptr };
+    let mut extra_releases = Vec::new();
+    let mut need_wake = false;
+    let mut first_showing = false;
+
+    {
+        let mut f = s.frames.lock().unwrap();
+        if frame.generation != f.generation || (frame.slot as usize) >= f.slots.len() {
+            drop(f);
+            s.release_slot(frame.generation, frame.slot);
+            return;
+        }
+        f.received_count += 1;
+        let token = FrameSlotToken {
+            generation: frame.generation,
+            slot: frame.slot,
+            width: frame.width as i32,
+            height: frame.height as i32,
+        };
+        let fmt = f.format;
+        let route = select_present_route(frame.signal_value, fmt);
+
+        if route == PresentRoute::MetalLayer {
+            extra_releases.extend(f.ring.drain_all());
+            let (superseded, start_drain, m_held) = {
+                let mut m = s.metal.0.lock().unwrap();
+                let (sup, drain) = m.mailbox.enqueue(PendingMetalFrame {
+                    token,
+                    host_time: frame.host_time,
+                    signal_value: frame.signal_value,
+                });
+                let h = m.gpu_slots.held_count() + usize::from(m.mailbox.has_pending());
+                (sup, drain, h)
+            };
+            if let Some(sup) = superseded {
+                extra_releases.push(sup);
+                f.skipped_count += 1;
+            }
+            if !f.showing {
+                f.showing = true;
+                first_showing = true;
+            }
+            f.picture_size = Some((token.width, token.height));
+            let held = m_held + f.ring.held_count();
+            f.most_held = f.most_held.max(held);
+            drop(f);
+            if start_drain {
+                s.metal.1.notify_one();
+            }
+        } else {
+            let outcome = f.ring.arrived(token, true);
+            extra_releases.extend(outcome.release);
+            if let Some(present) = outcome.present {
+                let surf = f.slots[present.slot as usize];
+                let surf_fmt = unsafe { gh_screen_detect_surface_format(surf) };
+                unsafe { gh_screen_presenter_present_layer(s.ui, surf, surf_fmt) };
+                let tb = f.timebase;
+                f.commit_latency.record(frame.host_time, unsafe { mach_absolute_time() }, tb);
+                f.shown_count += 1;
+                if !f.showing {
+                    f.showing = true;
+                    first_showing = true;
+                }
+                f.picture_size = Some((present.width, present.height));
+                need_wake = f.ring.has_leaving();
+            } else if outcome.skipped {
+                f.skipped_count += 1;
+            }
+            let held = f.ring.held_count() + s.metal.0.lock().unwrap().gpu_slots.held_count();
+            f.most_held = f.most_held.max(held);
+        }
+    }
+
+    for r in extra_releases {
+        s.release_slot(r.generation, r.slot);
+    }
+    if need_wake {
+        unsafe { gh_screen_ui_wake_display_link(s.ui) };
+    }
+    if first_showing {
+        on_became_showing(s);
+    }
+}
+
+fn on_became_showing(s: &ScreenSession) {
+    s.refresh_ui();
+    let (mut w, mut h, mut hz, mut scale) = (0.0, 0.0, 60, 2.0);
+    unsafe { gh_screen_ui_query_view_metrics(s.ui, &mut w, &mut h, &mut hz, &mut scale) };
+    send_settled_or_fixed(s, w, h, hz, scale);
+
+    let suite = ScreenPrefs::shared_suite().map(cstr);
+    let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    let opens_fs = unsafe {
+        gh_screen_prefs_bool(sp, cstr(&ScreenPrefs::opens_fullscreen_key(&s.machine.id)).as_ptr(), false)
+    };
+    if opens_fs && !s.did_auto_fullscreen.swap(true, Ordering::Relaxed) {
+        let mon = unsafe {
+            take_libc_string(gh_screen_prefs_string(
+                sp,
+                cstr(ScreenPrefs::FULLSCREEN_MONITOR_KEY).as_ptr(),
+                cstr("").as_ptr(),
+            ))
+        }
+        .unwrap_or_default();
+        unsafe { gh_screen_ui_enter_fullscreen(s.ui, cstr(&mon).as_ptr()) };
+    }
+}
+
+fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64) {
+    if w > 0.0 && h > 0.0 {
+        *s.settled.lock().unwrap() = Some((w, h, hz, scale));
+    }
+    let suite = ScreenPrefs::shared_suite().map(cstr);
+    let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    let follows =
+        unsafe { gh_screen_prefs_bool(sp, cstr(&ScreenPrefs::follows_key(&s.machine.id)).as_ptr(), true) };
+    let sharp =
+        unsafe { gh_screen_prefs_bool(sp, cstr(&ScreenPrefs::sharp_key(&s.machine.id)).as_ptr(), true) };
+    let retina = scale >= 2.0;
+
+    let wanted = if follows && w > 0.0 && h > 0.0 {
+        Some(WantedScreen::wanted(w, h, sharp && retina, hz))
+    } else if !follows {
+        let res = unsafe {
+            take_libc_string(gh_screen_prefs_string(
+                sp,
+                cstr(&ScreenPrefs::fixed_resolution_key(&s.machine.id)).as_ptr(),
+                cstr(WantedScreen::DEFAULT_RESOLUTION).as_ptr(),
+            ))
+        }
+        .unwrap_or_else(|| WantedScreen::DEFAULT_RESOLUTION.to_string());
+        let fixed_hz = unsafe {
+            gh_screen_prefs_int(
+                sp,
+                cstr(&ScreenPrefs::fixed_refresh_hz_key(&s.machine.id)).as_ptr(),
+                WantedScreen::DEFAULT_REFRESH_HZ,
+            )
+        };
+        WantedScreen::fixed(&res, fixed_hz, sharp && retina)
+    } else {
+        None
+    };
+
+    if let Some(wanted) = wanted {
+        let arc_s = unsafe { Arc::from_raw(s as *const ScreenSession) };
+        let cloned = Arc::clone(&arc_s);
+        std::mem::forget(arc_s);
+        cloned.send_wanted_screen(wanted);
+    }
+}
+
+fn clear_to_waiting(s: &ScreenSession) {
+    let mut extra = Vec::new();
+    {
+        let mut m = s.metal.0.lock().unwrap();
+        let _ = m.mailbox.clear_pending();
+        extra.extend(m.gpu_slots.drain_all());
+    }
+    {
+        let mut f = s.frames.lock().unwrap();
+        extra.extend(f.ring.drain_all());
+        f.showing = false;
+        f.picture_size = None;
+    }
+    for r in extra {
+        s.release_slot(r.generation, r.slot);
+    }
+    unsafe {
+        gh_screen_presenter_clear_slots(s.ui);
+        gh_screen_presenter_clear(s.ui);
+    }
+    s.close_sub();
+    s.refresh_ui();
+}
+
+pub unsafe extern "C" fn cb_on_gone(ctx: *mut c_void) {
+    let Some(s) = (unsafe { ref_session(ctx) }) else { return };
+    if s.stopping.load(Ordering::Acquire) {
+        return;
+    }
+    clear_to_waiting(s);
+    let me = unsafe {
+        let a = Arc::from_raw(s as *const ScreenSession);
+        let c = Arc::clone(&a);
+        std::mem::forget(a);
+        c
+    };
+    unsafe { gh_screen_dispatch_after_secs(1.0, Some(cb_retry_attach), Arc::into_raw(me) as *mut c_void) };
+}
+
+pub unsafe extern "C" fn cb_on_refused(ctx: *mut c_void, _reason: *const c_char) {
+    let Some(s) = (unsafe { ref_session(ctx) }) else { return };
+    if s.stopping.load(Ordering::Acquire) {
+        return;
+    }
+    *s.refused_reason.lock().unwrap() =
+        Some("Four programs are already showing this machine's screen.".into());
+    clear_to_waiting(s);
+    let me = unsafe {
+        let a = Arc::from_raw(s as *const ScreenSession);
+        let c = Arc::clone(&a);
+        std::mem::forget(a);
+        c
+    };
+    unsafe { gh_screen_dispatch_after_secs(5.0, Some(cb_retry_attach), Arc::into_raw(me) as *mut c_void) };
+}
+
+pub unsafe extern "C" fn cb_on_cursor_glyph(
+    ctx: *mut c_void,
+    w: u32,
+    h: u32,
+    hx: u32,
+    hy: u32,
+    pixels: *const u8,
+    bytes: u32,
+) {
+    let Some(s) = (unsafe { ref_session(ctx) }) else { return };
+    if pixels.is_null() || bytes == 0 {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(pixels, bytes as usize) };
+    let (showing, pic) = {
+        let f = s.frames.lock().unwrap();
+        (f.showing, f.picture_size)
+    };
+    let mut inp = s.input.lock().unwrap();
+    inp.cursor_glyph = Some(GuestCursorGlyph {
+        width: w as i32,
+        height: h as i32,
+        hot_x: hx as i32,
+        hot_y: hy as i32,
+        bgra: slice.to_vec(),
+    });
+    inp.update_cursor(s.ui, showing, pic);
+}
+
+pub unsafe extern "C" fn cb_on_cursor_state(ctx: *mut c_void, _x: i32, _y: i32, shown: bool) {
+    let Some(s) = (unsafe { ref_session(ctx) }) else { return };
+    let (showing, pic) = {
+        let f = s.frames.lock().unwrap();
+        (f.showing, f.picture_size)
+    };
+    let mut inp = s.input.lock().unwrap();
+    inp.cursor_shown = shown;
+    inp.update_cursor(s.ui, showing, pic);
+}
+
+pub unsafe extern "C" fn cb_mouse_move(
+    ctx: *mut c_void,
+    x: c_double,
+    y: c_double,
+    vw: c_double,
+    vh: c_double,
+) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let (showing, pic) = {
+        let f = s.frames.lock().unwrap();
+        (f.showing, f.picture_size)
+    };
+    let mut inp = s.input.lock().unwrap();
+    inp.last_pointer_xy = (x, y);
+    inp.update_cursor(s.ui, showing, pic);
+    if !inp.pointer_taken
+        && let Some((pw, ph)) = pic
+        && let Some(conn) = inp.conn.as_mut()
+    {
+        conn.pointer(x, y, vw, vh, pw, ph);
+    }
+}
+
+pub unsafe extern "C" fn cb_mouse_button(ctx: *mut c_void, btn: c_int, down: bool) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.input.lock().unwrap().on_button(btn, down);
+    }
+}
+
+pub unsafe extern "C" fn cb_mouse_motion(ctx: *mut c_void, dx: c_double, dy: c_double) {
+    if let Some(s) = unsafe { weak_session(ctx) }
+        && let Some(conn) = s.input.lock().unwrap().conn.as_mut()
+    {
+        conn.motion(dx, dy);
+    }
+}
+
+pub unsafe extern "C" fn cb_scroll(
+    ctx: *mut c_void,
+    dx: c_double,
+    dy: c_double,
+    precise: bool,
+    gesture: u32,
+) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.input.lock().unwrap().on_scroll(dx, dy, precise, gesture);
+    }
+}
+
+pub unsafe extern "C" fn cb_key(ctx: *mut c_void, code: u16, down: bool, is_repeat: bool) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.input.lock().unwrap().on_key(code, down, is_repeat);
+    }
+}
+
+pub unsafe extern "C" fn cb_flags_changed(ctx: *mut c_void, code: u16, flags: u64) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.input.lock().unwrap().on_flags_changed(s.ui, code, flags);
+    }
+}
+
+pub unsafe extern "C" fn cb_key_equivalent(
+    ctx: *mut c_void,
+    code: u16,
+    flags: u64,
+    key: *const c_char,
+) -> bool {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return false };
+    let k = if key.is_null() { "" } else { unsafe { CStr::from_ptr(key) }.to_str().unwrap_or("") };
+    s.input.lock().unwrap().on_key_equivalent(code, flags, k)
+}
+
+pub unsafe extern "C" fn cb_capture_keyboard(ctx: *mut c_void) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.input.lock().unwrap().handle_capture(s.ui);
+    }
+}
+
+pub unsafe extern "C" fn cb_release_keyboard(ctx: *mut c_void, resigning: bool) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.input.lock().unwrap().handle_release(s.ui, resigning);
+    }
+}
+
+pub unsafe extern "C" fn cb_toggle_pointer(ctx: *mut c_void) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let mut inp = s.input.lock().unwrap();
+    if inp.pointer_taken {
+        inp.give_pointer_back(s.ui);
+    } else if let Some(note) = inp.take_pointer(s.ui) {
+        unsafe { gh_screen_ui_set_pointer_note(s.ui, cstr(&note).as_ptr()) };
+        inp.note_seq += 1;
+        let seq = inp.note_seq;
+        let clone = Arc::clone(&s);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(5));
+            let inp = clone.input.lock().unwrap();
+            if inp.note_seq == seq {
+                unsafe { gh_screen_ui_set_pointer_note(clone.ui, std::ptr::null()) };
+            }
+        });
+    }
+    inp.sync_toolbar(s.ui, &s.machine.id, s.status.lock().unwrap().state == "running");
+}
+
+pub unsafe extern "C" fn cb_pointer_inside(ctx: *mut c_void, inside: bool, x: c_double, y: c_double) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let (showing, pic) = {
+        let f = s.frames.lock().unwrap();
+        (f.showing, f.picture_size)
+    };
+    let mut inp = s.input.lock().unwrap();
+    inp.pointer_inside = inside;
+    inp.last_pointer_xy = (x, y);
+    inp.update_cursor(s.ui, showing, pic);
+}
+
+pub unsafe extern "C" fn cb_live_resize(ctx: *mut c_void, resizing: bool) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let (showing, pic) = {
+        let f = s.frames.lock().unwrap();
+        (f.showing, f.picture_size)
+    };
+    let mut inp = s.input.lock().unwrap();
+    inp.live_resizing = resizing;
+    inp.update_cursor(s.ui, showing, pic);
+}
+
+pub unsafe extern "C" fn cb_window_key_changed(ctx: *mut c_void, is_key: bool) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let (showing, pic) = {
+        let f = s.frames.lock().unwrap();
+        (f.showing, f.picture_size)
+    };
+    let mut inp = s.input.lock().unwrap();
+    inp.key_window = is_key;
+    if is_key {
+        inp.sync_clipboard(s.ui, &s.machine.folder, s.machine.clipboard.as_deref());
+    }
+    inp.update_cursor(s.ui, showing, pic);
+}
+
+pub unsafe extern "C" fn cb_size_settled(
+    ctx: *mut c_void,
+    w: c_double,
+    h: c_double,
+    hz: c_int,
+    scale: c_double,
+) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        send_settled_or_fixed(&s, w, h, hz, scale);
+    }
+}
+
+pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_char) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    if paths_json.is_null() {
+        return;
+    }
+    let Ok(raw) = unsafe { CStr::from_ptr(paths_json) }.to_str() else { return };
+    let Ok(list) = serde_json::from_str::<Vec<String>>(raw) else { return };
+    let paths: Vec<PathBuf> = list.into_iter().map(PathBuf::from).collect();
+    let sock = s.machine.guest_agent.as_deref().map(PathBuf::from);
+    let Some(sock_path) = sock else { return };
+
+    unsafe { gh_screen_ui_set_pointer_note(s.ui, cstr("Sending files to guest Desktop…").as_ptr()) };
+    let clone = Arc::clone(&s);
+    thread::spawn(move || {
+        let msg = match guesthouse_core::guest_files::send_files(&sock_path, &paths) {
+            Ok(report) => drop_summary(&report.sent, report.bytes),
+            Err(err) => err,
+        };
+        unsafe { gh_screen_ui_set_pointer_note(clone.ui, cstr(&msg).as_ptr()) };
+        thread::sleep(Duration::from_secs(4));
+        unsafe { gh_screen_ui_set_pointer_note(clone.ui, std::ptr::null()) };
+    });
+}
+
+pub unsafe extern "C" fn cb_release_leaving(ctx: *mut c_void) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let rel = s.frames.lock().unwrap().ring.release_leaving();
+    if let Some(r) = rel {
+        s.release_slot(r.generation, r.slot);
+    }
+}
+
+pub unsafe extern "C" fn cb_send_keys_index(ctx: *mut c_void, idx: c_int) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.input.lock().unwrap().on_send_keys_index(idx);
+    }
+}
+
+pub unsafe extern "C" fn cb_shut_down(ctx: *mut c_void) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let id = s.machine.id.clone();
+    thread::spawn(move || {
+        let reply =
+            s.agent.ask(serde_json::json!({ "op": "shutdown", "machine": id }), Duration::from_secs(5));
+        if let Some(err) = reply.get("error").and_then(serde_json::Value::as_str) {
+            unsafe { gh_screen_ui_alert(s.ui, cstr("Could Not Do That").as_ptr(), cstr(err).as_ptr()) };
+        }
+    });
+}
+
+pub unsafe extern "C" fn cb_start_machine(ctx: *mut c_void) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let id = s.machine.id.clone();
+    thread::spawn(move || {
+        if let Some(err) = open_main_app_or_start(&s.agent, &id) {
+            unsafe { gh_screen_ui_alert(s.ui, cstr("Could Not Do That").as_ptr(), cstr(&err).as_ptr()) };
+        }
+    });
+}
+
+pub unsafe extern "C" fn cb_report_problem(ctx: *mut c_void) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let _ = open_main_app_or_start(&s.agent, &s.machine.id);
+}
+
+pub unsafe extern "C" fn cb_will_terminate(ctx: *mut c_void) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.shutdown();
+        unsafe { gh_screen_ui_destroy(s.ui) };
+    }
+}

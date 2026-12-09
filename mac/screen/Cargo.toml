@@ -1,0 +1,21 @@
+[package]
+name = "guesthouse-screen-mac"
+description = "Standalone guest screen viewer for Guesthouse on macOS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "guesthouse-screen"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+guesthouse_core = { package = "guesthouse-host-mac", path = "../host" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

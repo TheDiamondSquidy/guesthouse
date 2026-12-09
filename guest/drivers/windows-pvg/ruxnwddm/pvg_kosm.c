@@ -429,6 +429,7 @@ void kosm_dpc(RUXNWDDM_KOSM *kosm)
 
 	kosm_count_add(kosm, &kosm->counts.irqs, 1);
 	kosm_count_add(kosm, &kosm->counts.woken, woken);
+	kosm_display_dpc(kosm);
 }
 
 // ---------- Probe & teardown ----------
@@ -553,6 +554,7 @@ NTSTATUS kosm_start(RUXNWDDM_ADAPTER *a)
 		pool_init(kosm);
 	else
 		ruxnwddm_record_ulong(L"KosmPoolMiBActual", 0);
+	kosm_display_init(kosm);
 	a->kosm = kosm;
 	ruxnwddm_record_ulong(L"KosmReady", 1);
 	ruxnwddm_record_ulong(L"KosmHelperVersion", kosm->helper_version);
@@ -580,6 +582,7 @@ void kosm_stop(RUXNWDDM_ADAPTER *a)
 
 	if (!kosm)
 		return;
+	kosm_display_release(a);
 	a->kosm = NULL;
 	InterlockedExchange(&kosm->stopping, 1);
 	KeCancelTimer(&kosm->reap_timer);

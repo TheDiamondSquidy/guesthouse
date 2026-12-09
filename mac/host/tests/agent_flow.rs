@@ -59,6 +59,7 @@ impl Support {
             rmhost: None,
             pvg_host: None,
             share: None,
+            vdec: None,
             install: Default::default(),
             signed: false,
             shutdown_timeout: Duration::from_millis(2500),

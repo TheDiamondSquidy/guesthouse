@@ -42,7 +42,7 @@ impl Export {
             return;
         }
         let (base, width, height) = (picture.base, picture.width, picture.height);
-        if self.size != Some((width, height)) {
+        if super::needs_new_slots(self.size, width, height, FORMAT_BGRA) {
             if self.in_flight.load(std::sync::atomic::Ordering::Acquire) > 0 {
                 return;
             }

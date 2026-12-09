@@ -655,26 +655,6 @@ void umd12_blt_forget(ULONG64 token)
 	ReleaseSRWLockExclusive(&blt_lock);
 }
 
-BOOL umd12_blt_copy_cl(UMD12_COMMAND_LIST *cl, UMD12_COMMAND_QUEUE *q, UMD12_RESOURCE *src)
-{
-	struct umd12_blt_hint *h;
-	ID3D12Resource *dst_res;
-	BOOL ok = FALSE;
-
-	UNREFERENCED_PARAMETER(q);
-	if (!cl || !cl->dev || !cl->dev->inner || !cl->inner || !src || !src->surface_token)
-		return FALSE;
-	AcquireSRWLockExclusive(&blt_lock);
-	h = query_blt_hint(cl->dev, src->surface_token);
-	if (h && h->width && h->height) {
-		dst_res = get_blt_dst(cl->dev, h->dst_token, h->width, h->height, h->format);
-		if (dst_res)
-			ok = record_blt(cl->dev, cl->inner, src, h, dst_res);
-	}
-	ReleaseSRWLockExclusive(&blt_lock);
-	return ok;
-}
-
 BOOL umd12_blt_copy_queue(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q, UMD12_RESOURCE *src)
 {
 	struct umd12_blt_hint *h;

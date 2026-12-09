@@ -495,6 +495,8 @@ static void surface_release_common(RUXNWDDM_PVG *pvg, RUXNWDDM_CLIENT *client,
 	// still does is a lost task's.
 	keep = surface->kept || InterlockedCompareExchange(&surface->objects, 0, 0) != 0;
 	if (surface->id && !keep) {
+		if (surface->kosm_shown)
+			kosm_display_unshow(pvg->adapter, surface);
 		status = unmap_locked(pvg, surface);
 		if (status == STATUS_DEVICE_BUSY) {
 			RemoveEntryList(&surface->link);

@@ -35,18 +35,11 @@ static SIZE_T APIENTRY shader_size(D3D10DDI_HDEVICE h, const UINT *code, const v
 	return sizeof(UMD_SHADER);
 }
 
-static void create_shader(D3D10DDI_HDEVICE h, UINT stage, const UINT *code, D3D10DDI_HSHADER hs,
-			  const D3D11_1DDIARG_STAGE_IO_SIGNATURES *sig)
+void umd_shader_create_inner(UMD_DEVICE *dev, UINT stage, UMD_SHADER *s, const UINT *code,
+			     void *dxbc, SIZE_T bytes)
 {
-	UMD_DEVICE *dev = umd_device(h);
-	UMD_SHADER *s = shader_of(hs);
-	SIZE_T bytes = 0;
-	void *dxbc;
 	HRESULT hr;
 
-	umd_zero(s, sizeof(*s));
-	s->stage = stage;
-	dxbc = umd_dxbc_build(code, sig, stage == UMD_STAGE_PIXEL, &bytes);
 	// RUXNUMD_LOG and RUXNUMD_SHADER_DUMP, as for Direct3D 12 (umd12_diag.c).
 	umd_note_shader("D3D11 CreateShader", code, dxbc, bytes);
 	if (!dxbc) {
@@ -61,6 +54,12 @@ static void create_shader(D3D10DDI_HDEVICE h, UINT stage, const UINT *code, D3D1
 	else if (stage == UMD_STAGE_GEOMETRY)
 		hr = ID3D11Device1_CreateGeometryShader(dev->inner, dxbc, bytes, NULL,
 							(ID3D11GeometryShader **)&s->inner);
+	else if (stage == UMD_STAGE_HULL)
+		hr = ID3D11Device1_CreateHullShader(dev->inner, dxbc, bytes, NULL,
+						    (ID3D11HullShader **)&s->inner);
+	else if (stage == UMD_STAGE_DOMAIN)
+		hr = ID3D11Device1_CreateDomainShader(dev->inner, dxbc, bytes, NULL,
+						      (ID3D11DomainShader **)&s->inner);
 	else if (stage == UMD_STAGE_COMPUTE)
 		hr = ID3D11Device1_CreateComputeShader(dev->inner, dxbc, bytes, NULL,
 						       (ID3D11ComputeShader **)&s->inner);
@@ -72,6 +71,20 @@ static void create_shader(D3D10DDI_HDEVICE h, UINT stage, const UINT *code, D3D1
 	umd_free(dxbc);
 	if (FAILED(hr))
 		umd_error(dev, hr, "CreateShader failed");
+}
+
+static void create_shader(D3D10DDI_HDEVICE h, UINT stage, const UINT *code, D3D10DDI_HSHADER hs,
+			  const D3D11_1DDIARG_STAGE_IO_SIGNATURES *sig)
+{
+	UMD_DEVICE *dev = umd_device(h);
+	UMD_SHADER *s = shader_of(hs);
+	SIZE_T bytes = 0;
+	void *dxbc;
+
+	umd_zero(s, sizeof(*s));
+	s->stage = stage;
+	dxbc = umd_dxbc_build(code, sig, stage == UMD_STAGE_PIXEL, &bytes);
+	umd_shader_create_inner(dev, stage, s, code, dxbc, bytes);
 }
 
 static void APIENTRY create_vs(D3D10DDI_HDEVICE h, const UINT *code, D3D10DDI_HSHADER hs, D3D10DDI_HRTSHADER rt,
@@ -143,7 +156,7 @@ static void APIENTRY create_gs_so(D3D10DDI_HDEVICE h,
 		  "CreateGeometryShaderWithStreamOutput: stream output not carried");
 }
 
-static void set_shader(D3D10DDI_HDEVICE h, UINT stage, D3D10DDI_HSHADER hs)
+void umd_set_shader(D3D10DDI_HDEVICE h, UINT stage, D3D10DDI_HSHADER hs)
 {
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_SHADER *s = shader_of(hs);
@@ -156,6 +169,10 @@ static void set_shader(D3D10DDI_HDEVICE h, UINT stage, D3D10DDI_HSHADER hs)
 		ID3D11DeviceContext1_VSSetShader(dev->context_inner, (ID3D11VertexShader *)inner, NULL, 0);
 	} else if (stage == UMD_STAGE_GEOMETRY) {
 		ID3D11DeviceContext1_GSSetShader(dev->context_inner, (ID3D11GeometryShader *)inner, NULL, 0);
+	} else if (stage == UMD_STAGE_HULL) {
+		ID3D11DeviceContext1_HSSetShader(dev->context_inner, (ID3D11HullShader *)inner, NULL, 0);
+	} else if (stage == UMD_STAGE_DOMAIN) {
+		ID3D11DeviceContext1_DSSetShader(dev->context_inner, (ID3D11DomainShader *)inner, NULL, 0);
 	} else if (stage == UMD_STAGE_COMPUTE) {
 		ID3D11DeviceContext1_CSSetShader(dev->context_inner, (ID3D11ComputeShader *)inner, NULL, 0);
 	} else {
@@ -166,22 +183,22 @@ static void set_shader(D3D10DDI_HDEVICE h, UINT stage, D3D10DDI_HSHADER hs)
 
 static void APIENTRY set_vs(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs)
 {
-	set_shader(h, UMD_STAGE_VERTEX, hs);
+	umd_set_shader(h, UMD_STAGE_VERTEX, hs);
 }
 
 static void APIENTRY set_gs(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs)
 {
-	set_shader(h, UMD_STAGE_GEOMETRY, hs);
+	umd_set_shader(h, UMD_STAGE_GEOMETRY, hs);
 }
 
 static void APIENTRY set_ps(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs)
 {
-	set_shader(h, UMD_STAGE_PIXEL, hs);
+	umd_set_shader(h, UMD_STAGE_PIXEL, hs);
 }
 
 static void APIENTRY set_cs(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs)
 {
-	set_shader(h, UMD_STAGE_COMPUTE, hs);
+	umd_set_shader(h, UMD_STAGE_COMPUTE, hs);
 }
 
 static void APIENTRY set_vs_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT count,
@@ -190,7 +207,7 @@ static void APIENTRY set_vs_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT
 	UNREFERENCED_PARAMETER(count);
 	UNREFERENCED_PARAMETER(instances);
 	UNREFERENCED_PARAMETER(data);
-	set_shader(h, UMD_STAGE_VERTEX, hs);
+	umd_set_shader(h, UMD_STAGE_VERTEX, hs);
 }
 
 static void APIENTRY set_ps_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT count,
@@ -199,7 +216,7 @@ static void APIENTRY set_ps_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT
 	UNREFERENCED_PARAMETER(count);
 	UNREFERENCED_PARAMETER(instances);
 	UNREFERENCED_PARAMETER(data);
-	set_shader(h, UMD_STAGE_PIXEL, hs);
+	umd_set_shader(h, UMD_STAGE_PIXEL, hs);
 }
 
 static void APIENTRY set_gs_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT count,
@@ -208,7 +225,7 @@ static void APIENTRY set_gs_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT
 	UNREFERENCED_PARAMETER(count);
 	UNREFERENCED_PARAMETER(instances);
 	UNREFERENCED_PARAMETER(data);
-	set_shader(h, UMD_STAGE_GEOMETRY, hs);
+	umd_set_shader(h, UMD_STAGE_GEOMETRY, hs);
 }
 
 static void APIENTRY set_cs_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT count,
@@ -217,7 +234,7 @@ static void APIENTRY set_cs_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT
 	UNREFERENCED_PARAMETER(count);
 	UNREFERENCED_PARAMETER(instances);
 	UNREFERENCED_PARAMETER(data);
-	set_shader(h, UMD_STAGE_COMPUTE, hs);
+	umd_set_shader(h, UMD_STAGE_COMPUTE, hs);
 }
 
 static SIZE_T APIENTRY layout_size(D3D10DDI_HDEVICE h, const D3D10DDIARG_CREATEELEMENTLAYOUT *args)
