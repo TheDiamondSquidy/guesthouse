@@ -111,7 +111,9 @@ static BOOL fits_surface12(const D3D12_RESOURCE_DESC *rd, BOOL primary)
 	       (rd->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
 		rd->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
 		rd->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+		rd->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
 		rd->Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+		rd->Format == DXGI_FORMAT_B8G8R8X8_TYPELESS ||
 		rd->Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
 		rd->Format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
 		rd->Format == DXGI_FORMAT_A8_UNORM ||
@@ -179,25 +181,6 @@ static HRESULT allocate_kernel12(UMD12_DEVICE *dev, UMD12_RESOURCE *r, BOOL shar
 	}
 	umd_log("umd12 AllocateCb hr/token", ((ULONG64)(ULONG)hr << 32) | (ULONG)(r->surface_token & 0xffffffffu));
 	return hr;
-}
-
-HRESULT umd12_allocate_kernel_surface(UMD12_DEVICE *dev, UMD12_RESOURCE *r, BOOL shared)
-{
-	HRESULT hr = allocate_kernel12(dev, r, shared);
-
-	if (FAILED(hr) && r->runtime.handle) {
-		D3D12DDI_HRTRESOURCE saved = r->runtime;
-
-		r->runtime.handle = NULL;
-		hr = allocate_kernel12(dev, r, shared);
-		r->runtime = saved;
-	}
-	return hr;
-}
-
-BOOL umd12_fits_surface(const D3D12_RESOURCE_DESC *rd, BOOL primary)
-{
-	return fits_surface12(rd, primary);
 }
 
 // Placement alignments Direct3D 12 knows: 4 KiB (small resources, only
