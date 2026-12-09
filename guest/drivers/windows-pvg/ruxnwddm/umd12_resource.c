@@ -181,6 +181,25 @@ static HRESULT allocate_kernel12(UMD12_DEVICE *dev, UMD12_RESOURCE *r, BOOL shar
 	return hr;
 }
 
+HRESULT umd12_allocate_kernel_surface(UMD12_DEVICE *dev, UMD12_RESOURCE *r, BOOL shared)
+{
+	HRESULT hr = allocate_kernel12(dev, r, shared);
+
+	if (FAILED(hr) && r->runtime.handle) {
+		D3D12DDI_HRTRESOURCE saved = r->runtime;
+
+		r->runtime.handle = NULL;
+		hr = allocate_kernel12(dev, r, shared);
+		r->runtime = saved;
+	}
+	return hr;
+}
+
+BOOL umd12_fits_surface(const D3D12_RESOURCE_DESC *rd, BOOL primary)
+{
+	return fits_surface12(rd, primary);
+}
+
 // Placement alignments Direct3D 12 knows: 4 KiB (small resources, only
 // when asked for), 64 KiB, 4 MiB (multisampled). The inner device answers
 // in the device's 16 KiB pages, which is none of them.
@@ -622,11 +641,13 @@ static void APIENTRY destroy_heap_res12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap
 			ID3D12Resource_Release(r->inner);
 			r->inner = NULL;
 		}
-		if (r->display && r->owns_inner) {
+		if (r->display) {
 			umd12_present_forget(r->display);
 			ID3D12Resource_Release(r->display);
 			r->display = NULL;
 		}
+		if (r->surface_token)
+			umd12_blt_forget(r->surface_token);
 	}
 	if (heap) {
 		if (heap->mapped_buf) {

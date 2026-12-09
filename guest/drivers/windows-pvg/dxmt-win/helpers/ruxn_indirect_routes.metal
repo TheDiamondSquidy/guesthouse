@@ -188,3 +188,24 @@ struct SpreadParams {
   for (uint k = 0; k < p.words; k++)
     to[k] = from[k];
 }
+
+// Tessellation on Metal 4 Object+Mesh pipelines (route 4). Record: [0, 8) the
+// object shader's DXMT_DRAW_DYNAMIC_IB_ARGUMENTS, [8, 11) the
+// MTLDispatchThreadgroupsIndirectArguments for drawMeshThreadgroupsWithIndirectBuffer.
+// params: a0 control points, a1 patches per object threadgroup.
+[[kernel]] void ruxn_indirect_ts_mesh(device const uint *args [[buffer(0)]], device const uint *count [[buffer(1)]],
+                                        constant RouteParams &p [[buffer(2)]], device uint *out [[buffer(3)]],
+                                        uint i [[thread_position_in_grid]]) {
+  if (i >= p.max_count)
+    return;
+  DrawCommand d = read_command(args, count, p, i);
+  uint patches = d.count / max(p.a0, 1u);
+  uint groups = patches ? (patches + p.a1 - 1) / max(p.a1, 1u) : 0;
+  if (!patches || !d.instances)
+    d.count = d.instances = patches = groups = 0;
+  device uint *r = out + i * RECORD_WORDS;
+  write_draw_arguments(r, d, p);
+  r[8] = groups;
+  r[9] = d.instances;
+  r[10] = groups ? 1 : 0;
+}

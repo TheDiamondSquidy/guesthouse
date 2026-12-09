@@ -551,6 +551,7 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_s_copy_texture) == 56, "copy texture");
  * KOSM_HOST_PAGE, storage_mode 0. Only CREATE_BUFFER names such a heap. */
 #define KOSM_HEAP_PLACEMENT 0u
 #define KOSM_HEAP_RANGE     1u
+#define KOSM_HEAP_SPARSE_BACKING 2u /* private placement, KOSM_SPARSE_PAGE bytes/page */
 struct kosm_create_heap {
    uint32_t hdr;
    uint32_t id;
@@ -576,6 +577,19 @@ struct kosm_create_buffer {
    uint32_t options;          /* MTLResourceOptions (untracked forced) */
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_create_buffer) == 36, "create buffer");
+
+/* Optional KOSM_FEATURE_SPARSE_BUFFER_BIND. CREATE_BUFFER arg 1 creates
+ * an unmapped, whole-page buffer associated with one sparse backing heap.
+ * A mapping is one queue commit with one inline range instead of streams.
+ * The queue number, commit number and feedback bit have their usual meaning. */
+#define KOSM_BUFFER_SPARSE 1u
+#define KOSM_COMMIT_SPARSE_BUFFER (1u << 1)
+#define KOSM_SPARSE_PAGE 16384u
+#define KOSM_SPARSE_UNMAP UINT32_MAX
+struct kosm_sparse_buffer_range {
+   uint32_t buffer, first_page, page_count, heap_page;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_sparse_buffer_range) == 16, "sparse buffer range");
 
 /* KOSM_OP_S_FENCE_UPDATE (0x47), KOSM_OP_S_FENCE_WAIT (0x48), arg 0 */
 struct kosm_s_fence {
@@ -618,5 +632,79 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_s_blend_color) == 20, "s blend color");
 /* KOSM_OP_S_GENERATE_MIPMAPS (0x84): struct kosm_s_object (id = KH_TEXTURE), arg 0.
  * KOSM_OP_S_DISPATCH_GROUPS (0x86): struct kosm_s_dispatch (grid = threadgroups), arg 0.
  * KOSM_OP_S_FILL_MODE (0x87): 1-word header, arg = 0 Fill | 1 Lines. */
+
+/* ------------------------------------------------------------------------
+ * Protocol 1.10 additions: mesh/object render pipelines & draws, counter heaps
+ * and hardware GPU timestamps.
+ * ------------------------------------------------------------------------ */
+
+/* KOSM_OP_CREATE_COUNTER_HEAP (0x0b), arg = 0 (MTL4CounterHeapTypeTimestamp) */
+struct kosm_create_counter_heap {
+   uint32_t hdr;
+   uint32_t id;
+   uint32_t count;            /* entries (1..65536) */
+   uint32_t pad;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_counter_heap) == 16, "create counter heap");
+
+/* KOSM_OP_S_RENDER_TIMESTAMP (0x64): arg bits 0..4 MTLRenderStages, bit 8 granularity.
+ * KOSM_OP_S_COMPUTE_TIMESTAMP (0x79): arg bit 8 granularity (0 relaxed, 1 precise).
+ * KOSM_OP_S_CB_TIMESTAMP (0x8b): arg 0. */
+struct kosm_s_timestamp {
+   uint32_t hdr;
+   uint32_t heap;             /* KH_COUNTER_HEAP id */
+   uint32_t index;
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_timestamp) == 12, "s timestamp");
+
+/* KOSM_OP_S_RESOLVE_COUNTERS (0x49): command-buffer level (s->enc == NULL), arg 0 */
+struct kosm_s_resolve_counters {
+   uint32_t hdr;
+   uint32_t heap;             /* KH_COUNTER_HEAP id */
+   uint32_t start;
+   uint32_t count;
+   struct kosm_u64 dst_address;
+   struct kosm_u64 dst_length;
+   uint32_t wait_fence;       /* KH_FENCE id, 0 none */
+   uint32_t update_fence;     /* KH_FENCE id, 0 none */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_resolve_counters) == 40, "s resolve counters");
+
+/* KOSM_OP_CREATE_MESH_PIPELINE (0x88): built asynchronously like render pipelines.
+ * arg bit 0: use blend[i].pad & 0xf as write_mask; bit 1: object_tg_mult;
+ * bit 2: mesh_tg_mult; bit 3: alpha_to_coverage. */
+struct kosm_create_mesh_pipeline {
+   uint32_t hdr;
+   uint32_t id;
+   uint32_t object_fn;        /* KH_FUNCTION id (Object), 0 none */
+   uint32_t mesh_fn;          /* KH_FUNCTION id (Mesh) */
+   uint32_t fragment_fn;      /* KH_FUNCTION id (Fragment), 0 none */
+   uint16_t payload_bytes;
+   uint8_t raster_samples;
+   uint8_t rasterization;     /* 0 off */
+   uint8_t max_amplification;
+   uint8_t pad[3];
+   uint16_t color_format[KOSM_MAX_COLOR];
+   struct kosm_blend blend[KOSM_MAX_COLOR];
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_create_mesh_pipeline) == 108, "cmp");
+
+/* KOSM_OP_S_DRAW_MESH (0x89), arg 0 */
+struct kosm_s_draw_mesh {
+   uint32_t hdr;
+   uint32_t grid[3];
+   uint32_t object_tg[3];
+   uint32_t mesh_tg[3];
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_draw_mesh) == 40, "s draw mesh");
+
+/* KOSM_OP_S_DRAW_MESH_INDIRECT (0x8a), arg 0 */
+struct kosm_s_draw_mesh_indirect {
+   uint32_t hdr;
+   struct kosm_u64 indirect;  /* GPU address of MTLDispatchThreadgroupsIndirectArguments */
+   uint32_t object_tg[3];
+   uint32_t mesh_tg[3];
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_s_draw_mesh_indirect) == 36, "s draw mesh indirect");
 
 #endif /* KOSM_RECORDS_H */

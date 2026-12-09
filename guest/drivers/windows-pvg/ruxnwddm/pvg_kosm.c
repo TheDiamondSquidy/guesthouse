@@ -530,6 +530,25 @@ NTSTATUS kosm_start(RUXNWDDM_ADAPTER *a)
 
 	kosm->pages_enabled = ((kosm->helper_version & 0xffffu) >= 5u &&
 			       ruxnwddm_record_read_default(L"KosmPagesEnable", 1) != 0);
+	if (kosm->dev->counter_offset == 0 && kosm->dev->clock_seq == 2 &&
+	    kosm->dev->counter_frequency != 0) {
+		LARGE_INTEGER qpf, now;
+		now = KeQueryPerformanceCounter(&qpf);
+		if (qpf.QuadPart > 0) {
+			LONGLONG guest_c = now.QuadPart;
+			UINT64 cnt_freq = kosm->dev->counter_frequency;
+			if ((UINT64)qpf.QuadPart != cnt_freq) {
+				LONGLONG q = guest_c / qpf.QuadPart;
+				LONGLONG r = guest_c % qpf.QuadPart;
+				guest_c = q * (LONGLONG)cnt_freq + (r * (LONGLONG)cnt_freq) / qpf.QuadPart;
+			}
+			kosm->dev->clock_seq = 3;
+			KeMemoryBarrier();
+			kosm->dev->counter_offset = (LONGLONG)kosm->dev->host_counter - guest_c;
+			KeMemoryBarrier();
+			kosm->dev->clock_seq = 4;
+		}
+	}
 	if (!kosm->pages_enabled || ruxnwddm_record_read(L"KosmPoolMiB") != 0)
 		pool_init(kosm);
 	else
@@ -588,4 +607,57 @@ void kosm_stop(RUXNWDDM_ADAPTER *a)
 		if (kosm->slabs[i].free_pages == kosm->slabs[i].pages)
 			ruxnwddm_free_pages(&kosm->slabs[i].mem);
 	}
+}
+
+BOOLEAN kosm_calibrate_clock(RUXNWDDM_ADAPTER *a, UINT64 *gpu_clock,
+			     UINT64 *cpu_clock, UINT64 *gpu_freq)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+	volatile struct kosm_device_page *dev;
+	LARGE_INTEGER freq, now;
+	ULONG seq1, seq2;
+	UINT64 host_c, gpu, cnt_freq, ts_freq;
+	LONGLONG off, guest_c, delta, q, r;
+
+	if (!kosm || InterlockedCompareExchange(&kosm->gone, 0, 0) || !kosm->dev)
+		return FALSE;
+	dev = kosm->dev;
+	if (dev->magic != KOSM_MAGIC || !(dev->caps.features & KOSM_FEATURE_TIMESTAMPS))
+		return FALSE;
+	ts_freq = dev->caps.timestamp_frequency;
+	if (!ts_freq)
+		return FALSE;
+	for (;;) {
+		seq1 = *(volatile ULONG *)&dev->clock_seq;
+		KeMemoryBarrier();
+		if (seq1 & 1u)
+			continue;
+		host_c = dev->host_counter;
+		gpu = dev->gpu_ts;
+		off = (LONGLONG)dev->counter_offset;
+		cnt_freq = dev->counter_frequency;
+		KeMemoryBarrier();
+		seq2 = *(volatile ULONG *)&dev->clock_seq;
+		if (seq1 == seq2 && seq1 != 0)
+			break;
+	}
+	if (!cnt_freq)
+		return FALSE;
+	now = KeQueryPerformanceCounter(&freq);
+	if (!freq.QuadPart)
+		return FALSE;
+	guest_c = now.QuadPart;
+	if ((UINT64)freq.QuadPart != cnt_freq) {
+		q = guest_c / freq.QuadPart;
+		r = guest_c % freq.QuadPart;
+		guest_c = q * (LONGLONG)cnt_freq + (r * (LONGLONG)cnt_freq) / freq.QuadPart;
+	}
+	delta = guest_c + off - (LONGLONG)host_c;
+	q = delta / (LONGLONG)cnt_freq;
+	r = delta % (LONGLONG)cnt_freq;
+	*gpu_clock = (UINT64)((LONGLONG)gpu + q * (LONGLONG)ts_freq +
+			      (r * (LONGLONG)ts_freq) / (LONGLONG)cnt_freq);
+	*cpu_clock = (UINT64)now.QuadPart;
+	*gpu_freq = ts_freq;
+	return TRUE;
 }

@@ -916,3 +916,50 @@ index b67a737..615f996 100644
  HRESULT STDMETHODCALLTYPE
  MTLD3D12CommandAllocatorImpl::Reset() {
    if (encoder_last)
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 482792a..4ae7cc1 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -96,14 +96,28 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
+   RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator_;
+   uint64_t copy_temp_version_;
+ 
++  // Occlusion queries count into this visibility buffer, an object of its
++  // own, one result per query from the top down (PvgVisibilitySlot), then
++  // a blit copies the result into the query heap; reused after Reset, when
++  // the GPU is done with it.
++  WMT::Reference<WMT::Buffer> visibility_scratch_;
++  uint64_t visibility_next_ = 0;
++
+ public:
++  // A result's place in visibility_scratch_, or false when this recording
++  // has used all 32768.
++  bool AllocateVisibilitySlot(obj_handle_t &buffer, uint64_t &offset);
+   MTLD3D12CommandAllocatorImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type);
+ 
+   ~MTLD3D12CommandAllocatorImpl() {
++    if (visibility_scratch_)
++      device_->UnregisterResidency(visibility_scratch_);
+     free(cpu_heap_);
+     cpu_heap_ = nullptr;
+     gpu_heap_buffer_ = {};
++#ifndef DXMT_PVG
+     free(gpu_heap_);
++#endif
+     gpu_heap_ = nullptr;
+   }
+ 
+@@ -219,6 +233,13 @@ public:
+     return *storage;
+   }
+ 
++  // What is left of the GPU heap (scratch for a geometry shader in
++  // compute must fit, DXMT_PVG).
++  size_t
++  GPUHeapRoom() const {
++    return gpu_heap_offset_ < kGPUHeapSize ? kGPUHeapSize - gpu_heap_offset_ : 0;
++  }
++
+   std::tuple<void *, size_t>
+   AllocateGPUHeap(size_t Length, size_t Alignment) {
+     if (!Length)

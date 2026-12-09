@@ -184,6 +184,7 @@ HRESULT umd_inner_create(UMD_DEVICE *dev)
 
 void umd_inner_destroy(UMD_DEVICE *dev)
 {
+	umd_video_destroy(dev);
 	umd_blt_destroy(dev);
 	if (dev->context_inner) {
 		ID3D11DeviceContext1_ClearState(dev->context_inner);

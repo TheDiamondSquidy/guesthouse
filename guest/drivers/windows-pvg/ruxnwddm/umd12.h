@@ -290,6 +290,8 @@ void umd12_fill_resource_funcs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f);
 void APIENTRY umd12_check_res_alloc_info(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATERESOURCE_0003 *res,
 					 D3D12DDI_RESOURCE_OPTIMIZATION_FLAGS flags, UINT32 align_rest,
 					 UINT node_mask, D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *out);
+BOOL umd12_fits_surface(const D3D12_RESOURCE_DESC *rd, BOOL primary);
+HRESULT umd12_allocate_kernel_surface(UMD12_DEVICE *dev, UMD12_RESOURCE *r, BOOL shared);
 D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY umd12_calc_heap_res_sizes(
 	D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP_0001 *heap_args,
 	const D3D12DDIARG_CREATERESOURCE_0003 *res_args);
@@ -347,11 +349,15 @@ void umd12_query_destroy(UMD12_DEVICE *dev);
 void umd12_fill_queries(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f);
 void umd12_fill_cmdlist_extras_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f);
 
-// umd12_present_convert.c: buffers of other formats shown through BGRA8.
+// umd12_present_convert.c: buffers of other formats shown through BGRA8,
+// and GPU-only windowed Blt copies into the compositor surface.
 BOOL umd12_present_convertible(const D3D12_RESOURCE_DESC *rd);
 HRESULT umd12_present_make_display(UMD12_DEVICE *dev, UMD12_RESOURCE *r);
 BOOL umd12_present_convert(UMD12_DEVICE *dev, struct umd12_command_queue *q, UMD12_RESOURCE *src);
 void umd12_present_forget(ID3D12Resource *display);
+void umd12_blt_forget(ULONG64 token);
+BOOL umd12_blt_copy_cl(UMD12_COMMAND_LIST *cl, struct umd12_command_queue *q, UMD12_RESOURCE *src);
+BOOL umd12_blt_copy_queue(UMD12_DEVICE *dev, struct umd12_command_queue *q, UMD12_RESOURCE *src);
 
 // umd12_present.c
 void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE hq,

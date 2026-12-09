@@ -51,6 +51,8 @@ struct wm_kosm_cb {
 
 	obj_handle_t open_encoder;
 	uint64_t commit_no;
+	uint32_t pending_for_render;
+	uint32_t pending_for_compute;
 	bool has_work;
 	bool has_non_empty_encoder;
 	bool committed;
@@ -75,9 +77,13 @@ struct wm_kosm_enc {
 	uint64_t vs_base[KOSM_ARG_MAX_BUFFERS];
 	uint64_t fs_base[KOSM_ARG_MAX_BUFFERS];
 	uint64_t cs_base[KOSM_ARG_MAX_BUFFERS];
+	uint64_t os_base[KOSM_ARG_MAX_BUFFERS];
+	uint64_t ms_base[KOSM_ARG_MAX_BUFFERS];
 	bool vs_dirty;
 	bool fs_dirty;
 	bool cs_dirty;
+	bool os_dirty;
+	bool ms_dirty;
 	bool has_pipeline;
 	bool blending;
 	bool persistent_compute;

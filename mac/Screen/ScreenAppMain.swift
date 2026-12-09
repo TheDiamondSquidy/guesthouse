@@ -237,7 +237,11 @@ final class StandaloneScreenModel {
         let rmhost = helpers?.appending(path: "rmhost").path(percentEncoded: false)
         let share = helpers?.appending(path: "guesthouse-share").path(percentEncoded: false)
         let scale = (NSScreen.main?.backingScaleFactor ?? 2) >= 2 && ScreenPrefs.sharp(m.id, defaults: ScreenPrefs.sharedDefaults) ? 2 : 1
-        var req: [String: Any] = ["op": "start", "machine": m.agentID, "scale": scale, "refresh_hz": 60]
+        let follows = ScreenPrefs.follows(m.id, defaults: ScreenPrefs.sharedDefaults)
+        let refreshHz = follows
+            ? WantedScreen.clampedRefreshHz(NSScreen.main?.maximumFramesPerSecond ?? WantedScreen.defaultRefreshHz)
+            : ScreenPrefs.fixedRefreshHz(m.id, defaults: ScreenPrefs.sharedDefaults)
+        var req: [String: Any] = ["op": "start", "machine": m.agentID, "scale": scale, "refresh_hz": refreshHz]
         if let qemu, FileManager.default.isExecutableFile(atPath: qemu) { req["qemu"] = qemu }
         if let pvgHost, FileManager.default.isExecutableFile(atPath: pvgHost) { req["pvg_host"] = pvgHost }
         if let rmhost, FileManager.default.isExecutableFile(atPath: rmhost) { req["rmhost"] = rmhost }

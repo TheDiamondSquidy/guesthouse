@@ -119,6 +119,24 @@ static BOOL is_occlusion(D3D12DDI_QUERY_TYPE type)
 	return real && (type == D3D12DDI_QUERY_TYPE_OCCLUSION || type == D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION);
 }
 
+static BOOL is_hw_timestamp(D3D12DDI_QUERY_TYPE type)
+{
+	static int hw = -1;
+
+	if (hw < 0) {
+		typedef unsigned char (*fn_t)(void);
+#ifdef _WIN64
+		HMODULE mod = GetModuleHandleW(L"winemetal.dll");
+#else
+		HMODULE mod = GetModuleHandleW(L"winemetal32.dll");
+#endif
+		fn_t f = mod ? (fn_t)(void *)GetProcAddress(mod, "RuxnKosmHasTimestamps") : NULL;
+		hw = f && f() ? 1 : 0;
+		umd_logf("umd12 timestamp queries: %s", UMD_S(hw ? "MTL4CounterHeap (DXMT)" : "CPU QPC (stand-in)"));
+	}
+	return hw && type == D3D12DDI_QUERY_TYPE_TIMESTAMP;
+}
+
 static void APIENTRY begin_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hqh, D3D12DDI_QUERY_TYPE type,
 				 UINT index)
 {
@@ -135,7 +153,7 @@ static void APIENTRY end_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hq
 	UMD12_QUERY_HEAP *qh = hqh.pDrvPrivate;
 	LARGE_INTEGER now;
 
-	if (is_occlusion(type) && cl_of(hcl) && cl_of(hcl)->inner && qh && qh->inner) {
+	if ((is_occlusion(type) || is_hw_timestamp(type)) && cl_of(hcl) && cl_of(hcl)->inner && qh && qh->inner) {
 		ID3D12GraphicsCommandList_EndQuery(cl_of(hcl)->inner, qh->inner, (D3D12_QUERY_TYPE)type, index);
 		return;
 	}
@@ -194,7 +212,7 @@ static void APIENTRY resolve_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEA
 		umd_logf("umd12 ResolveQueryData: query type %u not answered", (ULONG64)type);
 		return;
 	}
-	if (is_occlusion(type) && qh && qh->inner) {
+	if ((is_occlusion(type) || is_hw_timestamp(type)) && qh && qh->inner) {
 		ID3D12GraphicsCommandList_ResolveQueryData(cl->inner, qh->inner, (D3D12_QUERY_TYPE)type, start, count,
 							   dst->inner, offset);
 		return;

@@ -145,7 +145,8 @@ bool wm_surface_kosm_wanted(const struct WMTTextureInfo *info)
 	fmt = wm_base_format(info->pixel_format);
 	if (fmt == WMTPixelFormatBGRA8Unorm || fmt == WMTPixelFormatBGRA8Unorm_sRGB ||
 	    fmt == WMTPixelFormatRGBA8Unorm || fmt == WMTPixelFormatRGBA8Unorm_sRGB ||
-	    fmt == WMTPixelFormatRGB10A2Unorm || fmt == WMTPixelFormatBGR10A2Unorm)
+	    fmt == WMTPixelFormatRGB10A2Unorm || fmt == WMTPixelFormatBGR10A2Unorm ||
+	    one_byte(fmt) || fmt == WMTPixelFormatRGBA16Float)
 		return true;
 	memset(&request, 0, sizeof(request));
 	return false;

@@ -355,6 +355,8 @@ obj_handle_t wm_kosm_new_command_buffer(obj_handle_t queue)
 	cb = calloc(1, sizeof(*cb));
 	if (!cb)
 		goto out;
+	cb->pending_for_render = KOSM_MTL_STAGE_ALL;
+	cb->pending_for_compute = KOSM_MTL_STAGE_ALL;
 	h = new_object(K_COMMAND_BUFFER);
 	if (!h) {
 		free(cb);
@@ -398,6 +400,16 @@ void wm_kosm_free_enc(struct wm_kosm_enc *enc)
 {
 	free(enc);
 }
+
+static uint32_t render_stage_mask(void)
+{
+	return wm_kosm_has_mesh()
+		? (KOSM_MTL_STAGE_VERTEX | KOSM_MTL_STAGE_FRAGMENT |
+		   KOSM_MTL_STAGE_OBJECT | KOSM_MTL_STAGE_MESH)
+		: (KOSM_MTL_STAGE_VERTEX | KOSM_MTL_STAGE_FRAGMENT);
+}
+
+static const uint32_t k_compute_stages = KOSM_MTL_STAGE_DISPATCH | KOSM_MTL_STAGE_BLIT;
 
 obj_handle_t wm_kosm_begin_render(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info)
 {
@@ -554,7 +566,11 @@ obj_handle_t wm_kosm_begin_render(obj_handle_t cmdbuf, struct WMTRenderPassInfo 
 	}
 	if (n_clr_words)
 		memcpy(tail, clr_words, n_clr_words * 4);
-	wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES, KOSM_MTL_STAGE_ALL, KOSM_MTL_STAGE_ALL);
+	if (cb->pending_for_render) {
+		wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES,
+				     cb->pending_for_render, render_stage_mask());
+		cb->pending_for_render = 0;
+	}
 
 	eh = new_object(K_ENCODER);
 	if (!eh) {
@@ -598,7 +614,11 @@ static obj_handle_t begin_compute_or_blit(obj_handle_t cmdbuf, uint8_t kind, boo
 	e->local_threads[1] = 1;
 	e->local_threads[2] = 1;
 	wm_kosm_stream_emit_hdr(cb, KOSM_OP_S_COMPUTE_BEGIN, 0);
-	wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES, KOSM_MTL_STAGE_ALL, KOSM_MTL_STAGE_ALL);
+	if (cb->pending_for_compute) {
+		wm_kosm_emit_barrier(cb, KOSM_BARRIER_QUEUE_STAGES,
+				     cb->pending_for_compute, k_compute_stages);
+		cb->pending_for_compute = 0;
+	}
 
 	eh = new_object(K_ENCODER);
 	if (!eh) {
@@ -634,6 +654,14 @@ static void end_encoding_locked(obj_handle_t encoder)
 	e->ended = true;
 	if (e->cb->open_encoder == encoder)
 		e->cb->open_encoder = 0;
+	if (e->kind == 0) {
+		uint32_t rs = render_stage_mask();
+		e->cb->pending_for_render |= rs;
+		e->cb->pending_for_compute |= rs;
+	} else if (e->sub_ops > 0) {
+		e->cb->pending_for_render |= k_compute_stages;
+		e->cb->pending_for_compute |= k_compute_stages;
+	}
 	wm_kosm_stream_emit_hdr(e->cb, KOSM_OP_S_END_ENCODER, 0);
 }
 

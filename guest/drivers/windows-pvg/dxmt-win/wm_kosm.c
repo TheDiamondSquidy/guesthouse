@@ -7,9 +7,15 @@
 #include "wm_kosm.h"
 #include "ruxnwddm_escape.h"
 
+#ifdef _WIN64
 #define SLAB_BYTES		(16u << 20)
 #define STREAM_SLAB_BYTES	(4u << 20)
 #define STAGE_BYTES		(4u << 20)
+#else
+#define SLAB_BYTES		(4u << 20)
+#define STREAM_SLAB_BYTES	(1u << 20)
+#define STAGE_BYTES		(1u << 20)
+#endif
 #define STREAM_CHUNK_BYTES	(256u << 10)
 #define MOST_SLABS		256u
 #define MOST_FREE_BLOCKS	1024u
@@ -67,7 +73,8 @@ static uint32_t values_count, events_count;
 
 static uint64_t ring_head, cached_tail, next_commit_no;
 static unsigned uncommitted_work_cbs;
-static uint32_t vs_table_id, fs_table_id, cs_table_id;
+static uint32_t vs_table_id, fs_table_id, cs_table_id, os_table_id, ms_table_id;
+static uint32_t resolve_fence_id, kosm_version;
 
 static uint32_t next_low_id = 1, next_high_id;
 static uint32_t *free_low_ids, *free_high_ids;
@@ -133,6 +140,11 @@ void wm_kosm_uncommitted_dec(void)
 uint32_t wm_kosm_vs_table(void) { return vs_table_id; }
 uint32_t wm_kosm_fs_table(void) { return fs_table_id; }
 uint32_t wm_kosm_cs_table(void) { return cs_table_id; }
+uint32_t wm_kosm_os_table(void) { return os_table_id; }
+uint32_t wm_kosm_ms_table(void) { return ms_table_id; }
+uint32_t wm_kosm_resolve_fence(void) { return resolve_fence_id; }
+const struct kosm_device_page *wm_kosm_device_page(void) { return dp; }
+uint32_t wm_kosm_version(void) { return kosm_version; }
 
 uint32_t wm_kosm_next_serial(void)
 {
@@ -613,6 +625,32 @@ static void slab_return_block(struct wm_kosm_slab *s, uint32_t offset, uint32_t 
 	s->free_count++;
 }
 
+static unsigned count_slabs_kind(bool streams)
+{
+	unsigned n = 0;
+
+	for (unsigned i = 0; i < MOST_SLABS; i++)
+		if (slabs[i].used && slabs[i].streams == streams)
+			n++;
+	return n;
+}
+
+static void maybe_free_empty_slab(struct wm_kosm_slab *s)
+{
+	struct ruxnwddm_escape_kosm_region_free rf;
+
+	if (!s || !s->used || s->free_count != 1 || s->free[0].offset != 0 ||
+	    s->free[0].length != s->size)
+		return;
+	if (count_slabs_kind(s->streams) <= 1)
+		return;
+	memset(&rf, 0, sizeof(rf));
+	rf.region = s->region_id;
+	rf.serial = s->region_serial;
+	pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION_FREE, &rf, sizeof(rf), NULL);
+	memset(s, 0, sizeof(*s));
+}
+
 void wm_kosm_reap(void)
 {
 	uint64_t done = wm_kosm_completed();
@@ -632,6 +670,7 @@ void wm_kosm_reap(void)
 			wm_kosm_free_id(it.id);
 		} else if (it.kind == RETIRE_SLAB_BLOCK) {
 			slab_return_block(it.slab, it.offset, it.length);
+			maybe_free_empty_slab(it.slab);
 		} else if (it.kind == RETIRE_REGION) {
 			struct ruxnwddm_escape_kosm_region_free rf;
 
@@ -876,11 +915,10 @@ bool wm_kosm_stage_blob(const void *bytes, uint32_t size, uint32_t *region_out, 
 static bool create_arg_table(uint32_t *id_out)
 {
 	uint32_t id = wm_kosm_alloc_id(false);
-	struct kosm_create_argument_table rec;
+	struct kosm_create_argument_table rec = {0};
 
 	if (!id)
 		return false;
-	memset(&rec, 0, sizeof(rec));
 	rec.hdr = KOSM_HDR(KOSM_OP_CREATE_ARGUMENT_TABLE,
 			   KOSM_WORDS(struct kosm_create_argument_table), KOSM_ARG_MAX_TEXTURES);
 	rec.id = id;
@@ -893,39 +931,37 @@ static bool create_arg_table(uint32_t *id_out)
 
 bool wm_kosm_try_open(void)
 {
-	struct ruxnwddm_escape_kosm_open esc;
+	struct ruxnwddm_escape_kosm_open esc = {0};
 	LONG st = 0;
 
 	if (wm_kosm_on)
 		return true;
 	if (wm_kosm_env_is("RUXN_KOSM", '0') || wm_kosm_process_skipped())
 		return false;
-	memset(&esc, 0, sizeof(esc));
 	esc.version = KOSM_VERSION;
 	esc.queues = 1;
-	esc.ring_size = 262144u;
-	esc.values_count = 262144u;
-	esc.events_count = 2048u;
-	esc.compl_count = 256u;
+#ifdef _WIN64
+	esc.ring_size = 262144u; esc.values_count = 262144u;
+#else
+	esc.ring_size = 131072u; esc.values_count = 65536u;
+#endif
+	esc.events_count = 2048u; esc.compl_count = 256u;
 	if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_OPEN, &esc, sizeof(esc), &st)) {
 		pvg_log("kosm: OPEN failed (status 0x%08lx), falling back to ruxnpvg", (unsigned long)st);
 		return false;
 	}
 	if (esc.version < ((KOSM_VERSION_MAJOR << 16) | 4u) || !esc.block_va || !esc.device_va) {
-		pvg_log("kosm: negotiated version 0x%x < 1.4, falling back to ruxnpvg",
-			esc.version);
+		pvg_log("kosm: negotiated version 0x%x < 1.4, falling back to ruxnpvg", esc.version);
 		return false;
 	}
 	hdr = (struct kosm_ctx_header *)(uintptr_t)esc.block_va;
 	dp = (const struct kosm_device_page *)(uintptr_t)esc.device_va;
 	doorbell = esc.doorbell_va ? (volatile uint32_t *)(uintptr_t)esc.doorbell_va : NULL;
 	ring = (uint8_t *)hdr + hdr->ring_offset;
-	ring_size = hdr->ring_size;
-	ring_mask = ring_size - 1u;
+	ring_size = hdr->ring_size; ring_mask = ring_size - 1u;
 	values = (struct kosm_value_slot *)((uint8_t *)hdr + hdr->values_offset);
 	events = (volatile uint64_t *)((uint8_t *)hdr + hdr->events_offset);
-	values_count = hdr->values_count;
-	events_count = hdr->events_count;
+	values_count = hdr->values_count; events_count = hdr->events_count;
 	next_high_id = values_count;
 
 	if (!create_arg_table(&vs_table_id) || !create_arg_table(&fs_table_id) ||
@@ -934,6 +970,24 @@ bool wm_kosm_try_open(void)
 					&stage_region_serial, NULL, (void **)&stage_va)) {
 		pvg_log("FAILED: kosm initial table/staging setup");
 		return false;
+	}
+	kosm_version = esc.version;
+	if (kosm_version >= ((KOSM_VERSION_MAJOR << 16) | 10u)) {
+		if ((dp->caps.features & KOSM_FEATURE_MESH) &&
+		    (!create_arg_table(&os_table_id) || !create_arg_table(&ms_table_id))) {
+			pvg_log("FAILED: kosm 1.10 object/mesh arg table setup");
+			return false;
+		}
+		if (dp->caps.features & KOSM_FEATURE_TIMESTAMPS) {
+			uint32_t fid = wm_kosm_alloc_id(false);
+			struct kosm_create_sync sr = {0};
+			sr.hdr = KOSM_HDR(KOSM_OP_CREATE_SYNC, KOSM_WORDS(sr), KOSM_SYNC_FENCE);
+			sr.id = fid;
+			if (fid && wm_kosm_ring_write(&sr, sizeof(sr)))
+				resolve_fence_id = fid;
+			else if (fid)
+				wm_kosm_free_id(fid);
+		}
 	}
 	wm_kosm_publish();
 	wm_kosm_on = true;

@@ -218,7 +218,7 @@ index 96ced95..8fb0b95 100644
    }
  }
 diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
-index 97fffc7..2848dfd 100644
+index 97fffc7..659a5c0 100644
 --- a/src/winemetal/winemetal.h
 +++ b/src/winemetal/winemetal.h
 @@ -120,6 +120,9 @@ enum WMTResourceOptions : uint64_t {
@@ -231,7 +231,53 @@ index 97fffc7..2848dfd 100644
  };
  
  struct WMTMemoryPointer {
-@@ -1229,6 +1232,10 @@ enum WMTRenderCommandType : uint16_t {
+@@ -891,6 +894,7 @@ enum WMTBlitCommandType : uint16_t {
+   WMTBlitCommandCopyFromTextureToBufferWithBlitOption,
+   WMTBlitCommandResetCommandsInBuffer,
+   WMTBlitCommandCopyTexture,
++  WMTBlitCommandWriteTimestamp,
+ };
+ 
+ enum WMTBlitOption : uint16_t {
+@@ -1052,6 +1056,14 @@ struct wmtcmd_blit_copy_texture {
+   obj_handle_t dst;
+ };
+ 
++struct wmtcmd_blit_writetimestamp {
++  enum WMTBlitCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t heap;
++  uint32_t index;
++};
++
+ WINEMETAL_API void MTLBlitCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
+ 
+ enum WMTComputeCommandType : uint16_t {
+@@ -1069,6 +1081,7 @@ enum WMTComputeCommandType : uint16_t {
+   WMTComputeCommandUpdateFence,
+   WMTComputeCommandMemoryBarrier,
+   WMTComputeCommandExecuteCommandsInBuffer,
++  WMTComputeCommandWriteTimestamp,
+ };
+ 
+ struct wmtcmd_compute_nop {
+@@ -1177,6 +1190,14 @@ struct wmtcmd_compute_executecommands {
+   uint32_t length;
+ };
+ 
++struct wmtcmd_compute_writetimestamp {
++  enum WMTComputeCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t heap;
++  uint32_t index;
++};
++
+ WINEMETAL_API void MTLComputeCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
+ 
+ enum WMTRenderCommandType : uint16_t {
+@@ -1229,6 +1250,11 @@ enum WMTRenderCommandType : uint16_t {
    WMTRenderCommandSetBlendFactor,
    WMTRenderCommandSetStencilRef,
    WMTRenderCommandSetDepthStencilState,
@@ -239,10 +285,26 @@ index 97fffc7..2848dfd 100644
 +  WMTRenderCommandSetTessellationFactorBuffer,
 +  WMTRenderCommandDrawPatches,
 +  WMTRenderCommandDrawPatchesIndirect,
++  WMTRenderCommandWriteTimestamp,
  };
  
  struct wmtcmd_render_nop {
-@@ -1560,6 +1567,39 @@ struct wmtcmd_render_fence_op {
+@@ -1237,6 +1263,14 @@ struct wmtcmd_render_nop {
+   struct WMTMemoryPointer next;
+ };
+ 
++struct wmtcmd_render_writetimestamp {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t heap;
++  uint32_t index;
++};
++
+ enum WMTRenderStages : uint8_t {
+   WMTRenderStageVertex = 1,
+   WMTRenderStageFragment = 2,
+@@ -1560,6 +1594,39 @@ struct wmtcmd_render_fence_op {
    enum WMTRenderStages stages;
  };
  
@@ -282,3 +344,15 @@ index 97fffc7..2848dfd 100644
  struct wmtcmd_render_dxmt_tessellation_mesh_draw {
    enum WMTRenderCommandType type;
    uint16_t reserved[3];
+@@ -2148,4 +2215,10 @@ WINEMETAL_API void MTLTexture_getBytes(
+     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
+ );
+ 
++WINEMETAL_API bool RuxnKosmHasMesh(void);
++WINEMETAL_API bool RuxnKosmHasTimestamps(void);
++WINEMETAL_API uint64_t RuxnKosmTimestampFrequency(void);
++WINEMETAL_API bool RuxnKosmClockCalibration(uint64_t *gpu_ts, uint64_t *cpu_qpc);
++WINEMETAL_API obj_handle_t RuxnNewCounterHeap(uint32_t count);
++
+ #endif
+\ No newline at end of file

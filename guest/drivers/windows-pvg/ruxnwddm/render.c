@@ -223,12 +223,20 @@ NTSTATUS ruxnwddm_node_metadata(UINT node, DXGKARG_GETNODEMETADATA *args)
 	return STATUS_SUCCESS;
 }
 
-// The GPU's clock is the CPU's: both read from the same counter.
-NTSTATUS ruxnwddm_calibrate_clock(DXGKARG_CALIBRATEGPUCLOCK *args)
+// Calibrated Metal GPU clock when Kosm 1.10 timestamps are up; else QPC.
+NTSTATUS ruxnwddm_calibrate_clock(RUXNWDDM_ADAPTER *a, DXGKARG_CALIBRATEGPUCLOCK *args)
 {
 	LARGE_INTEGER frequency;
-	LARGE_INTEGER now = KeQueryPerformanceCounter(&frequency);
+	LARGE_INTEGER now;
+	UINT64 gpu_clock = 0, cpu_clock = 0, gpu_freq = 0;
 
+	if (kosm_calibrate_clock(a, &gpu_clock, &cpu_clock, &gpu_freq)) {
+		args->GpuClockCounter = gpu_clock;
+		args->CpuClockCounter = cpu_clock;
+		args->GpuFrequency = gpu_freq;
+		return STATUS_SUCCESS;
+	}
+	now = KeQueryPerformanceCounter(&frequency);
 	args->GpuClockCounter = (UINT64)now.QuadPart;
 	args->CpuClockCounter = (UINT64)now.QuadPart;
 	args->GpuFrequency = (UINT64)frequency.QuadPart;

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
-index 22b5ea5..3f28fb7 100644
+index 22b5ea5..368fa16 100644
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
 @@ -251,6 +251,40 @@ MTLD3D12PipelineState::InitializeShader(
@@ -112,7 +112,7 @@ index 22b5ea5..3f28fb7 100644
      common.next = nullptr;
  
      if (pDesc->VS.pShaderBytecode && pDesc->HS.pShaderBytecode && pDesc->DS.pShaderBytecode) {
-@@ -1158,6 +1212,23 @@ CreateGraphicsPipelineState(
+@@ -1158,6 +1212,27 @@ CreateGraphicsPipelineState(
  ) {
    InitReturnPtr(ppPipelineState);
    Com<MTLD3D12GraphicsPipelineStateImpl> pso;
@@ -129,8 +129,12 @@ index 22b5ea5..3f28fb7 100644
 +      return pso->QueryInterface(riid, ppPipelineState);
 +    }
 +  } else if (pDesc->HS.pShaderBytecode && !pDesc->GS.pShaderBytecode) {
-+    // Metal's own tessellator: a hull kernel and patch draws.
-+    pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12TessellationNativePipelineStateImpl(pDevice));
++    // Kosmodrom 1.10 runs Metal 4 object/mesh tessellation natively; legacy PVG
++    // falls back to hull compute + patch draws.
++    if (RuxnKosmHasMesh())
++      pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12TessellationGraphicsPipelineStateImpl(pDevice));
++    else
++      pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12TessellationNativePipelineStateImpl(pDevice));
 +  } else
 +#endif
    if (pDesc->GS.pShaderBytecode)
@@ -501,7 +505,7 @@ index 0000000..c350d73
 +  }
 +};
 diff --git a/src/d3d12/d3d12_query_heap.cpp b/src/d3d12/d3d12_query_heap.cpp
-index 904c58f..11ef3c6 100644
+index 904c58f..1c79c54 100644
 --- a/src/d3d12/d3d12_query_heap.cpp
 +++ b/src/d3d12/d3d12_query_heap.cpp
 @@ -18,6 +18,7 @@
@@ -512,12 +516,17 @@ index 904c58f..11ef3c6 100644
  
  namespace dxmt {
  
-@@ -27,9 +28,32 @@ public:
+@@ -27,9 +28,39 @@ public:
  
    HRESULT
    Initialize(const D3D12_QUERY_HEAP_DESC *pDesc) {
 +    Type = pDesc->Type;
 +    Count = pDesc->Count;
++    if ((Type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP || Type == D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP) &&
++        Count && RuxnKosmHasTimestamps()) {
++      CounterHeap = RuxnNewCounterHeap(Count);
++      return CounterHeap ? S_OK : E_OUTOFMEMORY;
++    }
 +    if (Type != D3D12_QUERY_HEAP_TYPE_OCCLUSION || !Count)
 +      return S_OK;
 +    for (uint64_t first = 0; first < Count; first += kPvgVisibilityResults) {
@@ -540,6 +549,8 @@ index 904c58f..11ef3c6 100644
 +  ~MTLD3D12QueryHeapImpl() {
 +    for (auto &buffer : Visibility)
 +      device_->UnregisterResidency(buffer);
++    if (CounterHeap)
++      NSObject_release(CounterHeap);
 +  }
 +
    HRESULT

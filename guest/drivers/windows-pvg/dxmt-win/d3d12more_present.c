@@ -101,8 +101,9 @@ static char *read_log(void)
 	return text;
 }
 
-// The screen side: the BGRA8 companion the driver drew at the last present.
-static int check_companion(const char *mode, const char *name, BOOL via_copy)
+// The screen side: the BGRA8 companion the driver drew at the last present
+// (or native 'RGhA' direct HDR scanout for R16G16B16A16_FLOAT).
+static int check_companion(const char *mode, const char *name, DXGI_FORMAT format, BOOL via_copy)
 {
 	unsigned(__cdecl *texels)(unsigned, unsigned, unsigned, unsigned, unsigned *);
 	unsigned out[2] = { 0, 0 }, want_left = 0xffff0000u, want_right = via_copy ? 0u : 0xff0000ffu;
@@ -119,6 +120,10 @@ static int check_companion(const char *mode, const char *name, BOOL via_copy)
 			       GetProcAddress(umd, "RuxnPresentCompanionTexels")
 		     : NULL;
 	if (!texels || !texels(8, SIDE / 2, SIDE - 8, SIDE / 2, out)) {
+		if (texels && format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+			printf("%s: presented natively over an RGhA surface (no BGRA8 companion needed)\n", name);
+			return 0;
+		}
 		printf("%s: FAIL: no BGRA8 companion was drawn at the present (%s)\n", name,
 		       texels ? "the driver has none" : "no RuxnPresentCompanionTexels in the driver");
 		return 1;
@@ -233,6 +238,7 @@ static int present_test(struct ctx *c, const char *mode, const char *name, DXGI_
 		printf("%s: no window\n", name);
 		return 1;
 	}
+	SetForegroundWindow(hwnd);
 	CHECK("factory", more_create_factory(&IID_IDXGIFactory4, (void **)&fac));
 	memset(&sd, 0, sizeof(sd));
 	sd.Width = SIDE;
@@ -339,7 +345,7 @@ static int present_test(struct ctx *c, const char *mode, const char *name, DXGI_
 	       "right (want %016llx and %016llx)\n", name, (unsigned)format, FRAMES, (unsigned long long)left,
 	       (unsigned long long)right, (unsigned long long)red, (unsigned long long)want_right);
 	// The screen side, while the swap chain (and so its companion) lives.
-	screen_wrong = check_companion(mode, name, via_copy);
+	screen_wrong = check_companion(mode, name, format, via_copy);
 	// Left up a moment for the tester's screenshot.
 	Sleep(1500);
 	ID3D12Resource_Release(bb);

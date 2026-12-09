@@ -55,6 +55,7 @@ pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
 pub const PORTS_DEVICE: &str = "virtio-serial-pci,id=ports";
 pub const CLIPBOARD_PORT: &str = crate::clipboard::PORT_NAME;
 pub const GUEST_AGENT_PORT: &str = crate::guest_channel::PORT_NAME;
+pub const VDEC_PORT: &str = "com.ruxn.guesthouse.vdec";
 
 /// The firmware file (QEMU's `-fw_cfg`) a Linux guest reads its shared folder's 9p mount tag from.
 pub const SHARE_FILE: &str = "opt/com.ruxn.guesthouse/share";
@@ -518,6 +519,11 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         let agent_socket = value(&launch.guest_agent_socket);
         add(&["-chardev", &format!("socket,id=guestagent,path={agent_socket},server=on,wait=off")]);
         add(&["-device", &format!("virtserialport,chardev=guestagent,name={GUEST_AGENT_PORT}")]);
+        if launch.kind == WINDOWS {
+            let vdec_socket = value(&launch.run_dir.join("vdec.sock"));
+            add(&["-chardev", &format!("socket,id=vdec,path={vdec_socket},server=on,wait=off")]);
+            add(&["-device", &format!("virtserialport,chardev=vdec,name={VDEC_PORT}")]);
+        }
     }
     if let Some(SharedFolder { path: share_path, read_only, way: ShareWay::Virtio9p { mount_tag } }) =
         &launch.shared_folder

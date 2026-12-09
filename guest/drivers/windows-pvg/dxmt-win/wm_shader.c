@@ -39,6 +39,8 @@
 #include "winemetal_pvg.h"
 
 void wm_passprof_compiled(const void *library, size_t length, uint64_t dxbc1, uint64_t dxbc2);	// wm_internal.h
+void wm_aircache_note_store(const char *dir);
+void wm_aircache_touch_if_old(const char *path);
 
 #include "triangle_dxbc.h"
 // Built without the stand-in (build.sh with RUXN_STANDIN=0), there are no
@@ -612,6 +614,7 @@ static void *cache_load(const char *key_hex, size_t *size_out)
 		return NULL;
 	}
 	CloseHandle(f);
+	wm_aircache_touch_if_old(path);
 	*size_out = hdr.data_size;
 	return buf;
 }
@@ -642,6 +645,8 @@ static void cache_store(const char *key_hex, const void *data, size_t size)
 	CloseHandle(f);
 	if (!ok || !MoveFileExA(tmp_path, final_path, MOVEFILE_REPLACE_EXISTING))
 		DeleteFileA(tmp_path);
+	else
+		wm_aircache_note_store(cache_dir);
 }
 
 // ---------------------------------------------------------------------

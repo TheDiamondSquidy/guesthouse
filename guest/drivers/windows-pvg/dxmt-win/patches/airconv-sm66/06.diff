@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
-index cba4153..a0e9734 100644
+index cba4153..a42b815 100644
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
 @@ -8,10 +8,12 @@
@@ -257,7 +257,15 @@ index cba4153..a0e9734 100644
    return llvm::Error::success();
  }
  
-@@ -409,9 +430,28 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -385,6 +406,7 @@ to_air_interpolation(InterpolationMode mode) {
+   switch (mode) {
+   case InterpolationMode::Constant:
+     return Interpolation::flat;
++  case InterpolationMode::Undefined:
+   case InterpolationMode::Linear:
+     return Interpolation::center_perspective;
+   case InterpolationMode::LinearCentroid:
+@@ -409,9 +431,28 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
    const EntryPoint &entry = shader->dxil_entry;
    uint32_t input_count = (uint32_t)entry.inputs.size();
    uint32_t max_input_register = 0;
@@ -286,7 +294,7 @@ index cba4153..a0e9734 100644
      if (element.semantic_kind == SemanticKind::SampleIndex) {
        using namespace shader::common;
        shader->signature_handlers.push_back([=](SignatureContext &ctx) {
-@@ -450,6 +490,20 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -450,6 +491,20 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
          auto user = element_attribute_name(element, row);
          if (auto err = user.takeError())
            return err;
@@ -307,7 +315,7 @@ index cba4153..a0e9734 100644
          shader->signature_handlers.push_back([=, user = *user, reg = reg + row,
                                                interpolation = *interpolation](SignatureContext &ctx) {
            bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << i)) && interpolation != air::Interpolation::flat;
-@@ -529,6 +583,9 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -529,6 +584,9 @@ initialize_pixel_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
        });
        break;
      }
@@ -317,7 +325,7 @@ index cba4153..a0e9734 100644
      default:
        return unsupported(
            "dxil: unsupported pixel shader input semantic " + std::to_string((uint32_t)element.semantic_kind)
-@@ -728,6 +785,9 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -728,6 +786,9 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
        });
        break;
      }
@@ -327,7 +335,7 @@ index cba4153..a0e9734 100644
      default:
        return unsupported(
            "dxil: unsupported geometry shader output semantic " + std::to_string((uint32_t)element.semantic_kind)
-@@ -735,6 +795,13 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -735,6 +796,13 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
      }
    }
    shader->max_output_register = max_output_register;
@@ -341,7 +349,7 @@ index cba4153..a0e9734 100644
    return llvm::Error::success();
  }
  
-@@ -897,6 +964,9 @@ initialize_domain_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -897,6 +965,9 @@ initialize_domain_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
        }
        break;
      }
@@ -351,7 +359,7 @@ index cba4153..a0e9734 100644
      default:
        return unsupported(
            "dxil: unsupported domain shader output semantic " + std::to_string((uint32_t)element.semantic_kind)
-@@ -904,6 +974,12 @@ initialize_domain_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
+@@ -904,6 +975,12 @@ initialize_domain_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
      }
    }
    shader->max_output_register = max_output_register;
@@ -364,7 +372,7 @@ index cba4153..a0e9734 100644
    return llvm::Error::success();
  }
  
-@@ -1130,6 +1206,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
+@@ -1130,6 +1207,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
          break;
        case kOpSampleCmp:
        case kOpSampleCmpLevelZero:
@@ -372,7 +380,7 @@ index cba4153..a0e9734 100644
        case kOpTextureGatherCmp:
          if (auto err = record_usage(false, false, true, true))
            return err;
-@@ -1173,6 +1250,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
+@@ -1173,6 +1251,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
    }}
    // clang-format on
  
@@ -380,7 +388,7 @@ index cba4153..a0e9734 100644
    return llvm::Error::success();
  }
  
-@@ -1186,14 +1264,21 @@ initialize(
+@@ -1186,14 +1265,21 @@ initialize(
      const void *pDxilBlob, size_t DxilBlobSize, sm50_shader_t *ppShader, MTL_SHADER_REFLECTION *pRefl,
      sm50_error_t *ppError
  ) {

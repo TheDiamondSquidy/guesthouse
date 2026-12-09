@@ -19,7 +19,8 @@ void ruxnwddm_blt_init(RUXNWDDM_ADAPTER *a)
 }
 
 // From the present DDI, in the presenting process.
-void ruxnwddm_blt_note(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, const RUXNWDDM_ALLOCATION *dst)
+void ruxnwddm_blt_note(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, const RUXNWDDM_ALLOCATION *dst,
+		       const RECT *src_rect, const RECT *dst_rect)
 {
 	RUXNWDDM_BLT_DESTS *t = &a->blt_dests;
 	ULONG process = HandleToULong(PsGetCurrentProcessId());
@@ -39,6 +40,18 @@ void ruxnwddm_blt_note(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, cons
 		ruxnwddm_record_ulong64(L"BltDstSize", (ULONG64)dst->info.width << 32 | dst->info.height);
 		ruxnwddm_record_ulong(L"BltDstMagic", dst->info.magic);
 	}
+	if (src->info.flags & RUXNWDDM_ALLOC_SURFACE) {
+		static volatile LONG app_noted;
+
+		if (InterlockedIncrement(&app_noted) <= 4) {
+			ruxnwddm_record_ulong(L"BltAppSrcFlags", src->info.flags);
+			ruxnwddm_record_ulong(L"BltAppDstFlags", dst->info.flags);
+			ruxnwddm_record_ulong64(L"BltAppDstSize",
+						(ULONG64)dst->info.width << 32 | dst->info.height);
+			ruxnwddm_record_ulong64(L"BltAppSrcToken", src->info.surface_token);
+			ruxnwddm_record_ulong64(L"BltAppDstToken", dst->info.surface_token);
+		}
+	}
 	if (!(src->info.flags & RUXNWDDM_ALLOC_SURFACE) || !(dst->info.flags & RUXNWDDM_ALLOC_SURFACE))
 		return;
 	KeAcquireSpinLock(&t->lock, &irql);
@@ -56,6 +69,22 @@ void ruxnwddm_blt_note(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, cons
 	d->width = dst->info.width;
 	d->height = dst->info.height;
 	d->format = dst->info.format;
+	if (src_rect) {
+		d->src_left = src_rect->left;
+		d->src_top = src_rect->top;
+		d->src_right = src_rect->right;
+		d->src_bottom = src_rect->bottom;
+	} else {
+		d->src_left = d->src_top = d->src_right = d->src_bottom = 0;
+	}
+	if (dst_rect) {
+		d->dst_left = dst_rect->left;
+		d->dst_top = dst_rect->top;
+		d->dst_right = dst_rect->right;
+		d->dst_bottom = dst_rect->bottom;
+	} else {
+		d->dst_left = d->dst_top = d->dst_right = d->dst_bottom = 0;
+	}
 	d->presents++;
 	KeReleaseSpinLock(&t->lock, irql);
 }
@@ -70,6 +99,8 @@ NTSTATUS ruxnwddm_blt_dest(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_blt_dest 
 
 	q->dst_token = 0;
 	q->width = q->height = q->format = 0;
+	q->src_left = q->src_top = q->src_right = q->src_bottom = 0;
+	q->dst_left = q->dst_top = q->dst_right = q->dst_bottom = 0;
 	KeAcquireSpinLock(&t->lock, &irql);
 	for (i = 0; i < RUXNWDDM_BLT_DEST_COUNT; i++) {
 		const RUXNWDDM_BLT_DEST *d = &t->dest[i];
@@ -79,6 +110,14 @@ NTSTATUS ruxnwddm_blt_dest(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_blt_dest 
 			q->width = d->width;
 			q->height = d->height;
 			q->format = d->format;
+			q->src_left = d->src_left;
+			q->src_top = d->src_top;
+			q->src_right = d->src_right;
+			q->src_bottom = d->src_bottom;
+			q->dst_left = d->dst_left;
+			q->dst_top = d->dst_top;
+			q->dst_right = d->dst_right;
+			q->dst_bottom = d->dst_bottom;
 		}
 	}
 	KeReleaseSpinLock(&t->lock, irql);

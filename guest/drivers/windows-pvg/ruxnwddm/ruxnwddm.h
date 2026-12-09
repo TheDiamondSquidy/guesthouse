@@ -21,7 +21,7 @@
 #include "ruxnwddm_escape.h"
 #include "full.h"
 
-#define RUXNWDDM_DRIVER_VERSION		0x000300deu	// 0.3.222
+#define RUXNWDDM_DRIVER_VERSION		0x000300dfu	// 0.3.223
 
 // The device's PCI ids. The driver checks them before it maps anything.
 #define RUXNWDDM_VENDOR_ID		0x106B
@@ -446,7 +446,8 @@ void ruxnwddm_record_free(void);
 
 // blt_present.c
 void ruxnwddm_blt_init(RUXNWDDM_ADAPTER *a);
-void ruxnwddm_blt_note(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, const RUXNWDDM_ALLOCATION *dst);
+void ruxnwddm_blt_note(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, const RUXNWDDM_ALLOCATION *dst,
+		       const RECT *src_rect, const RECT *dst_rect);
 NTSTATUS ruxnwddm_blt_dest(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_blt_dest *q);
 // klog.c: lines of processes that cannot write a log of their own.
 NTSTATUS ruxnwddm_klog_line(struct ruxnwddm_escape_log *line);

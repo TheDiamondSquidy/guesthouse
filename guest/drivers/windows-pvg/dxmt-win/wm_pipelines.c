@@ -837,3 +837,51 @@ obj_handle_t MTLDevice_newFence(obj_handle_t dev)
 	LeaveCriticalSection(&lock);
 	return h;
 }
+
+obj_handle_t MTLDevice_newMeshRenderPipelineState(obj_handle_t dev, const struct WMTMeshRenderPipelineInfo *info,
+						  obj_handle_t *err_out)
+{
+	obj_handle_t h;
+
+	CALLED();
+	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_mesh_render_pipeline(info, err_out);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
+	return 0;
+}
+
+bool RuxnKosmHasMesh(void)
+{
+	return wm_kosm_has_mesh();
+}
+
+bool RuxnKosmHasTimestamps(void)
+{
+	return wm_kosm_has_timestamps();
+}
+
+uint64_t RuxnKosmTimestampFrequency(void)
+{
+	return wm_kosm_timestamp_frequency();
+}
+
+bool RuxnKosmClockCalibration(uint64_t *gpu_ts, uint64_t *cpu_qpc)
+{
+	return wm_kosm_clock_calibration(gpu_ts, cpu_qpc);
+}
+
+obj_handle_t RuxnNewCounterHeap(uint32_t count)
+{
+	obj_handle_t h = 0;
+
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_counter_heap(count);
+		LeaveCriticalSection(&lock);
+	}
+	return h;
+}

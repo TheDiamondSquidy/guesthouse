@@ -158,7 +158,7 @@ static NTSTATUS present(const HANDLE context, DXGKARG_PRESENT *args)
 	}
 	// Where a blt went, for the user-mode driver's copy (blt_present.c).
 	if (src && dst)
-		ruxnwddm_blt_note(a, src, dst);
+		ruxnwddm_blt_note(a, src, dst, &args->SrcRect, &args->DstRect);
 	if (n <= 4)
 		ruxnwddm_record_ulong(n == 1 ? L"PresentFlags1" : L"PresentFlagsLater", args->Flags.Value);
 	return STATUS_SUCCESS;
@@ -238,10 +238,9 @@ static NTSTATUS node_metadata(const HANDLE adapter, UINT node, DXGKARG_GETNODEME
 static NTSTATUS calibrate_gpu_clock(const HANDLE adapter, UINT32 node, UINT32 engine,
 				    DXGKARG_CALIBRATEGPUCLOCK *args)
 {
-	UNREFERENCED_PARAMETER(adapter);
 	UNREFERENCED_PARAMETER(node);
 	UNREFERENCED_PARAMETER(engine);
-	return ruxnwddm_calibrate_clock(args);
+	return ruxnwddm_calibrate_clock((RUXNWDDM_ADAPTER *)adapter, args);
 }
 
 static void set_stable_power_state(const HANDLE adapter, const DXGKARG_SETSTABLEPOWERSTATE *args)

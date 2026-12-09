@@ -19,12 +19,16 @@
 // Metal 4 stage and render-stage masks matching kosmICKrisp's mtl_types.h.
 #define KOSM_MTL_STAGE_VERTEX      (1u << 0)
 #define KOSM_MTL_STAGE_FRAGMENT    (1u << 1)
+#define KOSM_MTL_STAGE_OBJECT      (1u << 3)
+#define KOSM_MTL_STAGE_MESH        (1u << 4)
 #define KOSM_MTL_STAGE_DISPATCH    (1u << 27)
 #define KOSM_MTL_STAGE_BLIT        (1u << 28)
 #define KOSM_MTL_STAGE_ALL         0x7c00001fu
 
 #define KOSM_MTL_RENDER_VERTEX     (1u << 0)
 #define KOSM_MTL_RENDER_FRAGMENT   (1u << 1)
+#define KOSM_MTL_RENDER_OBJECT     (1u << 3)
+#define KOSM_MTL_RENDER_MESH       (1u << 4)
 
 #define KOSM_ARG_MAX_BUFFERS       31u
 #define KOSM_ARG_MAX_TEXTURES      128u
@@ -42,6 +46,7 @@ enum wm_kosm_subkind {
 	WK_COMPUTE_PIPELINE,
 	WK_EVENT,
 	WK_FENCE,
+	WK_COUNTER_HEAP,
 };
 
 struct wm_kosm_slab;
@@ -107,6 +112,15 @@ void wm_kosm_uncommitted_dec(void);
 uint32_t wm_kosm_vs_table(void);
 uint32_t wm_kosm_fs_table(void);
 uint32_t wm_kosm_cs_table(void);
+uint32_t wm_kosm_os_table(void);
+uint32_t wm_kosm_ms_table(void);
+uint32_t wm_kosm_resolve_fence(void);
+const struct kosm_device_page *wm_kosm_device_page(void);
+uint32_t wm_kosm_version(void);
+bool wm_kosm_has_mesh(void);
+bool wm_kosm_has_timestamps(void);
+uint64_t wm_kosm_timestamp_frequency(void);
+bool wm_kosm_clock_calibration(uint64_t *gpu_ts, uint64_t *cpu_qpc);
 
 uint32_t wm_kosm_alloc_id(bool need_value_slot);
 void wm_kosm_free_id(uint32_t id);
@@ -186,6 +200,8 @@ obj_handle_t wm_kosm_new_library(obj_handle_t data, obj_handle_t *err_out);
 obj_handle_t wm_kosm_new_function(obj_handle_t library, const char *name);
 obj_handle_t wm_kosm_new_compute_pipeline(const struct WMTComputePipelineInfo *info, obj_handle_t *err_out);
 obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *info, obj_handle_t *err_out);
+obj_handle_t wm_kosm_new_mesh_render_pipeline(const struct WMTMeshRenderPipelineInfo *info, obj_handle_t *err_out);
+obj_handle_t wm_kosm_new_counter_heap(uint32_t count);
 obj_handle_t wm_kosm_new_shared_event(void);
 uint64_t wm_kosm_shared_event_value(obj_handle_t event);
 void wm_kosm_shared_event_signal(obj_handle_t event, uint64_t value);

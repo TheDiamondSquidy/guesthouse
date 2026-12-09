@@ -247,7 +247,7 @@ static HRESULT make_nv12_inner(UMD_DEVICE *dev, UMD_RESOURCE *r, D3D11_USAGE usa
 	y.Format = DXGI_FORMAT_R8_UNORM;
 	y.SampleDesc.Count = 1;
 	y.Usage = D3D11_USAGE_DEFAULT;
-	y.BindFlags = (bind & ~D3D11_BIND_DECODER) ? (bind & ~D3D11_BIND_DECODER) : D3D11_BIND_SHADER_RESOURCE;
+	y.BindFlags = (bind & ~D3D11_BIND_DECODER) | D3D11_BIND_SHADER_RESOURCE;
 	hr = ID3D11Device1_CreateTexture2D(dev->inner, &y, NULL, (ID3D11Texture2D **)&r->inner);
 	if (FAILED(hr))
 		return hr;
@@ -474,8 +474,16 @@ static void APIENTRY open_resource(D3D10DDI_HDEVICE h, const D3D10DDIARG_OPENRES
 	r->height = info->height;
 	r->format = info->format;
 	r->surface_token = (info->flags & RUXNWDDM_ALLOC_SURFACE) ? info->surface_token : 0;
-	import_next = (SURFACE_IMPORT_NEXT)(void *)GetProcAddress(GetModuleHandleW(L"winemetal.dll"),
-								 "RuxnSurfaceImportNext");
+	HMODULE wm = GetModuleHandleW(
+#ifdef _WIN64
+		L"winemetal.dll"
+#else
+		L"winemetal32.dll"
+#endif
+	);
+	if (!wm)
+		wm = GetModuleHandleW(L"winemetal.dll");
+	import_next = (SURFACE_IMPORT_NEXT)(void *)GetProcAddress(wm, "RuxnSurfaceImportNext");
 	umd_zero(&d, sizeof(d));
 	d.Width = r->width;
 	d.Height = r->height;

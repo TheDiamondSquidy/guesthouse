@@ -433,12 +433,47 @@ obj_handle_t wm_kosm_new_compute_pipeline(const struct WMTComputePipelineInfo *i
 	return h;
 }
 
+static void fill_kosm_color_blend(const struct WMTColorAttachmentBlendInfo colors[8],
+				  enum WMTPixelFormat depth_fmt,
+				  enum WMTPixelFormat stencil_fmt,
+				  uint16_t color_out[KOSM_MAX_COLOR],
+				  struct kosm_blend blend_out[KOSM_MAX_COLOR],
+				  bool *blending_out)
+{
+	bool any_target = false, blending = false;
+
+	for (unsigned i = 0; i < KOSM_MAX_COLOR; i++) {
+		const struct WMTColorAttachmentBlendInfo *c = &colors[i];
+
+		if (!c->pixel_format)
+			continue;
+		any_target = true;
+		color_out[i] = (uint16_t)wm_base_format(c->pixel_format);
+		blend_out[i].pad = c->write_mask & 0xfu;
+		if (c->blending_enabled) {
+			blending = true;
+			blend_out[i].enabled = 1;
+			blend_out[i].src_rgb = c->src_rgb_blend_factor;
+			blend_out[i].dst_rgb = c->dst_rgb_blend_factor;
+			blend_out[i].op_rgb = c->rgb_blend_operation;
+			blend_out[i].src_alpha = c->src_alpha_blend_factor;
+			blend_out[i].dst_alpha = c->dst_alpha_blend_factor;
+			blend_out[i].op_alpha = c->alpha_blend_operation;
+		}
+	}
+	if (!any_target && !wm_depth_format(depth_fmt) && !wm_stencil_format(stencil_fmt)) {
+		color_out[0] = WMTPixelFormatR8Unorm;
+		blend_out[0].pad = 0;
+	}
+	*blending_out = blending;
+}
+
 obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *info, obj_handle_t *err_out)
 {
 	struct object *vs = get(info->vertex_function, K_FUNCTION);
 	struct object *fs = info->fragment_function ? get(info->fragment_function, K_FUNCTION) : NULL;
 	struct kosm_create_render_pipeline r;
-	bool blending = false, any_target = false;
+	bool blending = false;
 	uint32_t pid;
 	obj_handle_t h;
 
@@ -469,29 +504,8 @@ obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *inf
 	r.rasterization = info->rasterization_enabled ? 1 : 0;
 	r.depth_format = (uint16_t)wm_depth_format(info->depth_pixel_format);
 	r.stencil_format = (uint16_t)wm_stencil_format(info->stencil_pixel_format);
-	for (unsigned i = 0; i < KOSM_MAX_COLOR; i++) {
-		const struct WMTColorAttachmentBlendInfo *c = &info->colors[i];
-
-		if (!c->pixel_format)
-			continue;
-		any_target = true;
-		r.color_format[i] = (uint16_t)wm_base_format(c->pixel_format);
-		r.blend[i].pad = c->write_mask & 0xfu;
-		if (c->blending_enabled) {
-			blending = true;
-			r.blend[i].enabled = 1;
-			r.blend[i].src_rgb = c->src_rgb_blend_factor;
-			r.blend[i].dst_rgb = c->dst_rgb_blend_factor;
-			r.blend[i].op_rgb = c->rgb_blend_operation;
-			r.blend[i].src_alpha = c->src_alpha_blend_factor;
-			r.blend[i].dst_alpha = c->dst_alpha_blend_factor;
-			r.blend[i].op_alpha = c->alpha_blend_operation;
-		}
-	}
-	if (!any_target && !r.depth_format && !r.stencil_format) {
-		r.color_format[0] = WMTPixelFormatR8Unorm;
-		r.blend[0].pad = 0;
-	}
+	fill_kosm_color_blend(info->colors, info->depth_pixel_format, info->stencil_pixel_format,
+			      r.color_format, r.blend, &blending);
 	if (!wm_kosm_ring_write(&r, sizeof(r))) {
 		wm_kosm_free_id(pid);
 		set_error(err_out, "newRenderPipelineState: ring write failed");
@@ -507,6 +521,164 @@ obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *inf
 	objects[h].u.kosm.owns_id = true;
 	objects[h].u.kosm.blending = blending;
 	return h;
+}
+
+obj_handle_t wm_kosm_new_mesh_render_pipeline(const struct WMTMeshRenderPipelineInfo *info, obj_handle_t *err_out)
+{
+	struct object *os = info->object_function ? get(info->object_function, K_FUNCTION) : NULL;
+	struct object *ms = info->mesh_function ? get(info->mesh_function, K_FUNCTION) : NULL;
+	struct object *fs = info->fragment_function ? get(info->fragment_function, K_FUNCTION) : NULL;
+	struct kosm_create_mesh_pipeline r;
+	bool blending = false;
+	uint32_t pid, arg;
+	obj_handle_t h;
+
+	if (!ms || ms->u.kosm.subkind != WK_FUNCTION || ms->u.kosm.placeholder ||
+	    (info->object_function && (!os || os->u.kosm.subkind != WK_FUNCTION || os->u.kosm.placeholder)) ||
+	    (info->fragment_function && (!fs || fs->u.kosm.subkind != WK_FUNCTION || fs->u.kosm.placeholder))) {
+		set_error(err_out, "newMeshRenderPipelineState: missing function");
+		return 0;
+	}
+	pid = wm_kosm_alloc_id(false);
+	if (!pid) {
+		set_error(err_out, "newMeshRenderPipelineState: out of kosm ids");
+		return 0;
+	}
+	arg = 1u;
+	if (info->object_tgsize_is_multiple_of_sgwidth)
+		arg |= 2u;
+	if (info->mesh_tgsize_is_multiple_of_sgwidth)
+		arg |= 4u;
+	if (info->alpha_to_coverage_enabled)
+		arg |= 8u;
+	memset(&r, 0, sizeof(r));
+	r.hdr = KOSM_HDR(KOSM_OP_CREATE_MESH_PIPELINE,
+			 KOSM_WORDS(struct kosm_create_mesh_pipeline), arg);
+	r.id = pid;
+	r.object_fn = os ? os->u.kosm.id : 0;
+	r.mesh_fn = ms->u.kosm.id;
+	r.fragment_fn = fs ? fs->u.kosm.id : 0;
+	r.payload_bytes = info->payload_memory_length;
+	r.raster_samples = info->raster_sample_count ? info->raster_sample_count : 1;
+	r.rasterization = info->rasterization_enabled ? 1 : 0;
+	fill_kosm_color_blend(info->colors, info->depth_pixel_format, info->stencil_pixel_format,
+			      r.color_format, r.blend, &blending);
+	if (!wm_kosm_ring_write(&r, sizeof(r))) {
+		wm_kosm_free_id(pid);
+		set_error(err_out, "newMeshRenderPipelineState: ring write failed");
+		return 0;
+	}
+	h = new_object(K_RENDER_PIPELINE);
+	if (!h) {
+		wm_kosm_defer_id_destroy(pid, wm_kosm_last_commit());
+		return 0;
+	}
+	objects[h].u.kosm.subkind = WK_RENDER_PIPELINE;
+	objects[h].u.kosm.id = pid;
+	objects[h].u.kosm.owns_id = true;
+	objects[h].u.kosm.blending = blending;
+	return h;
+}
+
+obj_handle_t wm_kosm_new_counter_heap(uint32_t count)
+{
+	uint32_t id = wm_kosm_alloc_id(false);
+	struct kosm_create_counter_heap r;
+	obj_handle_t h;
+
+	if (!id || !count)
+		return 0;
+	memset(&r, 0, sizeof(r));
+	r.hdr = KOSM_HDR(KOSM_OP_CREATE_COUNTER_HEAP,
+			 KOSM_WORDS(struct kosm_create_counter_heap), 0);
+	r.id = id;
+	r.count = count;
+	if (!wm_kosm_ring_write(&r, sizeof(r))) {
+		wm_kosm_free_id(id);
+		return 0;
+	}
+	h = new_object(K_COUNTER_HEAP);
+	if (!h) {
+		wm_kosm_defer_id_destroy(id, wm_kosm_last_commit());
+		return 0;
+	}
+	objects[h].u.kosm.subkind = WK_COUNTER_HEAP;
+	objects[h].u.kosm.id = id;
+	objects[h].u.kosm.owns_id = true;
+	objects[h].u.kosm.size = count;
+	return h;
+}
+
+bool wm_kosm_has_mesh(void)
+{
+	const struct kosm_device_page *dp = wm_kosm_device_page();
+	return wm_kosm_on && dp && wm_kosm_version() >= ((KOSM_VERSION_MAJOR << 16) | 10u) &&
+	       (dp->caps.features & KOSM_FEATURE_MESH) != 0 &&
+	       wm_kosm_os_table() && wm_kosm_ms_table();
+}
+
+bool wm_kosm_has_timestamps(void)
+{
+	const struct kosm_device_page *dp = wm_kosm_device_page();
+	return wm_kosm_on && dp && wm_kosm_version() >= ((KOSM_VERSION_MAJOR << 16) | 10u) &&
+	       (dp->caps.features & KOSM_FEATURE_TIMESTAMPS) != 0;
+}
+
+uint64_t wm_kosm_timestamp_frequency(void)
+{
+	const struct kosm_device_page *dp = wm_kosm_device_page();
+	if (!wm_kosm_on || !dp || !dp->caps.timestamp_frequency)
+		return 1000000000ull;
+	return dp->caps.timestamp_frequency;
+}
+
+bool wm_kosm_clock_calibration(uint64_t *gpu_ts, uint64_t *cpu_qpc)
+{
+	const struct kosm_device_page *dp = wm_kosm_device_page();
+	LARGE_INTEGER qpc, qpf;
+	uint32_t seq1, seq2;
+	uint64_t host_c, gpu, cnt_freq, ts_freq;
+	int64_t off;
+
+	if (!wm_kosm_on || !dp || !gpu_ts || !cpu_qpc)
+		return false;
+	ts_freq = dp->caps.timestamp_frequency;
+	if (!ts_freq)
+		return false;
+	for (;;) {
+		seq1 = __atomic_load_n(&dp->clock_seq, __ATOMIC_ACQUIRE);
+		if (seq1 & 1u)
+			continue;
+		host_c = dp->host_counter;
+		gpu = dp->gpu_ts;
+		off = dp->counter_offset;
+		cnt_freq = dp->counter_frequency;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		seq2 = __atomic_load_n(&dp->clock_seq, __ATOMIC_ACQUIRE);
+		if (seq1 == seq2 && seq1 != 0)
+			break;
+	}
+	if (!cnt_freq)
+		return false;
+	QueryPerformanceCounter(&qpc);
+	QueryPerformanceFrequency(&qpf);
+	uint64_t guest_c = (uint64_t)qpc.QuadPart;
+#if defined(__aarch64__) || defined(_M_ARM64)
+	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(guest_c));
+#else
+	if (qpf.QuadPart > 0 && (uint64_t)qpf.QuadPart != cnt_freq) {
+		int64_t q = (int64_t)guest_c / qpf.QuadPart;
+		int64_t r = (int64_t)guest_c % qpf.QuadPart;
+		guest_c = (uint64_t)(q * (int64_t)cnt_freq + (r * (int64_t)cnt_freq) / qpf.QuadPart);
+	}
+#endif
+	int64_t delta = (int64_t)(guest_c + (uint64_t)off - host_c);
+	int64_t dq = delta / (int64_t)cnt_freq;
+	int64_t dr = delta % (int64_t)cnt_freq;
+	int64_t scaled = dq * (int64_t)ts_freq + (dr * (int64_t)ts_freq) / (int64_t)cnt_freq;
+	*gpu_ts = (uint64_t)((int64_t)gpu + scaled);
+	*cpu_qpc = (uint64_t)qpc.QuadPart;
+	return true;
 }
 
 obj_handle_t wm_kosm_new_shared_event(void)
@@ -695,6 +867,7 @@ obj_handle_t wm_kosm_destroy_object(obj_handle_t h)
 	case WK_COMPUTE_PIPELINE:
 	case WK_EVENT:
 	case WK_FENCE:
+	case WK_COUNTER_HEAP:
 		if (k->owns_id && k->id)
 			wm_kosm_defer_id_destroy(k->id, after);
 		break;

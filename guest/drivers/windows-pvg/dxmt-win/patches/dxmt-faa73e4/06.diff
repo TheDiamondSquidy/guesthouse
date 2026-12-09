@@ -165,10 +165,10 @@ index 0000000..0571f7e
 +  }
 diff --git a/src/d3d12/d3d12_command_list_indirect_routes.inc b/src/d3d12/d3d12_command_list_indirect_routes.inc
 new file mode 100644
-index 0000000..391c277
+index 0000000..79ec0af
 --- /dev/null
 +++ b/src/d3d12/d3d12_command_list_indirect_routes.inc
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,349 @@
 +// Included inside the command list class (DXMT_PVG): ExecuteIndirect of
 +// draws with a pipeline that is not drawn as it stands, a geometry shader
 +// folded to N layers, a geometry shader in compute, or hull and domain
@@ -192,7 +192,7 @@ index 0000000..391c277
 +  };
 +
 +  // Which kind of route the current pipeline needs: 0 none, else 1 fold,
-+  // 2 geometry in compute, 3 tessellation.
++  // 2 geometry in compute, 3 tessellation (native patches), 4 tessellation (mesh).
 +  int
 +  IndirectRoute() {
 +    auto pso = pso_graphics_.ptr();
@@ -200,6 +200,8 @@ index 0000000..391c277
 +      return 0;
 +    if (pso->ts_native)
 +      return 3;
++    if (pso->is_tess)
++      return 4;
 +    if (pso->gs_compute)
 +      return 2;
 +    return pso->instance_multiplier > 1 ? 1 : 0;
@@ -284,7 +286,8 @@ index 0000000..391c277
 +             "geometry or tessellation pipeline, are not carried; left out");
 +      return true;
 +    }
-+    static const char *const kernels[4] = {nullptr, "ruxn_indirect_fold", "ruxn_indirect_gs", "ruxn_indirect_ts"};
++    static const char *const kernels[5] = {nullptr, "ruxn_indirect_fold", "ruxn_indirect_gs", "ruxn_indirect_ts",
++                                           "ruxn_indirect_ts_mesh"};
 +    auto setup = device_->GetHelperKernel(kernels[route]);
 +    auto spread = route == 3 ? device_->GetHelperKernel("ruxn_tess_factor_spread") : setup;
 +    if (!setup || !spread) {
@@ -332,6 +335,11 @@ index 0000000..391c277
 +      p->a[4] = n;
 +      p->a[5] = strip;
 +      p->a[6] = p->a[7] = p->a[8] = (uint32_t)share;
++    } else if (route == 4) {
++      uint32_t tpp = std::max<uint32_t>(1u, pso->tess_threads_per_patch);
++      uint32_t ppg = std::max<uint32_t>(1u, 32u / tpp);
++      p->a[0] = cp_count;
++      p->a[1] = ppg;
 +    } else {
 +      // An instance's factors have room for this many patches (the
 +      // tessellator's instance stride); at least four instances fit.
@@ -373,6 +381,26 @@ index 0000000..391c277
 +        return true;
 +      for (UINT i = 0; i < MaxCommandCount; i++)
 +        EncodeRecordDraw(primitive_type, indexed, Records, record(i, 0));
++      return true;
++    }
++    if (route == 4) {
++      if (PreDraw() == DrawCallStatus::Invalid)
++        return true;
++      uint32_t tpp = std::max<uint32_t>(1u, pso->tess_threads_per_patch);
++      uint32_t ppg = std::max<uint32_t>(1u, 32u / tpp);
++      for (UINT i = 0; i < MaxCommandCount; i++) {
++        auto &cmd_arg = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++        cmd_arg.type = WMTRenderCommandSetObjectBuffer;
++        cmd_arg.buffer = Records;
++        cmd_arg.offset = record(i, 0);
++        cmd_arg.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
++        auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
++        cmd_draw.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
++        cmd_draw.indirect_args_buffer = Records;
++        cmd_draw.indirect_args_offset = record(i, 8);
++        cmd_draw.object_threadgroup_size = {tpp, ppg, 1};
++        cmd_draw.mesh_threadgroup_size = {32, 1, 1};
++      }
 +      return true;
 +    }
 +    if (route == 2) {
@@ -609,7 +637,7 @@ index 0000000..ee50460
 +    cmd.control_point_index_offset = 0;
 +  }
 diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
-index 57b0332..ec40d0e 100644
+index 57b0332..cbb0736 100644
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
 @@ -23,7 +23,10 @@
@@ -807,6 +835,40 @@ index 57b0332..ec40d0e 100644
            encoder.updateFence(fence_);
            encoder.endEncoding();
            break;
+@@ -368,15 +509,29 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   GetTimestampFrequency(UINT64 *pFrequency) {
+-    // FIXME: stub
+-    if (pFrequency)
+-      *pFrequency = 1;
++    if (!pFrequency)
++      return E_POINTER;
++    if (RuxnKosmHasTimestamps()) {
++      *pFrequency = RuxnKosmTimestampFrequency();
++      return S_OK;
++    }
++    LARGE_INTEGER freq;
++    QueryPerformanceFrequency(&freq);
++    *pFrequency = (UINT64)freq.QuadPart;
+     return S_OK;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   GetClockCalibration(UINT64 *gpu_timestamp, UINT64 *cpu_timestamp) {
+-    return E_NOTIMPL;
++    if (!gpu_timestamp || !cpu_timestamp)
++      return E_POINTER;
++    if (RuxnKosmHasTimestamps() && RuxnKosmClockCalibration(gpu_timestamp, cpu_timestamp))
++      return S_OK;
++    LARGE_INTEGER qpc;
++    QueryPerformanceCounter(&qpc);
++    *gpu_timestamp = (UINT64)qpc.QuadPart;
++    *cpu_timestamp = (UINT64)qpc.QuadPart;
++    return S_OK;
+   };
+ 
+   D3D12_COMMAND_QUEUE_DESC *STDMETHODCALLTYPE
 diff --git a/src/d3d12/d3d12_command_signature.cpp b/src/d3d12/d3d12_command_signature.cpp
 index 0a046e2..7102cd4 100644
 --- a/src/d3d12/d3d12_command_signature.cpp
