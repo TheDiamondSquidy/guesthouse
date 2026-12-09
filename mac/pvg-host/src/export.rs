@@ -38,6 +38,9 @@
 //! no device of Apple's at all has no display to draw from, and every picture comes this way.
 
 pub mod early;
+mod plan;
+
+use plan::{Outcome, Plan};
 
 use crate::own;
 use guesthouse_pvg_sys::{FrameSource, Glyph, Showing, ShownSurface};
@@ -55,8 +58,9 @@ pub const LOOK_EVERY: Duration = Duration::from_millis(20);
 const MAX_IN_FLIGHT: usize = 2;
 const ERROR_ROOM: usize = 256;
 /// The format of a surface shown through Kosmodrom's display, as the device's display names it:
-/// four bytes a pixel, blue first.
-const FORMAT_BGRA: u32 = 0x4247_5241;
+/// four bytes a pixel blue first, or 64-bit half-float RGBA (`RGhA`).
+pub(crate) const FORMAT_BGRA: u32 = 0x4247_5241;
+pub(crate) const FORMAT_RGHA: u32 = 0x5247_6841;
 
 unsafe extern "C" {
     fn pvg_export_open(name: *const c_char, error: *mut c_char, room: usize) -> *mut c_void;
@@ -124,6 +128,8 @@ pub type ShowTold = Arc<dyn Fn(u64, bool) + Send + Sync>;
 /// A surface Kosmodrom's display shows from now on. Every field is the guest's word.
 pub struct Show {
     pub surface: ShownSurface,
+    /// Pixel format matching the `rmframes` slot format (`FORMAT_BGRA` or `FORMAT_RGHA`).
+    pub format: u32,
     /// Counts the guest's shows; the answer names it.
     pub seq: u64,
     pub told: ShowTold,
@@ -353,57 +359,6 @@ impl Counts {
     }
 }
 
-/// How a try at handing the picture out went.
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome {
-    /// Drawn into a slot, and sent to every reader there is.
-    Published,
-    /// The readers hold every slot.
-    NoSlot,
-    /// The display drew nothing: the picture changed size, or there is none yet.
-    NotDrawn,
-    /// The surface Kosmodrom's display was to show is not there, or not of the slots' size.
-    Refused,
-}
-
-/// When the newest picture is owed to the readers. No calls in it, so it can be tested alone.
-#[derive(Default)]
-struct Plan {
-    /// The display has a picture of the slots' size to give.
-    picture: bool,
-    /// The newest picture found no free slot, and has reached nobody.
-    owed: bool,
-}
-
-impl Plan {
-    fn resized(&mut self) {
-        // The display's current picture may be of the old size until the guest shows a new one.
-        self.picture = false;
-        self.owed = false;
-    }
-
-    fn frame(&mut self) {
-        self.picture = true;
-    }
-
-    /// Whether to try again now, while the guest shows nothing new.
-    fn try_again(&self) -> bool {
-        self.picture && self.owed
-    }
-
-    fn tried(&mut self, outcome: &Outcome) {
-        match outcome {
-            Outcome::Published => self.owed = false,
-            Outcome::NoSlot => self.owed = true,
-            Outcome::NotDrawn | Outcome::Refused => {
-                // Not again until the guest shows something: the display would say no again.
-                self.picture = false;
-                self.owed = false;
-            }
-        }
-    }
-}
-
 /// The export's thread: the publisher, the display's picture and the counts.
 struct Export {
     publisher: Arc<Publisher>,
@@ -421,10 +376,11 @@ struct Export {
     cursor_dirty: bool,
     /// Where the cursor is, while Kosmodrom's display says so and not the device's.
     kosm_cursor: Option<(i32, i32)>,
-    /// The slots' size, if there are slots.
-    size: Option<(u32, u32)>,
+    /// The slots' size and format, if there are slots.
+    size: Option<(u32, u32, u32)>,
     /// The surface Kosmodrom's display shows, while the picture is not the device's display's.
     surface: Option<ShownSurface>,
+    surface_format: u32,
     /// The guest's newest word of such a surface that has no answer yet.
     untold: Option<(u64, ShowTold)>,
     /// The slot the last surface's copy went into and its picture's size, once the GPU is done
@@ -452,15 +408,15 @@ impl Export {
             return Outcome::NoSlot;
         }
         if let Some(surface) = self.surface
-            && self.size != Some((surface.width, surface.height))
+            && needs_new_slots(self.size, surface.width, surface.height, self.surface_format)
         {
-            // A surface of another size than the slots: the display is all Kosmodrom's, and the
-            // device's display tells of no size. The slots are made anew once no copy is on its
-            // way into the old ones; until then the picture is owed.
+            // A surface of another size or format than the slots: the display is all Kosmodrom's,
+            // and the device's display tells of no size. The slots are made anew once no copy is on
+            // its way into the old ones; until then the picture is owed.
             if self.in_flight.load(Ordering::Acquire) > 0 {
                 return Outcome::NoSlot;
             }
-            self.new_slots(surface.width, surface.height, FORMAT_BGRA);
+            self.new_slots(surface.width, surface.height, self.surface_format);
         }
         let Some(slot) = self.publisher.acquire() else {
             return Outcome::NoSlot;
@@ -595,6 +551,7 @@ impl Export {
         match event {
             Shown::Surface(show) => {
                 self.surface = Some(show.surface);
+                self.surface_format = show.format;
                 self.texture = show.texture;
                 self.untold = Some((show.seq, show.told));
                 self.counts.by_kosm.store(true, Ordering::Relaxed);
@@ -622,7 +579,7 @@ impl Export {
             self.publisher.resize(metal, usage, width, height, format)
         });
         eprintln!("pvg-host: {made} slots of {width} by {height} (format {format:#x}) for the frame export");
-        self.size = (made > 0).then_some((width, height));
+        self.size = (made > 0).then_some((width, height, format));
         self.counts.size.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
     }
 
@@ -924,6 +881,7 @@ pub fn start(
         kosm_cursor: None,
         size: None,
         surface: None,
+        surface_format: FORMAT_BGRA,
         untold: None,
         copied: Arc::new(Mutex::new(None)),
         early: None,
@@ -932,54 +890,22 @@ pub fn start(
     (counts, thread)
 }
 
+/// Returns whether slots need to be recreated for `(width, height, format)`.
+fn needs_new_slots(current: Option<(u32, u32, u32)>, width: u32, height: u32, format: u32) -> bool {
+    current != Some((width, height, format))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn nothing_is_tried_again_before_the_guest_shows_a_picture() {
-        let mut plan = Plan::default();
-        assert!(!plan.try_again());
-        plan.tried(&Outcome::NoSlot);
-        assert!(!plan.try_again(), "no picture of the slots' size yet");
-        plan.frame();
-        assert!(plan.try_again());
-    }
-
-    #[test]
-    fn a_frame_that_found_no_slot_is_owed_until_it_is_published() {
-        let mut plan = Plan::default();
-        plan.frame();
-        assert!(!plan.try_again(), "a frame handed out with the guest's word is owed nothing");
-        plan.tried(&Outcome::NoSlot);
-        assert!(plan.try_again());
-        plan.tried(&Outcome::NoSlot);
-        assert!(plan.try_again(), "still owed after another try");
-        plan.tried(&Outcome::Published);
-        assert!(!plan.try_again());
-    }
-
-    #[test]
-    fn a_picture_the_display_would_not_draw_waits_for_the_next_frame() {
-        let mut plan = Plan::default();
-        plan.frame();
-        plan.tried(&Outcome::NoSlot);
-        plan.tried(&Outcome::NotDrawn);
-        assert!(!plan.try_again(), "no retry the display would refuse again");
-        plan.frame();
-        plan.tried(&Outcome::NoSlot);
-        assert!(plan.try_again(), "and owed once there is one");
-    }
-
-    #[test]
-    fn new_slots_wait_for_a_picture_of_their_size() {
-        let mut plan = Plan::default();
-        plan.frame();
-        plan.tried(&Outcome::NoSlot);
-        plan.resized();
-        assert!(!plan.try_again(), "the old size's picture is owed to nobody");
-        plan.frame();
-        assert!(!plan.try_again());
+    fn slot_reallocation_tracks_format_as_well_as_size() {
+        assert!(needs_new_slots(None, 1280, 760, FORMAT_BGRA));
+        assert!(!needs_new_slots(Some((1280, 760, FORMAT_BGRA)), 1280, 760, FORMAT_BGRA));
+        assert!(needs_new_slots(Some((1280, 760, FORMAT_BGRA)), 1280, 760, FORMAT_RGHA));
+        assert!(!needs_new_slots(Some((1280, 760, FORMAT_RGHA)), 1280, 760, FORMAT_RGHA));
+        assert!(needs_new_slots(Some((1280, 760, FORMAT_RGHA)), 1920, 1080, FORMAT_RGHA));
     }
 
     #[test]
