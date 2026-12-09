@@ -153,6 +153,13 @@ typedef struct _RUXNWDDM_KOSM_COUNTS {
 	ULONG64 kring_room_waits;
 	ULONG64 event_binds;
 	ULONG64 event_signalled;
+	ULONG64 shows;
+	ULONG64 shown;
+	ULONG64 shows_failed;
+	ULONG64 shows_refused;
+	ULONG64 cursor_records;
+	ULONG64 unshows;
+	ULONG64 mode_lists;
 } RUXNWDDM_KOSM_COUNTS;
 
 struct _RUXNWDDM_KOSM {
@@ -198,6 +205,21 @@ struct _RUXNWDDM_KOSM {
 	ULONG64 pool_bytes;
 	ULONG64 pool_used_bytes;
 	RUXNWDDM_KOSM_COUNTS counts;
+
+	// Direct display over the kernel ring (pvg_kosm_display.c).
+	BOOLEAN display;
+	BOOLEAN display_all;
+	volatile LONG display_taken;
+	ULONG display_mode;
+	ULONG64 show_seq;
+	ULONG64 show_done;
+	ULONG64 show_refused;
+	ULONG refused_run;
+	ULONG modes_seq;
+	volatile LONG modes_pending;
+	RUXNWDDM_LOCK display_lock;
+	RUXNWDDM_LOCK cursor_lock;
+	RUXNWDDM_PAGES cursor_glyph;
 };
 
 // pvg_kosm.c
@@ -216,6 +238,10 @@ void kosm_pool_free(RUXNWDDM_KOSM *kosm, INT slab_idx, ULONG first_page,
 void kosm_reap_add_region(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_REGION *region);
 void kosm_reap_add_ctx(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx);
 void kosm_count_add(RUXNWDDM_KOSM *kosm, ULONG64 *counter, LONG64 delta);
+
+// pvg_kosm_display.c
+void kosm_display_init(RUXNWDDM_KOSM *kosm);
+void kosm_display_dpc(RUXNWDDM_KOSM *kosm);
 
 // pvg_kosm_ctx.c
 void kosm_ctx_hold(RUXNWDDM_KOSM_CTX *ctx);

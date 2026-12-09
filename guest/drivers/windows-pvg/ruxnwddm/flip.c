@@ -212,15 +212,28 @@ static BOOLEAN show_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 		LONGLONG start = KeQueryPerformanceCounter(NULL).QuadPart, end;
 		ULONG64 us;
 
-		status = pvg_display_swap(display, al->surface, &swap_done);
-		end = KeQueryPerformanceCounter(NULL).QuadPart;
-		us = ms_of(a, end - start, 1000000);
-		a->flip.swap_times[us < 2000 ? 0 : us < 4000 ? 1 : us < 8000 ? 2 : us < 16000 ? 3 : 4]++;
-		if (us > a->flip.swap_most_us)
-			a->flip.swap_most_us = us;
-		if (!a->flip.first_swap)
-			a->flip.first_swap = end;
-		a->flip.last_swap = end;
+		kosm_display_take(a);
+		if (kosm_display_show(a, al->surface)) {
+			end = KeQueryPerformanceCounter(NULL).QuadPart;
+			us = ms_of(a, end - start, 1000000);
+			a->flip.swap_times[us < 2000 ? 0 : us < 4000 ? 1 : us < 8000 ? 2 : us < 16000 ? 3 : 4]++;
+			if (us > a->flip.swap_most_us)
+				a->flip.swap_most_us = us;
+			if (!a->flip.first_swap)
+				a->flip.first_swap = end;
+			a->flip.last_swap = end;
+			pvg_surface_reap(a->pvg);
+		} else {
+			status = pvg_display_swap(display, al->surface, &swap_done);
+			end = KeQueryPerformanceCounter(NULL).QuadPart;
+			us = ms_of(a, end - start, 1000000);
+			a->flip.swap_times[us < 2000 ? 0 : us < 4000 ? 1 : us < 8000 ? 2 : us < 16000 ? 3 : 4]++;
+			if (us > a->flip.swap_most_us)
+				a->flip.swap_most_us = us;
+			if (!a->flip.first_swap)
+				a->flip.first_swap = end;
+			a->flip.last_swap = end;
+		}
 	}
 	ruxnwddm_unlock(&display->lock);
 	if (!NT_SUCCESS(status)) {
@@ -346,11 +359,17 @@ static void copy_thread(PVOID context)
 			}
 		}
 		InterlockedExchangePointer((PVOID volatile *)&a->flip.copying, NULL);
-		if (a->pvg)
-			pvg_display_flush_cursor(a->pvg);
-		if (a->pvg && a->pvg->display_client &&
-		    InterlockedCompareExchange(&a->pvg->display->modes_waiting, 0, 0))
-			pvg_display_poll_modes(a->pvg->display_client);
+		if (a->pvg) {
+			if (kosm_display_all(a)) {
+				kosm_display_flush_cursor(a, a->pvg);
+				kosm_display_poll_modes(a);
+			} else {
+				pvg_display_flush_cursor(a->pvg);
+				if (a->pvg->display_client &&
+				    InterlockedCompareExchange(&a->pvg->display->modes_waiting, 0, 0))
+					pvg_display_poll_modes(a->pvg->display_client);
+			}
+		}
 		if (InterlockedExchange(&a->modes_dirty, 0))
 			notify_modes_changed(a);
 	}

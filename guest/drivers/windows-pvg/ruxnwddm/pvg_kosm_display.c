@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+//
+// Kosmodrom direct display (protocol 1.7 K_SHOW and 1.8 K_DISPLAY,
+// K_CURSOR, K_UNSHOW, kernel-block mode list): mirrors linux-pvg's
+// pvg_kosm_display.c so desktop/DXGI BGRA flips go through BAR 4's kernel
+// ring rather than blocking on the PVG display command ring, while falling
+// back cleanly to pvg_display_swap for RGBA16Float ("RGhA") or refusals.
+
+#include "pvg_kosm.h"
+
+#define KOSM_REFUSED_RUN	3u
+#define KOSM_CURSOR_GLYPH_BYTES	(KOSM_CURSOR_MOST_SIDE * KOSM_CURSOR_MOST_SIDE * 4u)
+#define KOSM_MODES_WAIT_US	100LL
+
+void kosm_display_init(RUXNWDDM_KOSM *kosm)
+{
+	ULONG features = *(volatile ULONG *)&kosm->dev->caps.features;
+
+	ruxnwddm_lock_init(&kosm->display_lock);
+	ruxnwddm_lock_init(&kosm->cursor_lock);
+	kosm->display_mode = ruxnwddm_record_read_default(L"KosmDisplay", 2u);
+	kosm->display = (features & KOSM_FEATURE_DISPLAY) != 0;
+	kosm->display_all = kosm->display && ((features & KOSM_FEATURE_DISPLAY_ALL) != 0);
+	kosm->show_refused = *(volatile ULONG64 *)&kosm->kb->show_refused;
+
+	if (kosm->display_all &&
+	    !NT_SUCCESS(ruxnwddm_alloc_pages(&kosm->cursor_glyph, KOSM_CURSOR_GLYPH_BYTES)))
+		kosm->display_all = FALSE;
+
+	ruxnwddm_record_ulong(L"KosmDisplayCap",
+			      kosm->display_all ? 2u : kosm->display ? 1u : 0u);
+}
+
+BOOLEAN kosm_display_all(RUXNWDDM_ADAPTER *a)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+
+	return kosm && kosm->display_all && kosm->display_mode >= 2u &&
+	       !kosm_helper_gone(kosm) &&
+	       InterlockedCompareExchange(&kosm->display_taken, 0, 0) != 0;
+}
+
+void kosm_display_take(RUXNWDDM_ADAPTER *a)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+	struct kosm_k_display rec;
+
+	if (!kosm || !kosm->display_all || kosm->display_mode < 2u || kosm_helper_gone(kosm))
+		return;
+	ruxnwddm_lock(&kosm->display_lock);
+	if (!kosm_helper_gone(kosm) &&
+	    InterlockedCompareExchange(&kosm->display_taken, 0, 0) == 0) {
+		RtlZeroMemory(&rec, sizeof(rec));
+		rec.hdr = KOSM_HDR(KOSM_OP_K_DISPLAY, KOSM_WORDS(struct kosm_k_display), 0);
+		rec.take = 1u;
+		if (NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec)))) {
+			InterlockedExchange(&kosm->display_taken, 1);
+			InterlockedExchange(&kosm->modes_pending, 1);
+			ruxnwddm_record_ulong(L"KosmDisplayTaken", 1u);
+			if (a->pvg && a->pvg->display) {
+				struct pvg_display *d = a->pvg->display;
+				KIRQL irql;
+
+				KeAcquireSpinLock(&d->cursor_lock, &irql);
+				if (d->cursor_w && d->cursor_h)
+					d->cursor_glyph_dirty = TRUE;
+				d->cursor_show_dirty = TRUE;
+				if (d->cursor_visible)
+					d->cursor_pos_dirty = TRUE;
+				KeReleaseSpinLock(&d->cursor_lock, irql);
+			}
+		}
+	}
+	ruxnwddm_unlock(&kosm->display_lock);
+}
+
+void kosm_display_release(RUXNWDDM_ADAPTER *a)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+	struct kosm_k_display rec;
+
+	if (!kosm)
+		return;
+	ruxnwddm_lock(&kosm->display_lock);
+	if (InterlockedExchange(&kosm->display_taken, 0) != 0) {
+		if (!kosm_helper_gone(kosm)) {
+			RtlZeroMemory(&rec, sizeof(rec));
+			rec.hdr = KOSM_HDR(KOSM_OP_K_DISPLAY, KOSM_WORDS(struct kosm_k_display), 0);
+			rec.take = 0u;
+			(void)kosm_kring_put(kosm, &rec, sizeof(rec));
+		}
+		ruxnwddm_record_ulong(L"KosmDisplayTaken", 0u);
+	}
+	ruxnwddm_unlock(&kosm->display_lock);
+}
+
+BOOLEAN kosm_display_show(RUXNWDDM_ADAPTER *a, struct pvg_surface *surface)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+	RUXNWDDM_PVG *pvg = a ? a->pvg : NULL;
+	struct kosm_k_show rec;
+	ULONG64 refused, seq;
+	BOOLEAN any, was_shown;
+
+	if (!kosm || !pvg || !surface || !kosm->display || kosm->display_mode == 0u ||
+	    kosm_helper_gone(kosm))
+		return FALSE;
+
+	// libkosm_host currently only accepts BGRA8Unorm (80) in K_SHOW; fall
+	// back to PVG display swap for RGBA16Float ("RGhA") so HDR surfaces
+	// never count as refused.
+	if (surface->format != PVG_FORMAT_BGRA)
+		return FALSE;
+
+	any = kosm_display_all(a);
+	if (!any) {
+		if (!pvg->display->shown_id ||
+		    surface->width != pvg->display->shown_width ||
+		    surface->height != pvg->display->shown_height)
+			return FALSE;
+	}
+
+	refused = *(volatile ULONG64 *)&kosm->kb->show_refused;
+	if (refused != kosm->show_refused) {
+		kosm->show_refused = refused;
+		kosm_count_add(kosm, &kosm->counts.shows_refused, 1);
+		if (!any || ++kosm->refused_run >= KOSM_REFUSED_RUN) {
+			kosm->refused_run = 0;
+			return FALSE;
+		}
+	} else {
+		kosm->refused_run = 0;
+	}
+
+	if (!NT_SUCCESS(pvg_surface_map(pvg, surface)) || !surface->id)
+		return FALSE;
+
+	seq = ++kosm->show_seq;
+	was_shown = surface->kosm_shown;
+	surface->kosm_shown = TRUE;
+	KeMemoryBarrier();
+
+	RtlZeroMemory(&rec, sizeof(rec));
+	rec.hdr = KOSM_HDR(KOSM_OP_K_SHOW, KOSM_WORDS(struct kosm_k_show), 0);
+	rec.mapping_id = surface->id;
+	rec.width = surface->width;
+	rec.height = surface->height;
+	rec.pitch = surface->pitch;
+	rec.format = KOSM_SURFACE_FORMAT;
+	rec.seq = kosm_u64_make(seq);
+
+	if (!NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec)))) {
+		surface->kosm_shown = was_shown;
+		kosm_count_add(kosm, &kosm->counts.shows_failed, 1);
+		return FALSE;
+	}
+	kosm_count_add(kosm, &kosm->counts.shows, 1);
+	return TRUE;
+}
+
+void kosm_display_flush_cursor(RUXNWDDM_ADAPTER *a, RUXNWDDM_PVG *pvg)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+	struct pvg_display *display = pvg ? pvg->display : NULL;
+	struct kosm_k_cursor rec;
+	BOOLEAN glyph_dirty, show_dirty, pos_dirty, visible;
+	ULONG w, h, hx, hy;
+	INT x, y;
+	KIRQL irql;
+
+	if (!kosm_display_all(a) || !display || !kosm->cursor_glyph.va)
+		return;
+
+	ruxnwddm_lock(&kosm->cursor_lock);
+	KeAcquireSpinLock(&display->cursor_lock, &irql);
+	w = display->cursor_w;
+	h = display->cursor_h;
+	glyph_dirty = display->cursor_glyph_dirty && display->cursor_staging &&
+		      w && h && w <= KOSM_CURSOR_MOST_SIDE && h <= KOSM_CURSOR_MOST_SIDE;
+	show_dirty = display->cursor_show_dirty;
+	pos_dirty = display->cursor_pos_dirty;
+	hx = display->cursor_hot_x;
+	hy = display->cursor_hot_y;
+	visible = display->cursor_visible;
+	x = display->cursor_x;
+	y = display->cursor_y;
+	if (glyph_dirty) {
+		RtlCopyMemory(kosm->cursor_glyph.va, display->cursor_staging, (SIZE_T)w * h * 4u);
+		display->cursor_glyph_dirty = FALSE;
+	}
+	display->cursor_show_dirty = FALSE;
+	display->cursor_pos_dirty = FALSE;
+	KeReleaseSpinLock(&display->cursor_lock, irql);
+
+	if (!glyph_dirty && !show_dirty && !pos_dirty) {
+		ruxnwddm_unlock(&kosm->cursor_lock);
+		return;
+	}
+
+	RtlZeroMemory(&rec, sizeof(rec));
+	rec.hdr = KOSM_HDR(KOSM_OP_K_CURSOR, KOSM_WORDS(struct kosm_k_cursor), 0);
+	rec.flags = visible ? KOSM_CURSOR_SHOWN : 0u;
+	rec.x = x;
+	rec.y = y;
+	if (glyph_dirty) {
+		KeMemoryBarrier();
+		rec.flags |= KOSM_CURSOR_GLYPH;
+		rec.width = w;
+		rec.height = h;
+		rec.hot_x = hx < w ? hx : w - 1u;
+		rec.hot_y = hy < h ? hy : h - 1u;
+		rec.glyph = kosm_u64_make((ULONG64)kosm->cursor_glyph.phys.QuadPart);
+	}
+	if (NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec))))
+		kosm_count_add(kosm, &kosm->counts.cursor_records, 1);
+	ruxnwddm_unlock(&kosm->cursor_lock);
+}
+
+void kosm_display_unshow(RUXNWDDM_ADAPTER *a, const struct pvg_surface *surface)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+	struct kosm_k_unshow rec;
+
+	if (!kosm || !kosm->display_all || !surface || !surface->id || kosm_helper_gone(kosm))
+		return;
+	RtlZeroMemory(&rec, sizeof(rec));
+	rec.hdr = KOSM_HDR(KOSM_OP_K_UNSHOW, KOSM_WORDS(struct kosm_k_unshow), 0);
+	rec.mapping_id = surface->id;
+	if (NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec))))
+		kosm_count_add(kosm, &kosm->counts.unshows, 1);
+}
+
+void kosm_display_poll_modes(RUXNWDDM_ADAPTER *a)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+	RUXNWDDM_MODE parsed[RUXNWDDM_MAX_MODES];
+	ULONG tries, count, i, taken = 0, seq = 0;
+
+	if (!kosm_display_all(a) || !InterlockedExchange(&kosm->modes_pending, 0))
+		return;
+
+	for (tries = 0; tries < 4u; tries++) {
+		seq = *(volatile ULONG *)&kosm->kb->modes_seq;
+		KeMemoryBarrier();
+		if (!seq || seq == kosm->modes_seq)
+			return;
+		if (seq & 1u) {
+			LARGE_INTEGER delay;
+
+			delay.QuadPart = -KOSM_MODES_WAIT_US * 10LL;
+			KeDelayExecutionThread(KernelMode, FALSE, &delay);
+			continue;
+		}
+		count = *(volatile ULONG *)&kosm->kb->modes_count;
+		if (count > KOSM_MODES_MOST)
+			count = KOSM_MODES_MOST;
+		taken = 0;
+		for (i = 0; i < count && taken < RUXNWDDM_MAX_MODES; i++) {
+			ULONG64 word = *(volatile ULONG64 *)&kosm->kb->modes[i];
+			ULONG w = (ULONG)(word & 0xffffu);
+			ULONG h = (ULONG)((word >> 16) & 0xffffu);
+			ULONG hz = ruxnwddm_clamp_refresh((ULONG)((word >> 32) & 0xffffu));
+			ULONG j;
+			BOOLEAN dup = FALSE;
+
+			if (!w || !h || w > RUXNPVG_SURFACE_MAX_SIDE || h > RUXNPVG_SURFACE_MAX_SIDE)
+				continue;
+			if ((ULONG64)RUXNWDDM_SURFACE_WIDTH(w) * RUXNWDDM_BYTES_PER_PIXEL * h >
+			    RUXNPVG_SURFACE_MAX_BYTES)
+				continue;
+			for (j = 0; j < taken; j++) {
+				if (parsed[j].width == w && parsed[j].height == h &&
+				    parsed[j].refresh_hz == hz) {
+					dup = TRUE;
+					break;
+				}
+			}
+			if (dup)
+				continue;
+			parsed[taken].width = w;
+			parsed[taken].height = h;
+			parsed[taken].refresh_hz = hz;
+			taken++;
+		}
+		KeMemoryBarrier();
+		if (*(volatile ULONG *)&kosm->kb->modes_seq == seq)
+			break;
+	}
+	if (tries == 4u) {
+		InterlockedExchange(&kosm->modes_pending, 1);
+		return;
+	}
+	kosm->modes_seq = seq;
+	if (!taken)
+		return;
+	ruxnwddm_modes_update(a, parsed, taken);
+	kosm_count_add(kosm, &kosm->counts.mode_lists, 1);
+	ruxnwddm_record_ulong(L"KosmModeListCount", taken);
+	ruxnwddm_record_ulong(L"KosmFirstModeHz", parsed[0].refresh_hz);
+}
+
+void kosm_display_dpc(RUXNWDDM_KOSM *kosm)
+{
+	ULONG64 shown;
+
+	if (!kosm || !kosm->display)
+		return;
+	if (kosm->display_all &&
+	    InterlockedCompareExchange(&kosm->display_taken, 0, 0) != 0 &&
+	    *(volatile ULONG *)&kosm->kb->modes_seq != kosm->modes_seq) {
+		InterlockedExchange(&kosm->modes_pending, 1);
+		if (kosm->adapter && kosm->adapter->flip.running)
+			KeSetEvent(&kosm->adapter->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+	}
+	shown = *(volatile ULONG64 *)&kosm->kb->shown_seq;
+	if (shown > kosm->show_done) {
+		kosm->show_done = shown;
+		kosm_count_add(kosm, &kosm->counts.shown, 1);
+		if (kosm->adapter)
+			InterlockedExchange64(&kosm->adapter->flip.last_swap_done_it,
+					      (LONG64)KeQueryInterruptTime());
+	}
+}
