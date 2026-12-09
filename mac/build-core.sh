@@ -46,6 +46,8 @@ clang -O2 -Wall -Wextra -Irmframes \
     -framework CoreFoundation -framework IOSurface -framework Security \
     -o build/guesthouse-frame-snap
 chmod +x build/guesthouse-frame-snap
+sh vdec/build.sh build
+chmod +x build/guesthouse-vdec
 xcodebuild -create-xcframework \
     -library "../target/$target/release/libguesthouse_core.a" -headers "$headers" \
     -output "$out"

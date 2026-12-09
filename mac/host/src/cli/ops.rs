@@ -51,6 +51,9 @@ fn cli_agent_config(machines: &Path) -> Config {
         if cfg.share.is_none() {
             cfg.share = sibling_tool(guesthouse_share_core::SHARE_PROGRAM);
         }
+        if cfg.vdec.is_none() {
+            cfg.vdec = sibling_tool(crate::tools::Tool::Vdec.file_name());
+        }
         if cfg.rmhost.is_none() {
             cfg.rmhost = sibling_tool("rmhost");
         }
@@ -62,6 +65,7 @@ fn cli_agent_config(machines: &Path) -> Config {
         rmhost: sibling_tool("rmhost"),
         pvg_host: sibling_tool("guesthouse-pvg-host"),
         share: sibling_tool(guesthouse_share_core::SHARE_PROGRAM),
+        vdec: sibling_tool(crate::tools::Tool::Vdec.file_name()),
         install: InstallConfig::default(),
         signed: false,
         shutdown_timeout: Duration::from_secs(60),

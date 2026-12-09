@@ -75,6 +75,15 @@ targets:
           - $(SRCROOT)/build/guesthouse-share
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-share
+      - name: Copy guesthouse-vdec helper
+        script: |
+          mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          cp "$SRCROOT/build/guesthouse-vdec" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vdec"
+          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-vdec"
+        inputFiles:
+          - $(SRCROOT)/build/guesthouse-vdec
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-vdec
       - name: Copy guesthouse-vm CLI
         script: |
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"

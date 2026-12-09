@@ -157,6 +157,7 @@ mod tests {
             rmhost: None,
             pvg_host: None,
             share: Some(fake_share.clone()),
+            vdec: None,
             install: InstallConfig::default(),
             signed: false,
             shutdown_timeout: Duration::from_secs(5),

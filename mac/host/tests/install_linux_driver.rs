@@ -49,6 +49,7 @@ impl Support {
             rmhost: None,
             pvg_host: None,
             share: None,
+            vdec: None,
             install: InstallConfig {
                 fake: true,
                 driver_dir: Some(self.0.join("linux-driver")),

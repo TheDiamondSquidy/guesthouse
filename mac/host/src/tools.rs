@@ -30,6 +30,8 @@ pub enum Tool {
     PvgQemu,
     /// The stdin/stdout WebDAV server for Windows shared folders.
     Share,
+    /// The VideoToolbox H.264/HEVC decode helper for Windows guests.
+    Vdec,
 }
 
 impl Tool {
@@ -41,6 +43,7 @@ impl Tool {
             Tool::PvgHost => "guesthouse-pvg-host, the protected graphics process",
             Tool::PvgQemu => "a QEMU with the protected graphics device (pvg-fwd)",
             Tool::Share => "guesthouse-share, the program that shares a folder with a Windows machine",
+            Tool::Vdec => "guesthouse-vdec, the hardware video decode helper for Windows machines",
         }
     }
 
@@ -51,6 +54,7 @@ impl Tool {
             Tool::Rmhost => "rmhost",
             Tool::PvgHost => "guesthouse-pvg-host",
             Tool::Share => guesthouse_share_core::SHARE_PROGRAM,
+            Tool::Vdec => "guesthouse-vdec",
         }
     }
 
@@ -61,6 +65,7 @@ impl Tool {
             Tool::PvgHost => "GUESTHOUSE_PVG_HOST",
             Tool::PvgQemu => "GUESTHOUSE_PVG_QEMU",
             Tool::Share => "GUESTHOUSE_SHARE",
+            Tool::Vdec => "GUESTHOUSE_VDEC",
         }
     }
 }
@@ -155,6 +160,7 @@ pub struct Programs {
     pub rmhost: Option<PathBuf>,
     pub pvg_host: Option<PathBuf>,
     pub share: Option<PathBuf>,
+    pub vdec: Option<PathBuf>,
     pub driver_dir: Option<PathBuf>,
     pub firmware_dir: Option<PathBuf>,
     /// Install with a stand-in network and guest.
@@ -175,6 +181,7 @@ impl Programs {
                 rmhost: bundled(Tool::Rmhost),
                 pvg_host: bundled(Tool::PvgHost),
                 share: bundled(Tool::Share),
+                vdec: bundled(Tool::Vdec),
                 ..Programs::default()
             };
         }
@@ -185,7 +192,10 @@ impl Programs {
             rmhost: path(Tool::Rmhost.environment()),
             pvg_host: path(Tool::PvgHost.environment()),
             share: path(Tool::Share.environment()).or_else(|| {
-                helpers.map(|folder| folder.join(Tool::Share.file_name())).filter(|p| p.is_file())
+                helpers.as_ref().map(|folder| folder.join(Tool::Share.file_name())).filter(|p| p.is_file())
+            }),
+            vdec: path(Tool::Vdec.environment()).or_else(|| {
+                helpers.map(|folder| folder.join(Tool::Vdec.file_name())).filter(|p| p.is_file())
             }),
             driver_dir: path("GUESTHOUSE_DRIVER_DIR"),
             firmware_dir: path("GUESTHOUSE_FIRMWARE_DIR"),
@@ -430,6 +440,7 @@ mod tests {
             "GUESTHOUSE_RMHOST" => "/e/rmhost",
             "GUESTHOUSE_PVG_HOST" => "/e/pvg",
             "GUESTHOUSE_SHARE" => "/e/share",
+            "GUESTHOUSE_VDEC" => "/e/vdec",
             "GUESTHOUSE_DRIVER_DIR" => "/e/driver",
             "GUESTHOUSE_FIRMWARE_DIR" => "/e/firmware",
             "GUESTHOUSE_INSTALL_FAKE" => "1",
@@ -450,6 +461,7 @@ mod tests {
                 rmhost: Some(helpers.join("rmhost")),
                 pvg_host: Some(helpers.join("guesthouse-pvg-host")),
                 share: Some(helpers.join("guesthouse-share")),
+                vdec: Some(helpers.join("guesthouse-vdec")),
                 ..Programs::default()
             }
         );
@@ -471,6 +483,7 @@ mod tests {
         assert_eq!(chosen.rmhost, Some(PathBuf::from("/e/rmhost")));
         assert_eq!(chosen.pvg_host, Some(PathBuf::from("/e/pvg")));
         assert_eq!(chosen.share, Some(PathBuf::from("/e/share")));
+        assert_eq!(chosen.vdec, Some(PathBuf::from("/e/vdec")));
         assert_eq!(chosen.driver_dir, Some(PathBuf::from("/e/driver")));
         assert_eq!(chosen.firmware_dir, Some(PathBuf::from("/e/firmware")));
         assert!(chosen.fake_install);
