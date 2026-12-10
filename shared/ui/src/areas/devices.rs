@@ -172,6 +172,10 @@ pub enum DevicesSwitch {
     #[cfg(target_os = "linux")]
     AutomaticRam,
     EntireCpu,
+    /// Match the Host CPU: a steady timestamp counter and the host's cache sizes (Windows).
+    CpuTuning,
+    /// Whole Card: lets the video memory cap go up to the card's full size (Windows).
+    WholeCard,
     /// Start Without a Jail.
     NoJail,
     /// Show Apps as Their Own Windows.
@@ -309,11 +313,23 @@ pub enum DevicesField {
     /// plugin's settings are rows its manifest declares, so the host counts them, in the order the card
     /// shows them, and finds the plugin and the key again by the index.
     PluginSetting(u16),
+    /// Choose CPUs, like `0-7,16-23`: where the VM is kept.
+    PinCpus,
+    /// Emulator CPUs, like `16-19`: where QEMU's own threads run when the machine is pinned.
+    EmulatorCpus,
 }
 
 /// The row with `field`, on whichever of the area's cards it is.
 fn field_row(area: &DevicesArea, field: DevicesField) -> Option<&FieldVm> {
-    [&area.machine, &area.guest, &area.startup, &area.security, &area.plugins, &area.usb]
+    [
+        &area.machine,
+        &area.processor,
+        &area.guest,
+        &area.startup,
+        &area.security,
+        &area.plugins,
+        &area.usb,
+    ]
         .into_iter()
         .flatten()
         .flat_map(|card| card.rows.iter())
@@ -326,6 +342,7 @@ fn field_row(area: &DevicesArea, field: DevicesField) -> Option<&FieldVm> {
 fn field_row_mut(area: &mut DevicesArea, field: DevicesField) -> Option<&mut FieldVm> {
     [
         &mut area.machine,
+        &mut area.processor,
         &mut area.guest,
         &mut area.startup,
         &mut area.security,
@@ -364,6 +381,7 @@ pub(crate) fn submit(field: DevicesField) -> Option<UiAction> {
         #[cfg(target_os = "linux")]
         DevicesField::UsbAlias(_) => Some(UiAction::Devices(DevicesAction::Take(field))),
         DevicesField::PluginSetting(_) => Some(UiAction::Devices(DevicesAction::Take(field))),
+        DevicesField::PinCpus | DevicesField::EmulatorCpus => Some(UiAction::Devices(DevicesAction::Take(field))),
     }
 }
 

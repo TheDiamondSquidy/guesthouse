@@ -17,8 +17,8 @@ use guesthouse_app_core::profile;
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_ui::MachineIcon;
 use guesthouse_ui::areas::devices::{
-    ButtonVm, CardVm, ChoiceVm, DevicesAction, DevicesArea, DevicesChoice, DevicesRow, DevicesStepper,
-    DevicesSwitch, IconPickerVm, NoteVm, QuestionVm, StepperVm, SwitchVm,
+    ButtonVm, CardVm, ChoiceVm, DevicesAction, DevicesArea, DevicesChoice, DevicesField, DevicesRow, DevicesStepper,
+    DevicesSwitch, FieldVm, IconPickerVm, NoteVm, QuestionVm, StepperVm, SwitchVm,
 };
 use std::path::Path;
 
@@ -33,6 +33,18 @@ const PIN_NOTE: &str = "Keeps the VM on the CPU's best cores for a game: the one
 const PROFILE_NOTE: &str = "Sets the cores, the RAM and Core Pinning below in one go, sized for this PC. \
      Light is for a VM that runs beside your work, Gaming gives it the CPU's best cores and half the memory. \
      Change any of the three by hand and the VM has a profile of its own.";
+const CHOSEN_NOTE: &str = "The VM only runs on the CPUs you choose, and they replace V-Cache pinning. Choose at least as \
+                           many as the machine has cores. A core's other thread is added to any you choose, so \
+                           the host never shares a core with the VM. `lscpu --extended` in a terminal shows \
+                           which CPUs share a core.";
+const EMULATOR_NOTE: &str = "Where QEMU's own threads (disk, network, sound) run when each vCPU is pinned. Pick CPUs \
+                             outside the ones above, such as spare E-cores, so they never compete with a vCPU.";
+const TUNING_NOTE: &str = "Gives Windows a steady, invariant timestamp counter and the host's real cache sizes. Can \
+                           make games smoother. Windows machines only.";
+const WHOLE_CARD_NOTE: &str = "Normally the host's desktop keeps part of the card's memory, and the cap can't go past \
+                               what is left. This lifts that, so the cap can be the card's full size, and no cap \
+                               means all of it. If the host needs video memory while the guest has it, the host's \
+                               programs can fail.";
 const START_NOTE: &str =
     "Starts this machine when Guesthouse starts at login. That is turned on in Preferences.";
 const WINDOWS_ACCOUNT: &str =
@@ -58,7 +70,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     let facts = state.facts.as_ref().filter(|facts| facts.machine == machine.id);
     let asked = state.question.as_ref().filter(|(on, _)| *on == machine.id).map(|(_, asked)| asked);
     area.explained = state.explained.clone();
-    area.processor = Some(processor(machine, status, facts));
+    area.processor = Some(processor(app, machine, status, facts));
     area.video_memory = video_memory(machine, status, facts);
     area.sound = sound(machine, status);
     area.startup = Some(startup(machine, facts));
@@ -140,7 +152,12 @@ fn stepper(
 }
 
 /// Processor and Memory: cores, RAM, then V-Cache pinning.
-fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -> CardVm<DevicesRow> {
+fn processor(
+    app: &App,
+    machine: &Machine,
+    status: &Status,
+    facts: Option<&DevicesFacts>,
+) -> CardVm<DevicesRow> {
     let off = is_off(status);
     let manual = off && !machine.entire_cpu();
     let mut cores = stepper(
@@ -150,7 +167,17 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         facts.map(|facts| (machine.cores, facts.least_cores, facts.most_cores)),
         manual,
     );
-    cores.subtitle = facts.map(|facts| format!("This PC has {}", facts.host_cores)).unwrap_or_default();
+    cores.subtitle = facts
+        .map(|facts| match facts.smt_threads {
+            threads if threads > 1 => {
+                format!("This PC has {}, most with {threads} threads", facts.host_cores)
+            }
+            _ => format!("This PC has {}", facts.host_cores),
+        })
+        .unwrap_or_default();
+    if let Some(threads) = facts.map(|facts| facts.smt_threads).filter(|threads| *threads > 1) {
+        cores.info = format!("A multiple of {threads} gives the guest matching cores and threads.");
+    }
     if machine.entire_cpu() {
         cores.subtitle = "Saved count · Restored when full CPU use is off".to_owned();
     }
@@ -202,6 +229,7 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         ));
     }
     rows.push(pin);
+    rows.extend(cpu_rows(app, machine, facts, off, manual));
     if !machine.android() {
         let full = machine.entire_cpu();
         let host = facts.map(|f| &f.cpu_placement);
@@ -309,6 +337,85 @@ fn vcache_said(vcache: &str, one_l3_mib: Option<u64>) -> String {
     }
 }
 
+/// The rows that choose where a machine runs and how its CPU looks to Windows: Choose CPUs, Emulator
+/// CPUs and Match the Host CPU. What they say is saved only while the machine isn't using the entire CPU,
+/// which they stay saved under.
+fn cpu_rows(
+    app: &App,
+    machine: &Machine,
+    facts: Option<&DevicesFacts>,
+    off: bool,
+    manual: bool,
+) -> Vec<DevicesRow> {
+    let host_cpus = facts.map(|facts| facts.host_cpus.as_str()).unwrap_or_default();
+    let chosen_info = if host_cpus.is_empty() {
+        CHOSEN_NOTE.to_owned()
+    } else {
+        format!("The CPUs this PC lists are {host_cpus}. {CHOSEN_NOTE}")
+    };
+    let mut rows = vec![
+        cpu_field(
+            app,
+            machine,
+            DevicesField::PinCpus,
+            "Choose CPUs",
+            "Like 0-7,16-23, empty for Core Pinning's or any",
+            &chosen_info,
+            &machine.pin_cpus,
+            manual,
+        ),
+        cpu_field(
+            app,
+            machine,
+            DevicesField::EmulatorCpus,
+            "Emulator CPUs",
+            "Like 16-19, empty for the app's choice",
+            EMULATOR_NOTE,
+            &machine.emulator_cpus,
+            manual,
+        ),
+    ];
+    if machine.kind == Kind::Windows {
+        rows.push(switch(
+            DevicesSwitch::CpuTuning,
+            "Match the Host CPU",
+            "A steady timestamp counter and the host's cache sizes",
+            TUNING_NOTE,
+            machine.cpu_tuning,
+            off,
+        ));
+    }
+    rows
+}
+
+/// A row for a list of CPUs: what is typed and not taken, else what is saved, and why the last try was
+/// refused, if it was.
+#[allow(clippy::too_many_arguments)]
+fn cpu_field(
+    app: &App,
+    machine: &Machine,
+    field: DevicesField,
+    title: &str,
+    placeholder: &str,
+    info: &str,
+    saved: &str,
+    can_edit: bool,
+) -> DevicesRow {
+    let state = &app.areas.devices;
+    let at = (machine.id.clone(), field);
+    let value = state.typed.get(&at).cloned().unwrap_or_else(|| saved.to_owned());
+    DevicesRow::Field(FieldVm {
+        field,
+        title: title.to_owned(),
+        subtitle: String::new(),
+        info: info.to_owned(),
+        value,
+        placeholder: placeholder.to_owned(),
+        button: button("Apply", DevicesAction::Take(field), can_edit),
+        error: state.refused.get(&at).cloned(),
+    })
+}
+
 /// Windows' video memory cap, beside the graphics card: only Windows' GPU-PV has one.
 fn video_memory(
     machine: &Machine,
@@ -331,7 +438,17 @@ fn video_memory(
     Some(CardVm {
         title: "Video Memory".to_owned(),
         note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
-        rows: vec![DevicesRow::Stepper(vram)],
+        rows: vec![
+            DevicesRow::Stepper(vram),
+            switch(
+                DevicesSwitch::WholeCard,
+                "Whole Card",
+                "Lets the cap go up to the card's full size",
+                WHOLE_CARD_NOTE,
+                machine.vram_whole_card,
+                off,
+            ),
+        ],
     })
 }
 
@@ -591,7 +708,6 @@ fn usb(
             && let Some(instance) = device.instance
         {
             use guesthouse_app_core::usb::alias::checked_alias;
-            use guesthouse_ui::areas::devices::{DevicesField, FieldVm};
             let field = DevicesField::UsbAlias(instance);
             let value = checked_alias(&edit.text);
             let changed = value.as_deref().is_ok_and(|name| name != alias.unwrap_or_default());

@@ -132,6 +132,13 @@ fn l3_sizes(root: &Path) -> BTreeMap<u32, u64> {
     sizes
 }
 
+/// The most threads any core has: 2 with hyperthreading, else 1. On a hybrid CPU the P-cores set it.
+pub fn smt_threads(root: &Path) -> u32 {
+    let cpus = cpu_numbers(root);
+    let most = crate::pin_layout::cores_of(root, &cpus).iter().map(Vec::len).max().unwrap_or(1);
+    u32::try_from(most).unwrap_or(1).max(1)
+}
+
 /// These CPUs and the other threads of each core they touch, so a chosen CPU never leaves its
 /// hyperthread sibling for the host to share a core with. Every CPU that was asked for stays, even one
 /// whose core the kernel doesn't list.
@@ -533,6 +540,19 @@ mod tests {
         assert!(vcache_cpus(&root).is_empty(), "nothing to pin to");
         assert_eq!(one_l3_mib(&root), Some(96));
         assert_eq!(one_l3_mib(&scratch.path("none")), None, "no CPUs read, no size");
+    }
+
+    #[test]
+    fn the_most_threads_a_core_has_is_one_without_hyperthreading_and_two_with_it() {
+        let scratch = Scratch::new();
+        for cpu in 0..4u32 {
+            scratch.write(&format!("plain/cpu{cpu}/topology/core_cpus_list"), format!("{cpu}\n"));
+            let (first, second) = (cpu % 2, cpu % 2 + 2);
+            scratch.write(&format!("smt2/cpu{cpu}/topology/core_cpus_list"), format!("{first},{second}\n"));
+        }
+        assert_eq!(smt_threads(&scratch.path("plain")), 1);
+        assert_eq!(smt_threads(&scratch.path("smt2")), 2);
+        assert_eq!(smt_threads(&scratch.path("missing")), 1, "a PC that says nothing has no threads to count");
     }
 
     #[test]

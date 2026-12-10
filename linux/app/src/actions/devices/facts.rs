@@ -5,7 +5,7 @@
 //! rows shows, and again every few seconds (the GTK app read them as each refresh came).
 
 use guesthouse_app_core::context::Context;
-use guesthouse_app_core::host::{one_l3_mib, physical_cores};
+use guesthouse_app_core::host::{cpu_list, cpus_present, one_l3_mib, physical_cores, smt_threads};
 use guesthouse_app_core::library::folders_text;
 use guesthouse_app_core::limits::{cores_range, ram_field};
 use guesthouse_app_core::machine::Machine;
@@ -21,6 +21,10 @@ pub struct DevicesFacts {
     pub machine: String,
     pub host_cores: u32,
     pub cpu_placement: guesthouse_app_core::cpu_placement::Facts,
+    /// How many threads the PC's cores have at most; 1 without hyperthreading.
+    pub smt_threads: u32,
+    /// Every CPU this PC lists, as a list to read.
+    pub host_cpus: String,
     pub least_cores: u32,
     pub most_cores: u32,
     pub least_ram: u32,
@@ -69,6 +73,8 @@ impl DevicesFacts {
             machine: machine.to_owned(),
             host_cores: 16,
             cpu_placement: Default::default(),
+            smt_threads: 1,
+            host_cpus: "0-15".to_owned(),
             least_cores: 2,
             most_cores: 16,
             least_ram: 4,
@@ -106,6 +112,8 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
         machine: machine.id.clone(),
         host_cores: physical_cores(&context.cpus),
         cpu_placement: guesthouse_app_core::cpu_placement::facts(context, machine),
+        smt_threads: smt_threads(&context.cpus),
+        host_cpus: cpu_list(&cpus_present(&context.cpus)),
         least_cores,
         most_cores,
         least_ram: u32::try_from(ram.lower).unwrap_or(u32::MAX),
