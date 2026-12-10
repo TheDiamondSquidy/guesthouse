@@ -5,6 +5,10 @@
 //! setups before framebuffer handoff). Dispatches MCP input actions to `forwarded-input.sock`
 //! (evdev lines) or QMP `input-send-event`.
 
+use super::mcp_forwarded::ForwardedScreen;
+use super::mcp_frames::{FrameClient, GrabError, RawFrame};
+use super::mcp_guest;
+use super::mcp_pointer::Pointer;
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::forwarded_input::ForwardedInput;
@@ -14,40 +18,26 @@ use crate::slots;
 use crate::tasks::{State, status};
 use crate::vm_args::FORWARDED_INPUT_SOCKET;
 use guesthouse_daemon::slot::Slot;
-use guesthouse_frame_socket::{Format, Frame, FrameSocket, Hello, Message, Packet, Release, SOCKET_NAME};
 use guesthouse_frames_core::input::Input;
 use guesthouse_mcp_core::encode::{EncodeOptions, FrameView, PixelFormat, encode_screenshot};
-use guesthouse_mcp_core::keys::{EvdevStep, QmpStep, to_evdev, to_qmp};
+use guesthouse_mcp_core::keys::{CoordSpace, EvdevStep, InputAction, QmpStep, to_evdev, to_qmp};
 use guesthouse_mcp_core::wire::{
-    CapturedFrame, InputAsk, LocalScreenBackend, ResizeAsk, RpcError, ScreenshotAsk, serve_stdio,
+    CapturedFrame, ClipboardAsk, InputAsk, LocalScreenBackend, ResizeAsk, RpcError, ScreenshotAsk,
+    serve_stdio,
 };
 use serde_json::{Value, json};
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const LINEAR: u64 = 0;
-const XR24: u32 = u32::from_le_bytes(*b"XR24");
-const AR24: u32 = u32::from_le_bytes(*b"AR24");
 const MCP_PPM_FILE: &str = "mcp-screendump.ppm";
-const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1500);
-const IDLE_FRAME_WAIT: Duration = Duration::from_millis(50);
-
-struct RawFrame {
-    pixels: Vec<u8>,
-    width: u32,
-    height: u32,
-    stride: usize,
-    format: PixelFormat,
-    sequence: u32,
-}
-
-enum GrabError {
-    Closed,
-    Transient,
-}
+/// How long a frame is waited for before the screen is taken to be still.
+const STILL_SCREEN_WAIT: Duration = Duration::from_millis(250);
+const NUDGE_HOLD: Duration = Duration::from_millis(60);
+/// How many times a screenshot connects to the frame socket before it gives up on it.
+const FRAME_TRIES: usize = 3;
 
 pub(super) fn run(context: &Context, machine: &Machine) -> Result<()> {
     if !machine.allow_mcp {
@@ -75,125 +65,14 @@ pub(super) fn run(context: &Context, machine: &Machine) -> Result<()> {
     Ok(())
 }
 
-struct FrameClient {
-    socket: FrameSocket,
-    slots: Vec<File>,
-    slot_size: u64,
-    generation: u32,
-    latest: Option<Frame>,
-    last_frame: Option<RawFrame>,
-}
-
-impl FrameClient {
-    fn connect(run_folder: &std::path::Path) -> Option<Self> {
-        let socket = FrameSocket::connect(&run_folder.join(SOCKET_NAME)).ok()?;
-        let hello = Hello {
-            formats: vec![
-                Format { fourcc: XR24, modifier: LINEAR },
-                Format { fourcc: AR24, modifier: LINEAR },
-            ],
-            refresh_millihertz: 60_000,
-            peak_nits: 0,
-            wants_memory: true,
-        };
-        socket.send(&Message::Hello(hello), &[]).ok()?;
-        socket.set_nonblocking(true).ok()?;
-        Some(Self { socket, slots: Vec::new(), slot_size: 0, generation: 0, latest: None, last_frame: None })
-    }
-
-    fn release(&self, frame: Frame) {
-        let _ = self
-            .socket
-            .send(&Message::Release(Release { generation: frame.generation, slot: frame.slot }), &[]);
-    }
-
-    fn drain(&mut self) -> bool {
-        loop {
-            match self.socket.receive() {
-                Ok(None) => return true,
-                Ok(Some(Packet { message: Message::Ring(ring), fds })) => {
-                    if let Some(old) = self.latest.take() {
-                        self.release(old);
-                    }
-                    self.last_frame = None;
-                    self.slots = fds.into_iter().map(File::from).collect();
-                    self.slot_size = ring.size;
-                    self.generation = ring.generation;
-                }
-                Ok(Some(Packet { message: Message::Frame(frame), .. })) => {
-                    if frame.generation == self.generation
-                        && let Some(prev) = self.latest.replace(frame)
-                    {
-                        self.release(prev);
-                    }
-                }
-                Ok(Some(_)) => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return true,
-                Err(_) => return false,
-            }
-        }
-    }
-
-    fn read_slot(&mut self, frame: Frame) -> std::result::Result<RawFrame, String> {
-        let desc = frame.descriptor;
-        if !desc.fits(self.slot_size) {
-            return Err("frame descriptor exceeds slot bounds".into());
-        }
-        let format = match desc.format.fourcc {
-            XR24 => PixelFormat::Bgrx8,
-            AR24 => PixelFormat::Bgra8,
-            other => return Err(format!("unsupported fourcc {other:#x}")),
-        };
-        let file = self
-            .slots
-            .get_mut(frame.slot as usize)
-            .ok_or_else(|| "frame slot index out of range".to_owned())?;
-        let total = usize::try_from(desc.stride)
-            .ok()
-            .and_then(|s| s.checked_mul(desc.height as usize))
-            .ok_or_else(|| "frame buffer overflow".to_owned())?;
-        let mut pixels = vec![0u8; total];
-        file.seek(SeekFrom::Start(desc.offset)).map_err(|e| format!("seek memfd: {e}"))?;
-        file.read_exact(&mut pixels).map_err(|e| format!("read memfd: {e}"))?;
-        Ok(RawFrame {
-            pixels,
-            width: desc.width,
-            height: desc.height,
-            stride: desc.stride as usize,
-            format,
-            sequence: u32::try_from(frame.sequence).unwrap_or(u32::MAX),
-        })
-    }
-
-    fn grab(&mut self) -> std::result::Result<&RawFrame, GrabError> {
-        if !self.drain() {
-            return Err(GrabError::Closed);
-        }
-        let wait = if self.last_frame.is_none() { FIRST_FRAME_WAIT } else { IDLE_FRAME_WAIT };
-        let deadline = Instant::now() + wait;
-        while self.latest.is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-            if !self.drain() {
-                return Err(GrabError::Closed);
-            }
-        }
-        if let Some(frame) = self.latest.take() {
-            let result = self.read_slot(frame);
-            self.release(frame);
-            let raw = result.map_err(|_| GrabError::Transient)?;
-            self.last_frame = Some(raw);
-            return Ok(self.last_frame.as_ref().expect("just stored"));
-        }
-        self.last_frame.as_ref().ok_or(GrabError::Transient)
-    }
-}
-
 struct LinuxScreenBackend<'a> {
     context: &'a Context,
     machine: &'a Machine,
     slot: Slot,
     frames: Option<FrameClient>,
+    shown: Option<ForwardedScreen>,
     forwarded: Option<ForwardedInput>,
+    pointer: Pointer,
     width: u32,
     height: u32,
 }
@@ -204,7 +83,57 @@ impl<'a> LinuxScreenBackend<'a> {
         let run = context.run_folder(Some(slot));
         let frames = FrameClient::connect(&run);
         let forwarded = ForwardedInput::connect(&run.join(FORWARDED_INPUT_SOCKET)).ok();
-        Self { context, machine, slot, frames, forwarded, width, height }
+        let pointer = Pointer::of(&run);
+        Self { context, machine, slot, frames, shown: None, forwarded, pointer, width, height }
+    }
+
+    fn captured(
+        &mut self,
+        raw: &RawFrame,
+        req: &ScreenshotAsk,
+        start: Instant,
+    ) -> std::result::Result<CapturedFrame, RpcError> {
+        (self.width, self.height) = (raw.width, raw.height);
+        encode(raw, req, start)
+    }
+
+    fn send_qmp(&self, actions: &[InputAction], space: CoordSpace) -> std::result::Result<usize, RpcError> {
+        let steps = to_qmp(actions, space, self.width, self.height).map_err(RpcError::invalid)?;
+        for step in &steps {
+            match step {
+                QmpStep::Events(events) => {
+                    let cmd = Qmp::new("input-send-event", json!({"events": events}));
+                    let ans = self
+                        .context
+                        .ask_monitor(Some(self.slot), &cmd)
+                        .ok_or_else(|| RpcError::transport("QMP input-send-event did not answer"))?;
+                    if let Some(err) = ans.get("error") {
+                        return Err(RpcError::transport(format!(
+                            "QMP input-send-event failed: {}",
+                            guesthouse_basics::json_text::compact(err)
+                        )));
+                    }
+                }
+                QmpStep::Sleep(ms) => thread::sleep(Duration::from_millis(*ms)),
+            }
+        }
+        Ok(steps.len())
+    }
+
+    /// Waits for the newest frame of the frame socket. A screen that sends none for a moment is taken to be
+    /// still, and the guest is made to draw: a viewer that has just come is sent nothing unless
+    /// the one before it left the newest picture behind.
+    fn framed(&mut self) -> Option<std::result::Result<(), GrabError>> {
+        let waited = self.frames.as_mut()?.grab_within(STILL_SCREEN_WAIT).map(drop);
+        if matches!(waited, Err(GrabError::Transient)) && self.frames.as_ref()?.has_ring() {
+            // Each place is held for a frame's time: aside and back at once is no move at all to
+            // whoever draws the pointer (seen: no frame came of it most times).
+            for step in self.pointer.nudge(self.width, self.height) {
+                let _ = self.send_qmp(&[step], CoordSpace::Pixels);
+                thread::sleep(NUDGE_HOLD);
+            }
+        }
+        Some(self.frames.as_mut()?.grab().map(drop))
     }
 
     fn dump_ppm_path(&self) -> PathBuf {
@@ -265,41 +194,49 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
 
     fn screenshot(&mut self, req: ScreenshotAsk) -> std::result::Result<CapturedFrame, RpcError> {
         let start = Instant::now();
-        if self.frames.is_none() {
-            self.frames = FrameClient::connect(&self.context.run_folder(Some(self.slot)));
+        let run = self.context.run_folder(Some(self.slot));
+        if self.machine.kind == Kind::Linux {
+            // Its desktop is on the forwarded card. Until there is one, QEMU's console is the screen.
+            if self.shown.as_ref().is_none_or(|shown| !shown.alive()) {
+                self.shown = ForwardedScreen::connect(&run);
+            }
+            if let Some(Ok(raw)) = self.shown.as_mut().map(ForwardedScreen::grab) {
+                return self.captured(&raw, &req, start);
+            }
+            return self.qmp_screenshot(&req, start);
         }
-        if let Some(client) = &mut self.frames {
-            match client.grab() {
-                Ok(raw) => {
-                    self.width = raw.width;
-                    self.height = raw.height;
-                    let opts =
-                        EncodeOptions { format: &req.format, quality: req.quality, max_width: req.max_width };
-                    let image = encode_screenshot(
-                        FrameView {
-                            pixels: &raw.pixels,
-                            width: raw.width,
-                            height: raw.height,
-                            stride: raw.stride,
-                            format: raw.format,
-                        },
-                        opts,
-                    )
-                    .map_err(RpcError::transport)?;
-                    return Ok(CapturedFrame {
-                        image,
-                        frame_number: Some(raw.sequence),
-                        capture_us: Some(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)),
-                    });
+        // Another client of the frame socket, such as a person's viewer, takes this one's place when
+        // it connects, so a closed client is connected again, here and once more if it closes while
+        // the frame is waited for. Each then has the newest picture from the other.
+        for _ in 0..FRAME_TRIES {
+            if self.frames.as_ref().is_none_or(FrameClient::closed) {
+                self.frames = FrameClient::connect(&run);
+            }
+            match self.framed() {
+                Some(Ok(())) => {
+                    // The frame just waited for is in hand, so this takes no time.
+                    if let Some(Ok(raw)) = self.frames.as_mut().map(FrameClient::grab) {
+                        let (width, height) = (raw.width, raw.height);
+                        let captured = encode(raw, &req, start);
+                        (self.width, self.height) = (width, height);
+                        return captured;
+                    }
                 }
-                Err(GrabError::Closed) => {
+                Some(Err(GrabError::Closed)) => self.frames = None,
+                // The display driver's ring is there and no frame came of it. QEMU's console is
+                // not this guest's screen, so it is not given as if it were.
+                Some(Err(GrabError::Transient))
+                    if self.frames.as_ref().is_some_and(FrameClient::has_ring) =>
+                {
+                    return Err(RpcError::timeout(
+                        "the guest's screen sent no frame; another viewer may have taken the frames. Try again",
+                    ));
+                }
+                Some(Err(GrabError::Transient)) if self.machine.kind != Kind::Windows => {
                     self.frames = None;
+                    break;
                 }
-                Err(GrabError::Transient) if self.machine.kind != Kind::Windows => {
-                    // Drop dead frame client cleanly so QMP fallback handles plain/desktop fallback.
-                    self.frames = None;
-                }
-                Err(GrabError::Transient) => {}
+                _ => break,
             }
         }
         self.qmp_screenshot(&req, start)
@@ -331,33 +268,23 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
             }
             return Ok(steps.len());
         }
-        let steps =
-            to_qmp(&req.actions, req.coord_space, self.width, self.height).map_err(RpcError::invalid)?;
-        for step in &steps {
-            match step {
-                QmpStep::Events(events) => {
-                    let cmd = Qmp::new("input-send-event", json!({"events": events}));
-                    let ans = self
-                        .context
-                        .ask_monitor(Some(self.slot), &cmd)
-                        .ok_or_else(|| RpcError::transport("QMP input-send-event did not answer"))?;
-                    if let Some(err) = ans.get("error") {
-                        return Err(RpcError::transport(format!(
-                            "QMP input-send-event failed: {}",
-                            guesthouse_basics::json_text::compact(err)
-                        )));
-                    }
-                }
-                QmpStep::Sleep(ms) => thread::sleep(Duration::from_millis(*ms)),
-            }
-        }
-        Ok(steps.len())
+        let sent = self.send_qmp(&req.actions, req.coord_space)?;
+        self.pointer.note(&req.actions, req.coord_space, self.width, self.height);
+        Ok(sent)
     }
 
     fn resize(&mut self, req: ResizeAsk) -> std::result::Result<(u32, u32), RpcError> {
-        self.width = req.width.max(1);
-        self.height = req.height.max(1);
+        let size = (req.width.max(1), req.height.max(1));
+        (self.width, self.height) =
+            mcp_guest::size_screen(self.context, self.machine, self.slot, size, req.refresh)?;
         Ok((self.width, self.height))
+    }
+
+    fn clipboard(&mut self, req: ClipboardAsk) -> std::result::Result<(), RpcError> {
+        if req.action != "set" {
+            return Err(RpcError::unsupported("the clipboard can be set, not read"));
+        }
+        mcp_guest::set_clipboard(self.context, self.machine, self.slot, &req.text)
     }
 
     fn status(&mut self) -> std::result::Result<Value, RpcError> {
@@ -368,6 +295,27 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
             "forwarded_input": self.forwarded.as_ref().is_some_and(ForwardedInput::alive),
         }))
     }
+}
+
+fn encode(
+    raw: &RawFrame,
+    req: &ScreenshotAsk,
+    start: Instant,
+) -> std::result::Result<CapturedFrame, RpcError> {
+    let opts = EncodeOptions { format: &req.format, quality: req.quality, max_width: req.max_width };
+    let view = FrameView {
+        pixels: &raw.pixels,
+        width: raw.width,
+        height: raw.height,
+        stride: raw.stride,
+        format: raw.format,
+    };
+    let image = encode_screenshot(view, opts).map_err(RpcError::transport)?;
+    Ok(CapturedFrame {
+        image,
+        frame_number: Some(raw.sequence),
+        capture_us: Some(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)),
+    })
 }
 
 fn button_name(code: u32) -> &'static str {
@@ -440,57 +388,5 @@ mod tests {
         let (rgba, w, h) = parse_ppm_p6(&ppm).unwrap();
         assert_eq!((w, h), (2, 1));
         assert_eq!(rgba, [10, 20, 30, 255, 40, 50, 60, 255]);
-    }
-
-    #[test]
-    fn frame_client_caches_last_frame_when_idle_and_resets_on_new_ring() {
-        use crate::testing::Scratch;
-        use guesthouse_frame_socket::{Colour, Descriptor, FrameListener, Ring, sized_buffer};
-        use std::io::Write;
-        use std::os::fd::AsFd;
-
-        let scratch = Scratch::new();
-        let listener = FrameListener::bind(&scratch.path(SOCKET_NAME)).unwrap();
-        let mut client = FrameClient::connect(scratch.root()).unwrap();
-        let server = listener.accept().unwrap();
-
-        let Packet { message: Message::Hello(hello), .. } = server.receive().unwrap().unwrap() else {
-            panic!("expected hello");
-        };
-        assert!(hello.wants_memory);
-
-        let mut slot0 = File::from(sized_buffer("slot0", 16).unwrap());
-        slot0.write_all(&[1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]).unwrap();
-        let desc = Descriptor {
-            width: 2,
-            height: 2,
-            stride: 8,
-            offset: 0,
-            format: Format { fourcc: XR24, modifier: LINEAR },
-            colour: Colour::SRGB,
-        };
-        server.send(&Message::Ring(Ring { generation: 1, slots: 1, size: 16 }), &[slot0.as_fd()]).unwrap();
-        server
-            .send(&Message::Frame(Frame { generation: 1, slot: 0, sequence: 11, descriptor: desc }), &[])
-            .unwrap();
-
-        let first = client.grab().ok().unwrap();
-        assert_eq!((first.width, first.height, first.sequence), (2, 2, 11));
-        assert_eq!(&first.pixels[..4], &[1, 2, 3, 255]);
-
-        // Second grab with no new frame returns the cached frame instead of failing.
-        let cached = client.grab().ok().unwrap();
-        assert_eq!(cached.sequence, 11);
-
-        // A new Ring invalidates the stale cached frame until a new Frame arrives.
-        let mut slot1 = File::from(sized_buffer("slot1", 16).unwrap());
-        slot1.write_all(&[99; 16]).unwrap();
-        server.send(&Message::Ring(Ring { generation: 2, slots: 1, size: 16 }), &[slot1.as_fd()]).unwrap();
-        server
-            .send(&Message::Frame(Frame { generation: 2, slot: 0, sequence: 12, descriptor: desc }), &[])
-            .unwrap();
-        let updated = client.grab().ok().unwrap();
-        assert_eq!(updated.sequence, 12);
-        assert_eq!(&updated.pixels[..4], &[99, 99, 99, 99]);
     }
 }
