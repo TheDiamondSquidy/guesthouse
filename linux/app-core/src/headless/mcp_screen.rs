@@ -5,7 +5,7 @@
 //! setups before framebuffer handoff). Dispatches MCP input actions to `forwarded-input.sock`
 //! (evdev lines) or QMP `input-send-event`.
 
-use super::mcp_forwarded::ForwardedScreen;
+use super::mcp_forwarded::{ForwardedScreen, NoFrame};
 use super::mcp_frames::{FrameClient, GrabError, RawFrame};
 use super::mcp_guest;
 use super::mcp_pointer::Pointer;
@@ -136,6 +136,19 @@ impl<'a> LinuxScreenBackend<'a> {
         Some(self.frames.as_mut()?.grab().map(drop))
     }
 
+    /// The session's input port of a guest on the forwarded card, connected again if it closed.
+    fn find_forwarded(&mut self) {
+        if self.forwarded.as_ref().is_some_and(|f| !f.alive()) {
+            self.forwarded = None;
+        }
+        if self.forwarded.is_none() {
+            let sock = self.context.run_folder(Some(self.slot)).join(FORWARDED_INPUT_SOCKET);
+            if sock.exists() {
+                self.forwarded = ForwardedInput::connect(&sock).ok();
+            }
+        }
+    }
+
     fn dump_ppm_path(&self) -> PathBuf {
         self.context.run_folder(Some(self.slot)).join(MCP_PPM_FILE)
     }
@@ -200,10 +213,15 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
             if self.shown.as_ref().is_none_or(|shown| !shown.alive()) {
                 self.shown = ForwardedScreen::connect(&run);
             }
-            if let Some(Ok(raw)) = self.shown.as_mut().map(ForwardedScreen::grab) {
-                return self.captured(&raw, &req, start);
-            }
-            return self.qmp_screenshot(&req, start);
+            return match self.shown.as_mut().map(ForwardedScreen::grab) {
+                Some(Ok(raw)) => self.captured(&raw, &req, start),
+                // The desktop is there and this time gave no frame. QEMU's console is not it.
+                Some(Err(NoFrame::Changing)) => Err(RpcError::timeout(
+                    "the guest's screen changed faster than a frame could be held. Try again",
+                )),
+                Some(Err(NoFrame::Unreadable(why))) => Err(RpcError::unsupported(why)),
+                Some(Err(NoFrame::NoDesktop)) | None => self.qmp_screenshot(&req, start),
+            };
         }
         // Another client of the frame socket, such as a person's viewer, takes this one's place when
         // it connects, so a closed client is connected again, here and once more if it closes while
@@ -243,15 +261,7 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
     }
 
     fn input(&mut self, req: InputAsk) -> std::result::Result<usize, RpcError> {
-        if self.forwarded.as_ref().is_some_and(|f| !f.alive()) {
-            self.forwarded = None;
-        }
-        if self.forwarded.is_none() {
-            let sock = self.context.run_folder(Some(self.slot)).join(FORWARDED_INPUT_SOCKET);
-            if sock.exists() {
-                self.forwarded = ForwardedInput::connect(&sock).ok();
-            }
-        }
+        self.find_forwarded();
         if let Some(fwd) = &mut self.forwarded {
             let steps = to_evdev(&req.actions, req.coord_space, self.width, self.height)
                 .map_err(RpcError::invalid)?;
@@ -284,7 +294,8 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
         if req.action != "set" {
             return Err(RpcError::unsupported("the clipboard can be set, not read"));
         }
-        mcp_guest::set_clipboard(self.context, self.machine, self.slot, &req.text)
+        self.find_forwarded();
+        mcp_guest::set_clipboard(self.context, self.machine, self.slot, self.forwarded.as_mut(), &req.text)
     }
 
     fn status(&mut self) -> std::result::Result<Value, RpcError> {
