@@ -14,8 +14,8 @@ use guesthouse_app_core::lean::what_it_does;
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_ui::areas::devices::{
-    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesRow, DevicesStepper, DevicesSwitch, NoteVm,
-    QuestionVm, StepperVm, SwitchVm,
+    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesField, DevicesRow, DevicesStepper, DevicesSwitch,
+    EntryRowVm, EntryVm, NoteVm, QuestionVm, StepperVm, SwitchVm,
 };
 use std::path::Path;
 
@@ -26,6 +26,21 @@ const VRAM_NOTE: &str = "The most video memory one program in Windows can have. 
                          its GPU device, and others carry on. 0 is no cap.";
 const PIN_NOTE: &str =
     "Keeps the VM on the cores that sit beside the CPU's 3D V-Cache, which games run faster on.";
+const CHOSEN_NOTE: &str = "The VM only runs on the CPUs you choose, and they replace V-Cache pinning. Choose at least as \
+                           many as the machine has cores. A core's other thread is added to any you choose, so \
+                           the host never shares a core with the VM. `lscpu --extended` in a terminal shows \
+                           which CPUs share a core.";
+const EACH_VCPU_NOTE: &str = "Gives every virtual CPU a host CPU of its own, a core's two threads to neighbouring \
+                              vCPUs, instead of letting the host move them about. Needs CPUs chosen above, or \
+                              V-Cache pinning.";
+const EMULATOR_NOTE: &str = "Where QEMU's own threads (disk, network, sound) run when each vCPU is pinned. Pick CPUs \
+                             outside the ones above, such as spare E-cores, so they never compete with a vCPU.";
+const TUNING_NOTE: &str = "Gives Windows a steady, invariant timestamp counter and the host's real cache sizes. Can \
+                           make games smoother. Windows machines only.";
+const WHOLE_CARD_NOTE: &str = "Normally the host's desktop keeps part of the card's memory, and the cap can't go past \
+                               what is left. This lifts that, so the cap can be the card's full size, and no cap \
+                               means all of it. If the host needs video memory while the guest has it, the host's \
+                               programs can fail.";
 const START_NOTE: &str =
     "Starts this machine when Guesthouse starts at login. That is turned on in Preferences.";
 const WINDOWS_ACCOUNT: &str =
@@ -51,7 +66,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     let facts = state.facts.as_ref().filter(|facts| facts.machine == machine.id);
     let asked = state.question.as_ref().filter(|(on, _)| *on == machine.id).map(|(_, asked)| asked);
     area.explained = state.explained.clone();
-    area.processor = Some(processor(machine, status, facts));
+    area.processor = Some(processor(app, machine, status, facts));
     area.video_memory = video_memory(machine, status, facts);
     area.sound = sound(machine, status);
     area.startup = Some(startup(machine));
@@ -131,7 +146,12 @@ fn stepper(
 }
 
 /// Processor and Memory: cores, RAM, then V-Cache pinning.
-fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -> CardVm<DevicesRow> {
+fn processor(
+    app: &App,
+    machine: &Machine,
+    status: &Status,
+    facts: Option<&DevicesFacts>,
+) -> CardVm<DevicesRow> {
     let off = is_off(status);
     let mut cores = stepper(
         DevicesStepper::Cores,
@@ -140,7 +160,17 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         facts.map(|facts| (machine.cores, facts.least_cores, facts.most_cores)),
         off,
     );
-    cores.subtitle = facts.map(|facts| format!("This PC has {}", facts.host_cores)).unwrap_or_default();
+    cores.subtitle = facts
+        .map(|facts| match facts.smt_threads {
+            threads if threads > 1 => {
+                format!("This PC has {}, most with {threads} threads", facts.host_cores)
+            }
+            _ => format!("This PC has {}", facts.host_cores),
+        })
+        .unwrap_or_default();
+    if let Some(threads) = facts.map(|facts| facts.smt_threads).filter(|threads| *threads > 1) {
+        cores.info = format!("A multiple of {threads} gives the guest matching cores and threads.");
+    }
     let mut ram = stepper(
         DevicesStepper::Ram,
         "RAM",
@@ -169,11 +199,89 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         machine.vcache_pin,
         off && !vcache.is_empty(),
     );
+    let host_cpus = facts.map(|facts| facts.host_cpus.as_str()).unwrap_or_default();
+    let chosen_info = if host_cpus.is_empty() {
+        CHOSEN_NOTE.to_owned()
+    } else {
+        format!("The CPUs this PC lists are {host_cpus}. {CHOSEN_NOTE}")
+    };
+    let mut rows = vec![
+        DevicesRow::Stepper(cores),
+        DevicesRow::Stepper(ram),
+        pin,
+        entry(
+            app,
+            machine,
+            DevicesField::PinCpus,
+            "Choose CPUs",
+            "Like 0-7,16-23, empty for any",
+            &chosen_info,
+            &machine.pin_cpus,
+            off,
+        ),
+        switch(
+            DevicesSwitch::PinVcpus,
+            "Pin Each vCPU",
+            "One host CPU for each virtual CPU",
+            EACH_VCPU_NOTE,
+            machine.pin_vcpus,
+            off,
+        ),
+        entry(
+            app,
+            machine,
+            DevicesField::EmulatorCpus,
+            "Emulator CPUs",
+            "Like 16-19, empty for the CPUs above",
+            EMULATOR_NOTE,
+            &machine.emulator_cpus,
+            off,
+        ),
+    ];
+    if machine.kind == Kind::Windows {
+        rows.push(switch(
+            DevicesSwitch::CpuTuning,
+            "Match the Host CPU",
+            "A steady timestamp counter and the host's cache sizes",
+            TUNING_NOTE,
+            machine.cpu_tuning,
+            off,
+        ));
+    }
     CardVm {
         title: "Processor and Memory".to_owned(),
         note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
-        rows: vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram), pin],
+        rows,
     }
+}
+
+/// A row for a list of CPUs: what is typed and not applied, else what is saved, and why the last try
+/// was refused, if it was.
+#[allow(clippy::too_many_arguments)]
+fn entry(
+    app: &App,
+    machine: &Machine,
+    key: DevicesField,
+    title: &str,
+    subtitle: &str,
+    info: &str,
+    saved: &str,
+    can_edit: bool,
+) -> DevicesRow {
+    let state = &app.areas.devices;
+    let at = (machine.id.clone(), key);
+    DevicesRow::Entry(EntryRowVm {
+        key,
+        title: title.to_owned(),
+        subtitle: subtitle.to_owned(),
+        info: info.to_owned(),
+        entry: EntryVm {
+            value: state.typed.get(&at).cloned().unwrap_or_else(|| saved.to_owned()),
+            saved: saved.to_owned(),
+        },
+        error: state.refused.get(&at).cloned(),
+        can_edit,
+    })
 }
 
 /// Windows' video memory cap, beside the graphics card: only Windows' GPU-PV has one.
@@ -198,7 +306,17 @@ fn video_memory(
     Some(CardVm {
         title: "Video Memory".to_owned(),
         note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
-        rows: vec![DevicesRow::Stepper(vram)],
+        rows: vec![
+            DevicesRow::Stepper(vram),
+            switch(
+                DevicesSwitch::WholeCard,
+                "Whole Card",
+                "Lets the cap go up to the card's full size",
+                WHOLE_CARD_NOTE,
+                machine.vram_whole_card,
+                off,
+            ),
+        ],
     })
 }
 

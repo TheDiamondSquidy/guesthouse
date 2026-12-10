@@ -13,12 +13,15 @@ pub mod usb;
 use crate::app::{App, Message};
 use facts::DevicesFacts;
 use guesthouse_app_core::actions::{LEAN_TASK, RECIPE_TASK, SCAN_ALL_TASK};
+use guesthouse_app_core::host::{cpu_list, cpus_present, expand_to_siblings, parse_cpu_list};
 use guesthouse_app_core::library::{delete, remove_entry};
-use guesthouse_app_core::machine::Machine;
+use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::settings::max_vram_gib_for;
 use guesthouse_app_core::tasks::State;
 use guesthouse_ui::TabId;
 use guesthouse_ui::areas::devices::{DevicesAction, DevicesField, DevicesStepper, DevicesSwitch};
 use guesthouse_ui::areas::placement::{CardId, shows_any, tab_of};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// How many ticks the facts are kept before they are read again while a tab of the area shows.
@@ -40,6 +43,10 @@ pub struct DevicesState {
     pub removing: Option<String>,
     /// The ··· menu's Delete for this machine, asked in the Machine card once its facts are read.
     remove_asked: Option<String>,
+    /// What is typed in a field and not saved yet, by machine.
+    pub typed: HashMap<(String, DevicesField), String>,
+    /// Why what was applied in a field was refused, by machine, until the field is edited.
+    pub refused: HashMap<(String, DevicesField), String>,
     pub usb: usb::UsbState,
     pub apps: apps::AppsState,
 }
@@ -140,8 +147,17 @@ pub fn act(app: &mut App, action: DevicesAction) {
     let off = status.state == State::Off && !status.busy;
     match action {
         // What QEMU is started with changes only while the VM is off, as the GTK rows were greyed.
-        DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin) | DevicesAction::Step(..)
+        DevicesAction::Toggle(
+            DevicesSwitch::Sound
+            | DevicesSwitch::VcachePin
+            | DevicesSwitch::PinVcpus
+            | DevicesSwitch::CpuTuning
+            | DevicesSwitch::WholeCard,
+        )
+        | DevicesAction::Step(..)
+        | DevicesAction::Apply(_)
             if !off => {}
+        DevicesAction::Apply(field) => apply(app, &machine, field),
         DevicesAction::Toggle(switch) => toggle(app, &machine, switch),
         DevicesAction::Step(stepper, by) => step(app, &machine, stepper, by),
         DevicesAction::Explain(row) => {
@@ -193,6 +209,31 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
             let on = !machine.vcache_pin;
             save(app, id, "v-cache pinning", move |machine| machine.vcache_pin = on);
         }
+        DevicesSwitch::PinVcpus => {
+            let on = !machine.pin_vcpus;
+            save(app, id, "pin each vcpu", move |machine| machine.pin_vcpus = on);
+        }
+        // Windows only, as the GTK row was shown only for it.
+        DevicesSwitch::CpuTuning if machine.kind == Kind::Windows => {
+            let on = !machine.cpu_tuning;
+            save(app, id, "match the host cpu", move |machine| machine.cpu_tuning = on);
+        }
+        DevicesSwitch::CpuTuning => {}
+        DevicesSwitch::WholeCard if machine.kind == Kind::Windows => {
+            let on = !machine.vram_whole_card;
+            // The cap's top moves with it, and a cap past the new top comes down to it, so turning it off
+            // never leaves a setting the machine can't start with.
+            let mut probe = machine.clone();
+            probe.vram_whole_card = on;
+            let most = max_vram_gib_for(&app.context, &probe);
+            save(app, id, "whole card", move |machine| {
+                machine.vram_whole_card = on;
+                machine.vram_gib = machine.vram_gib.min(most);
+            });
+            // The stepper's top is read again at once, not in a few seconds.
+            app.areas.devices.ticks = READ_AGAIN_TICKS;
+        }
+        DevicesSwitch::WholeCard => {}
         DevicesSwitch::NoJail => {
             let on = !machine.start_without_jail;
             save(app, id, "start without a jail", move |machine| machine.start_without_jail = on);
@@ -232,6 +273,45 @@ fn step(app: &mut App, machine: &Machine, stepper: DevicesStepper, by: i32) {
     }
 }
 
+/// What is typed in `field` for `id`, taken: it is saved now, or refused and shown again as saved.
+fn take_typed(app: &mut App, id: &str, field: DevicesField) -> Option<String> {
+    app.areas.devices.typed.remove(&(id.to_owned(), field))
+}
+
+/// Saves what is typed in a CPU list, as the GTK rows did when their Apply was pressed: a list that
+/// can't be read, or names a CPU this PC doesn't have, is refused and said under the row.
+fn apply(app: &mut App, machine: &Machine, field: DevicesField) {
+    let id = &machine.id;
+    let Some(text) = take_typed(app, id, field) else { return };
+    let present = cpus_present(&app.context.cpus);
+    let chosen = parse_cpu_list(&text).and_then(|cpus| {
+        let missing: Vec<u32> = cpus.iter().copied().filter(|cpu| !present.contains(cpu)).collect();
+        if missing.is_empty() { Ok(cpus) } else { Err(format!("This PC has no CPU {}.", cpu_list(&missing))) }
+    });
+    let cpus = match chosen {
+        Ok(cpus) => cpus,
+        Err(why) => {
+            app.areas.devices.refused.insert((id.clone(), field), why);
+            // What was typed stays to be corrected.
+            app.areas.devices.typed.insert((id.clone(), field), text);
+            return;
+        }
+    };
+    app.areas.devices.refused.remove(&(id.clone(), field));
+    match field {
+        // Saved the way taskset takes it, so `4,0-2` reads back as `0-2,4`, with each core's other
+        // thread added, as the VM is started on them.
+        DevicesField::PinCpus => {
+            let text = cpu_list(&expand_to_siblings(&app.context.cpus, &cpus));
+            save(app, id, "choose cpus", move |machine| machine.pin_cpus = text);
+        }
+        DevicesField::EmulatorCpus => {
+            let text = cpu_list(&cpus);
+            save(app, id, "emulator cpus", move |machine| machine.emulator_cpus = text);
+        }
+    }
+}
+
 fn answered(app: &mut App, yes: bool) {
     let Some((id, asked)) = app.areas.devices.question.take() else { return };
     if !yes {
@@ -252,8 +332,12 @@ fn answered(app: &mut App, yes: bool) {
     }
 }
 
-pub fn typed(_app: &mut App, field: DevicesField, _value: String) {
-    match field {}
+/// A key in a field: kept until it is applied, and what was said against the last try goes.
+pub fn typed(app: &mut App, field: DevicesField, value: String) {
+    if let Some(id) = app.current().map(|entry| entry.machine.id.clone()) {
+        app.areas.devices.refused.remove(&(id.clone(), field));
+        app.areas.devices.typed.insert((id, field), value);
+    }
 }
 
 pub fn chosen(_app: &mut App, what: PathFor, _paths: Vec<PathBuf>) {

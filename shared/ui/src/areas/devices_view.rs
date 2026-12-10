@@ -1,6 +1,8 @@
 //! The Devices, apps and advanced area, drawn: its cards, on the tabs `placement.rs` gives them.
 
-use super::devices::{AppsVm, CardVm, DevicesAction, DevicesArea, DevicesRow, ProgramVm, StepperVm};
+use super::devices::{
+    AppsVm, CardVm, DevicesAction, DevicesArea, DevicesRow, EntryRowVm, ProgramVm, StepperVm,
+};
 use super::display_view::rows::{
     Explain, RowText, buttons, card_line, first_row, note_row, question, row, switch_row, titled_card,
 };
@@ -8,6 +10,7 @@ use super::placement::CardId;
 use super::{Cards, PageCx, SharedEmit};
 use crate::components::{BtnKind, card, clickable_btn, stepper, toggle_switch};
 use crate::model::{TabId, UiAction};
+use crate::text_input::TextFieldId;
 use crate::theme::Palette;
 use gpui::{
     AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit,
@@ -131,6 +134,7 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
         DevicesRow::Switch(vm) => switch_row(cx, vm, explain, |key| act(DevicesAction::Toggle(key))),
         DevicesRow::Note(vm) => note_row(cx, vm, explain, act),
         DevicesRow::Stepper(vm) => stepper_row(vm, cx, explain),
+        DevicesRow::Entry(vm) => entry_row(vm, cx, explain),
         DevicesRow::Question(vm) => {
             question(cx, vm, act(DevicesAction::Answer(true)), act(DevicesAction::Answer(false)))
         }
@@ -150,6 +154,30 @@ fn stepper_row(vm: &StepperVm, cx: &PageCx, explain: &Explain) -> Div {
     );
     let text = RowText { id: &id, title: &vm.title, subtitle: &vm.subtitle, info: &vm.info };
     row(cx, text, explain, Some(control.into_any_element()), None)
+}
+
+/// The width of a text field in a row.
+const FIELD_WIDTH: f32 = 220.0;
+
+/// A row with a text field, and an Apply button while what is typed isn't what is saved. Why a list was
+/// refused is said under the row, in red, until the field is edited.
+fn entry_row(vm: &EntryRowVm, cx: &PageCx, explain: &Explain) -> Div {
+    let id = format!("{:?}", vm.key);
+    let input = cx.text_field(format!("devices-{id}"), TextFieldId::Devices(vm.key), &vm.entry.value, "");
+    let mut control = div().flex().items_center().gap(px(6.0)).child(div().w(px(FIELD_WIDTH)).child(input));
+    if vm.entry.changed() {
+        control = control.child(clickable_btn(
+            format!("devices-{id}-apply"),
+            "Apply",
+            BtnKind::Primary,
+            vm.can_edit,
+            cx.p,
+            cx.on(act(DevicesAction::Apply(vm.key))),
+        ));
+    }
+    let text = RowText { id: &id, title: &vm.title, subtitle: &vm.subtitle, info: &vm.info };
+    let below = vm.error.as_ref().map(|why| card_line(cx, why, true).into_any_element());
+    row(cx, text, explain, Some(control.into_any_element()), below)
 }
 
 /// The Apps tab: the switch, then the programs, then the footnote, as the GTK page has them.

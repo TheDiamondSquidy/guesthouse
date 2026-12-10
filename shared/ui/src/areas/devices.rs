@@ -10,6 +10,7 @@
 //! other guests' (`display.rs`). The rows are the Display area's (`SwitchVm`, `NoteVm`, `CardVm`).
 
 pub use super::display::{ButtonVm, CardVm, NoteVm, SwitchVm};
+pub use super::network::EntryVm;
 use crate::UiImage;
 use crate::model::{AppModel, UiAction};
 use std::sync::Arc;
@@ -45,6 +46,8 @@ pub struct DevicesArea {
 pub enum DevicesRow {
     Switch(SwitchVm<DevicesSwitch>),
     Stepper(StepperVm),
+    /// A text field with an Apply button while what is typed isn't what is saved.
+    Entry(EntryRowVm),
     Note(NoteVm<DevicesAction>),
     /// A question asked in the card it is about, answered with `DevicesAction::Answer`.
     Question(QuestionVm),
@@ -60,6 +63,19 @@ pub struct StepperVm {
     pub value: String,
     pub can_less: bool,
     pub can_more: bool,
+}
+
+/// A row with a text field: a list of CPUs, as taskset takes them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryRowVm {
+    pub key: DevicesField,
+    pub title: String,
+    pub subtitle: String,
+    pub info: String,
+    pub entry: EntryVm,
+    /// Why what was applied was refused, shown under the row until the field is edited.
+    pub error: Option<String>,
+    pub can_edit: bool,
 }
 
 /// A question, or something to do first, said where the person is looking.
@@ -120,6 +136,12 @@ pub enum DevicesSwitch {
     Sound,
     StartWithPc,
     VcachePin,
+    /// Pin Each vCPU to a host CPU of its own.
+    PinVcpus,
+    /// Match the Host CPU: a steady timestamp counter and the host's cache sizes (Windows).
+    CpuTuning,
+    /// Whole Card: lets the video memory cap go up to the card's full size (Windows).
+    WholeCard,
     /// Start Without a Jail.
     NoJail,
     /// Show Apps as Their Own Windows.
@@ -144,6 +166,8 @@ pub enum DevicesStepper {
 pub enum DevicesAction {
     Toggle(DevicesSwitch),
     Step(DevicesStepper, i32),
+    /// Save what is typed in a field.
+    Apply(DevicesField),
     /// Opens or closes the longer explanation of the row with this id.
     Explain(String),
     /// Puts this text on the clipboard: the view sends it as `UiAction::CopyText`, which the window
@@ -179,19 +203,37 @@ pub enum DevicesAction {
 
 /// The area's text fields, as `TextFieldId::Devices`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DevicesField {}
+pub enum DevicesField {
+    /// Choose CPUs, like `0-7,16-23`: where the VM is kept.
+    PinCpus,
+    /// Emulator CPUs, like `16-19`: where QEMU's own threads run when each vCPU is pinned.
+    EmulatorCpus,
+}
+
+fn entry(area: &mut DevicesArea, field: DevicesField) -> Option<&mut EntryVm> {
+    area.processor.as_mut()?.rows.iter_mut().find_map(|row| match row {
+        DevicesRow::Entry(vm) if vm.key == field => Some(&mut vm.entry),
+        _ => None,
+    })
+}
 
 /// The value a field shows.
-pub(crate) fn read_field(_model: &AppModel, field: DevicesField) -> String {
-    match field {}
+pub(crate) fn read_field(model: &AppModel, field: DevicesField) -> String {
+    let Some(machine) = model.current_machine() else { return String::new() };
+    let mut area = machine.areas.devices.clone();
+    entry(&mut area, field).map(|entry| entry.value.clone()).unwrap_or_default()
 }
 
 /// Keeps what was typed in a field until the host's next model says it too.
-pub(crate) fn write_field(_model: &mut AppModel, field: DevicesField, _value: String) {
-    match field {}
+pub(crate) fn write_field(model: &mut AppModel, field: DevicesField, value: String) {
+    if let Some(shown) =
+        model.current_machine_mut().and_then(|machine| entry(&mut machine.areas.devices, field))
+    {
+        shown.value = value;
+    }
 }
 
 /// What Enter in a field asks for, if anything.
 pub(crate) fn submit(field: DevicesField) -> Option<UiAction> {
-    match field {}
+    Some(UiAction::Devices(DevicesAction::Apply(field)))
 }

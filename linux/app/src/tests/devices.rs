@@ -4,13 +4,16 @@
 use super::{act, app_with, machines, run_jobs};
 use crate::actions::devices::facts::{DevicesFacts, RecipeFacts};
 use crate::app::{App, Message};
-use guesthouse_app_core::machine::load;
+use guesthouse_app_core::machine::{Machine, load};
+use guesthouse_app_core::settings::{CARD_MEMORY_FIELD, write_setup};
 use guesthouse_app_core::tasks::State;
-use guesthouse_app_core::testing::Scratch;
+use guesthouse_app_core::testing::{Scratch, scratch_context};
 use guesthouse_ui::areas::devices::{
-    CardVm, DevicesAction, DevicesArea, DevicesRow, DevicesStepper, DevicesSwitch, NoteVm, StepperVm,
+    CardVm, DevicesAction, DevicesArea, DevicesField, DevicesRow, DevicesStepper, DevicesSwitch, EntryRowVm,
+    NoteVm, StepperVm,
 };
-use guesthouse_ui::{TabId, UiAction};
+use guesthouse_ui::{TabId, TextFieldId, UiAction};
+use std::sync::Arc;
 
 fn area(app: &App, n: usize) -> DevicesArea {
     crate::view_model::build(app).machines[n].areas.devices.clone()
@@ -303,4 +306,132 @@ fn a_program_s_icon_from_the_launcher_shows_and_one_with_none_has_the_letter() {
     };
     assert_eq!(icon("Steam"), Some(true), "{:?}", apps.programs);
     assert_eq!(icon("Notepad"), Some(false));
+}
+
+fn entry_of(card: &CardVm<DevicesRow>, key: DevicesField) -> EntryRowVm {
+    card.rows
+        .iter()
+        .find_map(|row| match row {
+            DevicesRow::Entry(vm) if vm.key == key => Some(vm.clone()),
+            _ => None,
+        })
+        .expect("the entry")
+}
+
+/// An app whose PC has 8 CPUs, CPU n and n + 4 being the two threads of one core.
+fn app_on_eight_cpus(scratch: &Scratch, machines: Vec<Machine>) -> App {
+    let mut context = scratch_context(scratch);
+    context.cpus = scratch.path("cpus");
+    for cpu in 0..8 {
+        scratch.write(&format!("cpus/cpu{cpu}/topology/core_id"), format!("{}\n", cpu % 4));
+        scratch.write(&format!("cpus/cpu{cpu}/topology/physical_package_id"), "0\n");
+        scratch.write(
+            &format!("cpus/cpu{cpu}/topology/thread_siblings_list"),
+            format!("{},{}\n", cpu % 4, cpu % 4 + 4),
+        );
+    }
+    let context = Arc::new(context);
+    for machine in &machines {
+        std::fs::create_dir_all(machine.folder(&context)).unwrap();
+        machine.save(&context).unwrap();
+    }
+    App::for_tests(context, machines)
+}
+
+fn type_into(app: &mut App, field: DevicesField, value: &str) {
+    act(app, UiAction::TextChanged { field: TextFieldId::Devices(field), value: value.to_owned() });
+}
+
+#[test]
+fn chosen_cpus_are_saved_with_each_cores_other_thread_and_only_while_the_machine_is_off() {
+    let scratch = Scratch::new();
+    let mut app = app_on_eight_cpus(&scratch, machines(&scratch));
+    let row = entry_of(&area(&app, 0).processor.unwrap(), DevicesField::PinCpus);
+    assert!(row.entry.value.is_empty() && !row.entry.changed() && row.can_edit);
+    type_into(&mut app, DevicesField::PinCpus, "2,0");
+    let row = entry_of(&area(&app, 0).processor.unwrap(), DevicesField::PinCpus);
+    assert_eq!(row.entry.value, "2,0");
+    assert!(row.entry.changed(), "typed, not saved: Apply shows");
+    act(&mut app, devices(DevicesAction::Apply(DevicesField::PinCpus)));
+    run_jobs(&mut app);
+    assert_eq!(load(&app.context, "w11").unwrap().pin_cpus, "0,2,4,6", "taskset's way, with the siblings");
+    let row = entry_of(&area(&app, 0).processor.unwrap(), DevicesField::PinCpus);
+    assert_eq!(row.entry.value, "0,2,4,6");
+    assert!(!row.entry.changed());
+    // Cleared, it lets the VM run anywhere.
+    type_into(&mut app, DevicesField::PinCpus, "");
+    act(&mut app, devices(DevicesAction::Apply(DevicesField::PinCpus)));
+    run_jobs(&mut app);
+    assert_eq!(load(&app.context, "w11").unwrap().pin_cpus, "");
+    // A running machine's CPUs are not changed.
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    type_into(&mut app, DevicesField::PinCpus, "1");
+    act(&mut app, devices(DevicesAction::Apply(DevicesField::PinCpus)));
+    assert!(app.jobs.whats().is_empty());
+}
+
+#[test]
+fn a_cpu_list_that_cannot_be_read_or_names_a_cpu_this_pc_lacks_is_refused_under_its_row() {
+    let scratch = Scratch::new();
+    let mut app = app_on_eight_cpus(&scratch, machines(&scratch));
+    type_into(&mut app, DevicesField::EmulatorCpus, "3,9");
+    act(&mut app, devices(DevicesAction::Apply(DevicesField::EmulatorCpus)));
+    assert!(app.jobs.whats().is_empty(), "nothing is saved");
+    let row = entry_of(&area(&app, 0).processor.unwrap(), DevicesField::EmulatorCpus);
+    assert_eq!(row.error.as_deref(), Some("This PC has no CPU 9."));
+    assert_eq!(row.entry.value, "3,9", "what was typed stays to be corrected");
+    type_into(&mut app, DevicesField::EmulatorCpus, "3,x");
+    let row = entry_of(&area(&app, 0).processor.unwrap(), DevicesField::EmulatorCpus);
+    assert_eq!(row.error, None, "typing takes the complaint away");
+    act(&mut app, devices(DevicesAction::Apply(DevicesField::EmulatorCpus)));
+    let row = entry_of(&area(&app, 0).processor.unwrap(), DevicesField::EmulatorCpus);
+    assert!(row.error.unwrap().contains("\"x\""), "the unreadable part is named");
+    type_into(&mut app, DevicesField::EmulatorCpus, "6-7");
+    act(&mut app, devices(DevicesAction::Apply(DevicesField::EmulatorCpus)));
+    run_jobs(&mut app);
+    assert_eq!(load(&app.context, "w11").unwrap().emulator_cpus, "6-7", "no siblings added here");
+}
+
+#[test]
+fn each_vcpu_and_the_host_cpu_match_switch_for_a_machine_that_is_off_and_the_latter_is_windows_only() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let processor = area(&app, 0).processor.unwrap();
+    assert_eq!(switch(&processor, DevicesSwitch::PinVcpus), Some((false, true)));
+    assert_eq!(switch(&processor, DevicesSwitch::CpuTuning), Some((false, true)));
+    assert!(switch(&area(&app, 1).processor.unwrap(), DevicesSwitch::CpuTuning).is_none());
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::PinVcpus)));
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::CpuTuning)));
+    run_jobs(&mut app);
+    let machine = load(&app.context, "w11").unwrap();
+    assert!(machine.pin_vcpus && machine.cpu_tuning);
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::PinVcpus)));
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::CpuTuning)));
+    assert!(app.jobs.whats().is_empty());
+    assert_eq!(switch(&area(&app, 0).processor.unwrap(), DevicesSwitch::PinVcpus), Some((true, false)));
+}
+
+#[test]
+fn the_whole_card_lifts_the_cap_s_top_and_turning_it_off_brings_a_cap_above_the_host_s_share_down() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let card = serde_json::json!({ CARD_MEMORY_FIELD: 8 * 1024 });
+    write_setup(&app.context, card.as_object().unwrap().clone()).unwrap();
+    let video = area(&app, 0).video_memory.unwrap();
+    assert_eq!(switch(&video, DevicesSwitch::WholeCard), Some((false, true)));
+    assert!(area(&app, 1).video_memory.is_none(), "only Windows has a cap");
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::WholeCard)));
+    run_jobs(&mut app);
+    assert!(load(&app.context, "w11").unwrap().vram_whole_card);
+    // With it on the cap may be all 8 GiB.
+    let mut machine = load(&app.context, "w11").unwrap();
+    machine.vram_gib = 8;
+    machine.save(&app.context).unwrap();
+    app.entry_mut("w11").unwrap().machine = machine;
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::WholeCard)));
+    run_jobs(&mut app);
+    let machine = load(&app.context, "w11").unwrap();
+    assert!(!machine.vram_whole_card);
+    assert_eq!(machine.vram_gib, 6, "a cap past the 6 GiB the host leaves comes down to it");
 }
