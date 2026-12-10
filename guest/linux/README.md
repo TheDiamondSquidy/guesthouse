@@ -23,7 +23,7 @@ The device is told the card setup chose: `card=` is its PCI address and `card-mi
 
 ## Trying it
 
-You need an NVIDIA card with the open kernel modules loaded, and the driver version in `TESTED_VERSIONS` in `linux/app-core/src/linux/driver_versions.rs`. The host's side doesn't ask a package manager: it finds the driver through the loader. I've run it on Fedora with 615.78.08 and on CachyOS, which has Arch's layout, with 620.70.06. Debian and Ubuntu layouts are tested with fixtures and not on real machines. You also need `bwrap`, `genisoimage`, `qemu-img` and `swtpm`. It has only been tried on an AMD CPU.
+You need an NVIDIA card with the open kernel modules loaded, and a driver from branch 615 or 620. Every 620 driver is tested, and every 615 one from 615.78.08 on. An older 615 one runs with a warning. The host's side doesn't ask a package manager: it finds the driver through the loader. I've run it on Fedora with 615.78.08 and on CachyOS, which has Arch's layout, with 620.70.06. Debian and Ubuntu layouts are tested with fixtures and not on real machines. You also need `bwrap`, `genisoimage`, `qemu-img` and `swtpm`. It has only been tried on an AMD CPU.
 
 1. Build QEMU as `qemu/README.md` says, and copy `hw/misc/nvfwd/nvfwd-sensord` next to `qemu-system-x86_64`.
 2. `cargo build --release`, and `cargo build --release -p guesthouse-app` for the viewer.
@@ -92,7 +92,7 @@ Nothing changes until a compositor turns adaptive sync on. KDE Plasma does so fo
 
 ## An AMD card
 
-This is experimental. It has only run on one integrated Radeon so far, so a discrete or older card may not work yet; if it doesn't, the guest falls back to Venus or boots without the GPU, and never the NVIDIA path. Reports from real cards are welcome.
+It has run on two integrated Radeons so far, mine and a tester's 780M, so a discrete or older card may not work yet; if it doesn't, the guest falls back to Venus or boots without the GPU, and never the NVIDIA path. Reports from real cards are welcome.
 
 A PC with an AMD card, built in or not, can give its 3D to a Linux guest a different way: virtio-gpu's native context. QEMU's virtio GPU passes the guest's amdgpu commands to the host's card through virglrenderer, and the guest runs Mesa's own radeonsi and RADV on it. Nothing of the host's driver goes into the guest. The settings' Card row picks the card on a PC with more than one, and a machine gets either the NVIDIA card or an AMD one, never both. A PC with no NVIDIA card gives new Linux machines its first AMD card.
 
