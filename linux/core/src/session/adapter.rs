@@ -22,6 +22,7 @@ use guesthouse_messages::wire::{align_up, pad_to, put_u32, put_u64, set_u32, u32
 
 /// What the guest's budget leaves free on the card, for the host and the daemon's own memory.
 const CARD_MARGIN: u64 = 512 << 20;
+
 use guesthouse_messages::{MessageHeader, Status};
 use std::collections::HashMap;
 
@@ -115,15 +116,6 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         Ok(())
     }
 
-    /// The guest's graphics kernel keeps these numbers itself on real hardware, and nothing here
-    /// keeps them, so saying no is the honest answer. A tool that polls would fill the log.
-    pub(super) fn refuse_statistics(&mut self, out: &mut Vec<u8>) {
-        if !std::mem::replace(&mut self.statistics_refused, true) {
-            log::warn!("the guest asked for statistics, which aren't kept here, and was refused");
-        }
-        put_u32(out, Status::NOT_SUPPORTED.0);
-    }
-
     pub(super) fn query_driver_caps(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let query = CapsQuery::parse(message)?;
         driver_caps(query, self.backend.facts().node_count, out)?;
@@ -154,7 +146,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// the guest already has on the card counts as its own, and a margin is left for the host's
     /// desktop and the daemon's own memory, which the guest doesn't see. A game that keeps to its
     /// budget then doesn't fill the card.
-    fn video_budget_now(&self) -> u64 {
+    pub(super) fn video_budget_now(&self) -> u64 {
         let fixed = self.group_budget(VIDEO_MEMORY_GROUP);
         let Some(free) = self.backend.card_memory_free() else { return fixed };
         let room = self.video_in_use().saturating_add(free).saturating_sub(CARD_MARGIN);
@@ -184,7 +176,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         Ok(())
     }
 
-    fn group_budget(&self, group: u32) -> u64 {
+    pub(super) fn group_budget(&self, group: u32) -> u64 {
         let limits = self.config.limits;
         if group == VIDEO_MEMORY_GROUP { limits.video_budget } else { limits.system_budget }
     }
