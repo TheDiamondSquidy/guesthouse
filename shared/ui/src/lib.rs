@@ -5,11 +5,7 @@ mod activation;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod areas;
 #[cfg(target_os = "linux")]
-mod blur;
-#[cfg(target_os = "linux")]
 mod client_frame;
-#[cfg(target_os = "linux")]
-mod clipboard;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod components;
 #[cfg(target_os = "linux")]
@@ -101,7 +97,7 @@ pub use theme::{Palette, resolve_flavor};
 pub use view::GuesthouseView;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-use gpui::{AppContext, Application, Focusable, Size, TitlebarOptions, WindowBounds, WindowOptions, px};
+use gpui::{AppContext, Focusable, Size, TitlebarOptions, WindowBounds, WindowOptions, px};
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -186,7 +182,7 @@ pub fn run_window(launch: WindowLaunch) {
     #[cfg(target_os = "linux")]
     let WindowLaunch { initial, updates, on_action, initial_window, on_window_bounds } = launch;
 
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         #[cfg(target_os = "macos")]
         register_macos_menus(cx);
         #[cfg(target_os = "linux")]
@@ -216,108 +212,154 @@ pub fn run_window(launch: WindowLaunch) {
         let initial_backdrop = initial.backdrop;
         let initial_clone = initial.clone();
 
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(opening_bounds),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Guesthouse".into()),
-                        appears_transparent: true,
-                        #[cfg(target_os = "macos")]
-                        traffic_light_position: Some(gpui::point(px(12.0), px(15.0))),
-                        #[cfg(not(target_os = "macos"))]
-                        traffic_light_position: None,
-                    }),
-                    window_background: backdrop,
-                    display_id,
-                    window_min_size: Some(Size::new(px(900.0), px(580.0))),
-                    // The compositor draws no frame: the app draws its own (client_frame.rs).
-                    #[cfg(target_os = "linux")]
-                    window_decorations: Some(gpui::WindowDecorations::Client),
-                    // The GTK app's id, which the desktop file and the icon are named by.
-                    #[cfg(target_os = "linux")]
-                    app_id: Some("io.github.xnixy.Guesthouse".into()),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    window.set_window_title("Guesthouse");
-                    window_placement::place_window_centered_on_cursor_monitor(window, target_w, target_h);
-                    #[cfg(windows)]
-                    if let Some(cb) = on_hwnd.take()
-                        && let Some(hwnd) = extract_win32_hwnd(window)
-                    {
-                        cb(hwnd);
-                    }
-                    let view = cx.new(|cx| {
-                        let mut view = GuesthouseView::new(initial_clone, on_action.clone(), cx);
-                        view.blur = blur;
-                        view.model = view.tidy_model(view.model.clone());
-                        #[cfg(target_os = "macos")]
-                        {
-                            view.on_backdrop = on_backdrop.clone();
-                        }
-                        view
-                    });
+        // The window's build step owns what it uses; the menu's actions below keep their own.
+        #[cfg(target_os = "macos")]
+        let (menu_action, menu_should_close) = (on_action.clone(), on_should_close.clone());
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(opening_bounds),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Guesthouse".into()),
+                    appears_transparent: true,
                     #[cfg(target_os = "macos")]
-                    if let Some(cb) = &on_backdrop {
-                        cb(initial_backdrop);
-                    }
-                    #[cfg(target_os = "linux")]
-                    follow_button_layout(&view, cx);
-                    let focus = view.read(cx).focus_handle(cx);
-                    window.focus(&focus);
-                    // The desktop's light or dark comes from the settings portal after the first
-                    // frame, and again whenever it changes: the System theme has to draw again then.
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    view.update(cx, |_, cx| {
-                        cx.observe_window_appearance(window, |_, window, _| window.refresh()).detach();
-                    });
-                    #[cfg(target_os = "linux")]
-                    if let Some(report) = on_window_bounds.clone() {
-                        let remembered = std::rc::Rc::new(std::cell::Cell::new((
-                            target_w.round() as u32,
-                            target_h.round() as u32,
-                        )));
-                        let last_sent = std::rc::Rc::new(std::cell::Cell::new(initial_window));
-                        let record = move |window: &gpui::Window| {
-                            let saved = snapshot_window_bounds(window, &remembered);
-                            if last_sent.get() != Some(saved) {
-                                last_sent.set(Some(saved));
-                                report(saved);
-                            }
-                        };
-                        let on_resize = record.clone();
-                        view.update(cx, |_, cx| {
-                            cx.observe_window_bounds(window, move |_, window, _| on_resize(window)).detach();
-                        });
-                        window.on_window_should_close(cx, move |window, _| {
-                            record(window);
-                            true
-                        });
-                    }
+                    traffic_light_position: Some(gpui::point(px(12.0), px(15.0))),
+                    #[cfg(not(target_os = "macos"))]
+                    traffic_light_position: None,
+                }),
+                window_background: backdrop,
+                display_id,
+                window_min_size: Some(Size::new(px(900.0), px(580.0))),
+                // The compositor draws no frame: the app draws its own (client_frame.rs).
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(gpui::WindowDecorations::Client),
+                // The GTK app's id, which the desktop file and the icon are named by.
+                #[cfg(target_os = "linux")]
+                app_id: Some("io.github.xnixy.Guesthouse".into()),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title("Guesthouse");
+                window_placement::place_window_centered_on_cursor_monitor(window, target_w, target_h);
+                #[cfg(windows)]
+                if let Some(cb) = on_hwnd.take()
+                    && let Some(hwnd) = extract_win32_hwnd(window)
+                {
+                    cb(hwnd);
+                }
+                let view = cx.new(|cx| {
+                    let mut view = GuesthouseView::new(initial_clone, on_action.clone(), cx);
+                    view.blur = blur;
+                    view.model = view.tidy_model(view.model.clone());
                     #[cfg(target_os = "macos")]
                     {
-                        let guard = on_should_close.clone();
-                        let on_quit = on_action.clone();
-                        window.on_window_should_close(cx, move |_, _| {
-                            if let Some(guard) = &guard
-                                && !guard()
-                            {
-                                return false;
-                            }
-                            on_quit(UiAction::CloseWindow);
-                            true
-                        });
+                        view.on_backdrop = on_backdrop.clone();
                     }
                     view
-                },
-            )
-            .expect("open Guesthouse GPUI window");
+                });
+                #[cfg(target_os = "macos")]
+                if let Some(cb) = &on_backdrop {
+                    cb(initial_backdrop);
+                }
+                #[cfg(target_os = "linux")]
+                follow_button_layout(&view, cx);
+                let focus = view.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                // The desktop's light or dark comes from the settings portal after the first
+                // frame, and again whenever it changes: the System theme has to draw again then.
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                view.update(cx, |_, cx| {
+                    cx.observe_window_appearance(window, |_, window, _| window.refresh()).detach();
+                });
+                #[cfg(target_os = "linux")]
+                if let Some(report) = on_window_bounds.clone() {
+                    let remembered = std::rc::Rc::new(std::cell::Cell::new((
+                        target_w.round() as u32,
+                        target_h.round() as u32,
+                    )));
+                    let last_sent = std::rc::Rc::new(std::cell::Cell::new(initial_window));
+                    let record = move |window: &gpui::Window| {
+                        let saved = snapshot_window_bounds(window, &remembered);
+                        if last_sent.get() != Some(saved) {
+                            last_sent.set(Some(saved));
+                            report(saved);
+                        }
+                    };
+                    let on_resize = record.clone();
+                    view.update(cx, |_, cx| {
+                        cx.observe_window_bounds(window, move |_, window, _| on_resize(window)).detach();
+                    });
+                    window.on_window_should_close(cx, move |window, _| {
+                        record(window);
+                        true
+                    });
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let guard = on_should_close.clone();
+                    let on_quit = on_action.clone();
+                    window.on_window_should_close(cx, move |_, _| {
+                        if let Some(guard) = &guard
+                            && !guard()
+                        {
+                            return false;
+                        }
+                        on_quit(UiAction::CloseWindow);
+                        true
+                    });
+                }
+                // The host's newest model, looked for every 16 ms.
+                let entity = view.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        loop {
+                            let mut latest = None;
+                            let mut disconnected = false;
+                            loop {
+                                match updates.try_recv() {
+                                    Ok(model) => latest = Some(model),
+                                    Err(mpsc::TryRecvError::Empty) => break,
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if let Some(next_model) = latest {
+                                let _ = cx.update(|window, app| {
+                                    entity.update(app, |view, view_cx| {
+                                        if view.apply_model(next_model, window, view_cx) {
+                                            view_cx.notify();
+                                        }
+                                    });
+                                });
+                            }
+
+                            if disconnected {
+                                break;
+                            }
+                            cx.background_executor().timer(Duration::from_millis(16)).await;
+                        }
+                    })
+                    .detach();
+                view
+            },
+        );
+        // GPUI opens the window in a task of its own, and picks its GPU then. Where none can draw
+        // the window it answers with an error, and the app ends saying why, as `check_window` did
+        // when it asked for a device itself.
+        cx.spawn(async move |_| {
+            if let Err(err) = opening.await {
+                eprintln!("The window can't open: {}", NoWindow::NoVulkan(format!("{err:#}")));
+                std::process::exit(1);
+            }
+        })
+        .detach();
 
         #[cfg(target_os = "macos")]
         {
-            let guard = on_should_close.clone();
-            let on_quit = on_action.clone();
+            let guard = menu_should_close;
+            let on_quit = menu_action.clone();
             cx.on_action(move |_: &macos_menu::QuitApp, cx| {
                 if let Some(guard) = &guard
                     && !guard()
@@ -327,23 +369,23 @@ pub fn run_window(launch: WindowLaunch) {
                 on_quit(UiAction::Dialogs(areas::dialogs::DialogsAction::Key(areas::dialogs::Key::Quit)));
                 cx.quit();
             });
-            let on_settings = on_action.clone();
+            let on_settings = menu_action.clone();
             cx.on_action(move |_: &macos_menu::OpenSettings, _| {
                 on_settings(UiAction::OpenSettings);
             });
-            let on_new = on_action.clone();
+            let on_new = menu_action.clone();
             cx.on_action(move |_: &macos_menu::NewMachine, _| {
                 on_new(UiAction::OpenNewMachine);
             });
-            let on_about = on_action.clone();
+            let on_about = menu_action.clone();
             cx.on_action(move |_: &macos_menu::OpenAbout, _| {
                 on_about(UiAction::Dialogs(areas::dialogs::DialogsAction::OpenAbout));
             });
-            let on_palette = on_action.clone();
+            let on_palette = menu_action.clone();
             cx.on_action(move |_: &macos_menu::OpenPalette, _| {
                 on_palette(UiAction::OpenPalette);
             });
-            cx.on_window_closed(|cx| {
+            cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
@@ -351,42 +393,6 @@ pub fn run_window(launch: WindowLaunch) {
             .detach();
         }
 
-        let _ = window.update(cx, |_, window, cx| {
-            let entity = cx.entity().clone();
-            window
-                .spawn(cx, async move |cx| {
-                    loop {
-                        let mut latest = None;
-                        let mut disconnected = false;
-                        loop {
-                            match updates.try_recv() {
-                                Ok(model) => latest = Some(model),
-                                Err(mpsc::TryRecvError::Empty) => break,
-                                Err(mpsc::TryRecvError::Disconnected) => {
-                                    disconnected = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if let Some(next_model) = latest {
-                            let _ = cx.update(|window, app| {
-                                entity.update(app, |view, view_cx| {
-                                    if view.apply_model(next_model, window, view_cx) {
-                                        view_cx.notify();
-                                    }
-                                });
-                            });
-                        }
-
-                        if disconnected {
-                            break;
-                        }
-                        cx.background_executor().timer(Duration::from_millis(16)).await;
-                    }
-                })
-                .detach();
-        });
         cx.activate(true);
     });
 }
@@ -421,6 +427,7 @@ mod macos_menu {
                     MenuItem::separator(),
                     MenuItem::action("Quit Guesthouse", QuitApp),
                 ],
+                disabled: false,
             },
             Menu {
                 name: "File".into(),
@@ -428,6 +435,7 @@ mod macos_menu {
                     MenuItem::action("New Machine…", NewMachine),
                     MenuItem::action("Command Palette…", OpenPalette),
                 ],
+                disabled: false,
             },
             Menu {
                 name: "Edit".into(),
@@ -437,6 +445,7 @@ mod macos_menu {
                     MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
                     MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
                 ],
+                disabled: false,
             },
         ]);
     }
