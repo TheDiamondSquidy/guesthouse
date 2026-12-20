@@ -66,6 +66,12 @@ impl Machine {
         }
         crate::host::parse_cpu_list(&self.pin_cpus).unwrap_or_default()
     }
+
+    /// Where the chosen CPUs keep the machine: those CPUs and the other threads of their cores, so the
+    /// host never shares a core with the guest. Empty where none are chosen.
+    pub(crate) fn chosen_set(&self, root: &Path) -> Vec<u32> {
+        crate::host::expand_to_siblings(root, &self.chosen_cpus())
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

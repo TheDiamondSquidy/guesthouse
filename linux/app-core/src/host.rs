@@ -132,6 +132,21 @@ fn l3_sizes(root: &Path) -> BTreeMap<u32, u64> {
     sizes
 }
 
+/// These CPUs and the other threads of each core they touch, so a chosen CPU never leaves its
+/// hyperthread sibling for the host to share a core with. Every CPU that was asked for stays, even one
+/// whose core the kernel doesn't list.
+pub fn expand_to_siblings(root: &Path, cpus: &[u32]) -> Vec<u32> {
+    let mut all: BTreeSet<u32> = cpus.iter().copied().collect();
+    for &cpu in cpus {
+        let folder = root.join(format!("cpu{cpu}/topology"));
+        let list = ["core_cpus_list", "thread_siblings_list"]
+            .iter()
+            .find_map(|name| fs::read_to_string(folder.join(name)).ok());
+        all.extend(crate::pin_cores::parse_list(&list.unwrap_or_default()));
+    }
+    all.into_iter().collect()
+}
+
 /// The CPUs with the larger L3, or nothing if they all have the same.
 pub fn vcache_cpus(root: &Path) -> Vec<u32> {
     let sizes = l3_sizes(root);
@@ -518,6 +533,24 @@ mod tests {
         assert!(vcache_cpus(&root).is_empty(), "nothing to pin to");
         assert_eq!(one_l3_mib(&root), Some(96));
         assert_eq!(one_l3_mib(&scratch.path("none")), None, "no CPUs read, no size");
+    }
+
+    #[test]
+    fn a_chosen_cpu_brings_its_hyperthread_sibling() {
+        let scratch = Scratch::new();
+        // Four cores of two threads, the second threads last: 0 and 4 share a core, and so on.
+        for cpu in 0..8u32 {
+            let (first, second) = (cpu % 4, cpu % 4 + 4);
+            scratch.write(&format!("smt/cpu{cpu}/topology/thread_siblings_list"), format!("{first},{second}\n"));
+        }
+        // A kernel that says core_cpus_list is read from that.
+        scratch.write("smt/cpu9/topology/core_cpus_list", "9-10\n");
+        let root = scratch.path("smt");
+        assert_eq!(expand_to_siblings(&root, &[0, 1]), vec![0, 1, 4, 5]);
+        assert_eq!(expand_to_siblings(&root, &[0, 4]), vec![0, 4], "whole pairs are left as they are");
+        assert_eq!(expand_to_siblings(&root, &[9]), vec![9, 10]);
+        assert_eq!(expand_to_siblings(&root, &[40]), vec![40], "a CPU no core lists is kept");
+        assert!(expand_to_siblings(&root, &[]).is_empty());
     }
 
     #[test]

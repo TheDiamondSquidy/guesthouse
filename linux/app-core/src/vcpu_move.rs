@@ -125,7 +125,7 @@ fn set_of(root: &Path, machine: &Machine, target: &Target) -> std::result::Resul
 /// The CPUs a machine is kept on when it isn't being moved: those the user chose, else the PC's
 /// preferred cores for a pinned one, else `None` for every CPU.
 fn machine_set(root: &Path, machine: &Machine) -> Option<Vec<u32>> {
-    let chosen = machine.chosen_cpus();
+    let chosen = machine.chosen_set(root);
     if !chosen.is_empty() {
         Some(chosen)
     } else if machine.fixed_pin() {

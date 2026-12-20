@@ -235,7 +235,8 @@ pub fn plan_for(context: &Context, machine: &Machine, boot: Boot) -> VmPlan {
     let mut plan = VmPlan::new(context, machine, boot, context.slot, cap);
     // CPUs the user chose win over the PC's preferred cores, as long as the machine isn't set to use
     // the entire CPU. An unreadable list never gets here: the start checks refuse it first.
-    let chosen = machine.chosen_cpus();
+    // A core's hyperthreads go together either way, so the VM never shares a core with the host.
+    let chosen = machine.chosen_set(&context.cpus);
     if !chosen.is_empty() {
         pin(context, machine, &mut plan, &chosen);
     } else if machine.fixed_pin() {
@@ -939,6 +940,8 @@ fn keep_ended_run(context: &Context, action: &str) {
 
 #[cfg(test)]
 mod automatic_ram_tests;
+#[cfg(test)]
+mod chosen_cpus_tests;
 #[cfg(test)]
 mod nvapi_wrapper_tests;
 #[cfg(test)]
