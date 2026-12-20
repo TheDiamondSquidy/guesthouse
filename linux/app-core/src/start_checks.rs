@@ -195,6 +195,15 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
             format!("This PC has no CPU {}. Choose from {}.", host::cpu_list(&missing), host::cpu_list(&present))
         })
     };
+    let emulator = host::parse_cpu_list(&machine.emulator_cpus).unwrap_or_default();
+    let emulator_cpus_missing = if (!chosen.is_empty() || machine.fixed_pin()) && !emulator.is_empty() {
+        let present = host::cpus_present(&context.cpus);
+        let missing: Vec<u32> = emulator.iter().copied().filter(|cpu| !present.contains(cpu)).collect();
+        (!missing.is_empty())
+            .then(|| format!("This PC has no CPU {} for the emulator.", host::cpu_list(&missing)))
+    } else {
+        None
+    };
     let others = other_machines(context);
     let own_disks = image
         .map(String::as_str)
@@ -234,6 +243,7 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
         vcache_threads,
         chosen_cpus: chosen.len(),
         chosen_cpus_missing,
+        emulator_cpus_missing,
         disk_in_use,
         drive_problems,
         slot_taken,
@@ -518,6 +528,21 @@ mod tests {
         assert!(says(&problems("0-6,40"), "no CPU 40"));
         // A list that can't be read is the machine's own problem, named before any start.
         let broken = Machine { pin_cpus: "5-2".to_owned(), ..machine.clone() };
+        assert!(says(&broken.problems(0), "runs backwards"));
+    }
+
+    #[test]
+    fn emulator_cpus_must_exist_when_the_machine_is_pinned() {
+        let scratch = Scratch::new();
+        let (context, machine) = startable(&scratch);
+        let problems = |changes: Machine| start_problems(&context, &changes).unwrap();
+        let pinned = Machine { pin_cpus: "0-7".to_owned(), ..machine.clone() };
+        let on = |cpus: &str| problems(Machine { emulator_cpus: cpus.to_owned(), ..pinned.clone() });
+        assert!(on("8-9").is_empty());
+        assert!(says(&on("8,40"), "no CPU 40 for the emulator"));
+        let unpinned = Machine { emulator_cpus: "40".to_owned(), ..machine.clone() };
+        assert!(problems(unpinned).is_empty(), "it only matters when the machine is pinned");
+        let broken = Machine { emulator_cpus: "5-2".to_owned(), ..machine };
         assert!(says(&broken.problems(0), "runs backwards"));
     }
 

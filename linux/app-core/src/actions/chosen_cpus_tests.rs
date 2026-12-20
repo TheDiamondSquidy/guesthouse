@@ -43,6 +43,19 @@ fn a_chosen_cpu_never_leaves_its_sibling_to_the_host() {
 }
 
 #[test]
+fn emulator_cpus_say_where_qemus_own_threads_go() {
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    smt_pc(&scratch, &mut context);
+    let chosen = Machine { pin_cpus: "0-1".to_owned(), emulator_cpus: "6,7".to_owned(), cores: 2, ..machine(&context) };
+    let plan = plan_for(&context, &chosen, Boot::Gpu);
+    assert_eq!(plan.vcpu_pins, vec![0, 1]);
+    assert_eq!(plan.pin.as_deref(), Some("6-7"));
+    let own = plan_for(&context, &Machine { emulator_cpus: String::new(), ..chosen }, Boot::Gpu);
+    assert_eq!(own.pin.as_deref(), Some("2-3,6-7"), "the app's choice without them");
+}
+
+#[test]
 fn the_entire_cpu_setting_leaves_the_chosen_cpus_saved_but_unused() {
     let scratch = Scratch::new();
     let mut context = plain_task_context(&scratch);

@@ -204,6 +204,8 @@ pub struct VmPlan {
     /// The host CPU of each vCPU, which it is moved to once QEMU is up: see [`crate::pin_layout`].
     /// Empty leaves the vCPUs where QEMU started.
     pub vcpu_pins: Vec<u32>,
+    /// Whether the guest's CPU takes the host's invariant TSC and cache sizes.
+    pub cpu_tuning: bool,
     /// Expose two threads per guest core with either paired pins or shared guest SMT.
     pub thread_pairs: bool,
     /// This PC's CPU tells a guest of its threads only when asked to (AMD's `topoext`).
@@ -343,6 +345,7 @@ impl VmPlan {
             tpm: machine.tpm.then(|| machine.tpm_folder(context)),
             pin: None,
             vcpu_pins: Vec::new(),
+            cpu_tuning: machine.cpu_tuning,
             thread_pairs,
             topoext: thread_pairs && crate::pin_layout::has_topoext(&context.processes),
             share: Some(machine.share.clone()).filter(|share| !share.is_empty()),

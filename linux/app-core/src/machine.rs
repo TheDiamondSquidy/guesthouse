@@ -372,6 +372,15 @@ pub struct Machine {
     /// can still read it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pin_cpus: String,
+    /// The host CPUs for QEMU's own threads, the ones that aren't vCPUs, as taskset takes them. Empty
+    /// lets the app choose: the pinned cores' spare ones, else the PC's CPUs outside them. Only used
+    /// by a machine that is pinned. Left out of the file when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub emulator_cpus: String,
+    /// Starts the guest's CPU with the host's invariant TSC and cache sizes, as a hand-written libvirt
+    /// domain with `cache mode="passthrough"` does. Windows machines only. Left out of the file when off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_tuning: bool,
 }
 
 impl Machine {
@@ -444,6 +453,8 @@ impl Machine {
             icon: None,
             icon_color: None,
             pin_cpus: String::new(),
+            emulator_cpus: String::new(),
+            cpu_tuning: false,
         }
     }
 
@@ -722,6 +733,9 @@ impl Machine {
         }
         if let Err(why) = crate::host::parse_cpu_list(&self.pin_cpus) {
             found.push(format!("The CPUs for the machine: {why}"));
+        }
+        if let Err(why) = crate::host::parse_cpu_list(&self.emulator_cpus) {
+            found.push(format!("The CPUs for the emulator: {why}"));
         }
         found
     }

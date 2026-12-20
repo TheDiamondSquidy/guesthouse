@@ -149,6 +149,8 @@ pub struct StartFacts {
     pub chosen_cpus: usize,
     /// What to say when a chosen CPU isn't on this PC, if one isn't.
     pub chosen_cpus_missing: Option<String>,
+    /// What to say when a CPU chosen for QEMU's own threads isn't on this PC, if one isn't.
+    pub emulator_cpus_missing: Option<String>,
     /// Whether a machine running now runs on its disk.
     pub disk_in_use: bool,
     /// What is wrong with the drives it's given.
@@ -219,6 +221,7 @@ pub fn judge(facts: &StartFacts) -> Vec<String> {
             ));
         }
     }
+    found.extend(facts.emulator_cpus_missing.clone());
     if facts.disk_in_use {
         found.push(ALREADY_RUNNING.to_owned());
     }

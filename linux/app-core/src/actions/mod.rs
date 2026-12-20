@@ -84,7 +84,7 @@ use crate::failure::{Failure, Result};
 use crate::gpu_identity::{PciIdentity, read_state};
 use crate::gpu_maker::GpuMaker;
 use crate::guest_memory::is_no_room;
-use crate::host::{GIB, cpu_list, fits_now, ram_limit_for, smaller_start};
+use crate::host::{GIB, cpu_list, fits_now, parse_cpu_list, ram_limit_for, smaller_start};
 use crate::kept_logs;
 use crate::library::MAX_DISK_GIB;
 use crate::log::{clock_text, write_log};
@@ -257,6 +257,12 @@ fn pin(context: &Context, machine: &Machine, plan: &mut VmPlan, set: &[u32]) {
         plan.thread_pairs = layout.pairs;
         plan.topoext = layout.pairs && crate::pin_layout::has_topoext(&context.processes);
         plan.vcpu_pins = layout.vcpus;
+        // QEMU's own threads go where the user said, if they said, in place of the app's choice.
+        if let Ok(emulator) = parse_cpu_list(&machine.emulator_cpus) {
+            if !emulator.is_empty() {
+                plan.pin = Some(cpu_list(&emulator));
+            }
+        }
     }
 }
 
