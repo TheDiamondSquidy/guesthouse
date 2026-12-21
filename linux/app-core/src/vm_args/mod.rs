@@ -352,6 +352,7 @@ impl VmPlan {
             looking_glass: looking_glass::LookingGlass::for_setting(
                 &context.paths.shared_memory,
                 machine.looking_glass_mib,
+                &machine.looking_glass_path,
             ),
             thread_pairs,
             topoext: thread_pairs && crate::pin_layout::has_topoext(&context.processes),

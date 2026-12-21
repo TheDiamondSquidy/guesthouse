@@ -285,7 +285,7 @@ impl VmPlan {
         }
         plan.grant(Grant::Own, &self.run_folder);
         if let Some(glass) = &self.looking_glass {
-            plan.grant(Grant::Write, &glass.path);
+            plan.grant(if glass.device { Grant::Device } else { Grant::Write }, &glass.path);
         }
         // Last, so in namespaces each is bound read-only over anything granted above.
         for file in &jail.backing_files {

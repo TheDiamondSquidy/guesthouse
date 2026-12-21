@@ -1015,3 +1015,20 @@ fn looking_glass_adds_its_shared_memory_last_and_the_jail_lets_qemu_open_it() {
     );
     assert!(rules.contains(&glass.path.display().to_string()), "{rules}");
 }
+
+#[test]
+fn a_kvmfr_device_is_granted_as_a_device_and_not_made() {
+    let machine = Machine { looking_glass_mib: 128, looking_glass_path: "/dev/kvmfr0".into(), ..windows() };
+    let (_scratch, with) = plan(&machine, Boot::Gpu);
+    let words = with.qemu_arguments();
+    assert!(words.iter().any(|word| word.contains("mem-path=/dev/kvmfr0,size=128M,share=on")), "{words:?}");
+    let rules = with.qemu_jail_plan(&super::QemuJail {
+        launcher: "/p/guesthouse-jail".into(),
+        namespaces: true,
+        qemu_sandbox: true,
+        sound_socket: None,
+        backing_files: Vec::new(),
+    });
+    let shown = format!("{rules:?}");
+    assert!(shown.contains("Device") && shown.contains("/dev/kvmfr0"), "{shown}");
+}

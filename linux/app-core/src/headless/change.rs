@@ -260,7 +260,25 @@ pub(super) fn set(
         crate::vm_args::looking_glass::SETTING => {
             only_for_windows(&machine, key)?;
             must_be_off(context, &machine)?;
-            let mib = if value == "off" { 0 } else { whole_number(key, value.trim_end_matches(['M', 'm']))? };
+            use crate::vm_args::looking_glass::kvmfr_size;
+            // off, SIZE, PATH or PATH:SIZE, as /dev/kvmfr0 or /dev/kvmfr0:128.
+            let (path, size) = match value {
+                "off" => ("", Some("0")),
+                _ if value.starts_with('/') => match value.rsplit_once(':') {
+                    Some((path, size)) => (path, Some(size)),
+                    None => (value, None),
+                },
+                _ => ("", Some(value)),
+            };
+            if !path.is_empty() && !path.starts_with("/dev/") {
+                return Err(Failure(format!(
+                    "{key} takes a device, as /dev/kvmfr0, or a size for a file in shared memory."
+                )));
+            }
+            let mib = match size {
+                Some(size) => whole_number(key, size.trim_end_matches(['M', 'm']))?,
+                None => kvmfr_size(Path::new(path)).unwrap_or(128),
+            };
             if !crate::vm_args::looking_glass::valid_size(mib) {
                 return Err(Failure(format!(
                     "{key} is off, or a size in MiB that is a power of two from {} to {}, as 64 or 128.",
@@ -269,6 +287,7 @@ pub(super) fn set(
                 )));
             }
             machine.looking_glass_mib = mib;
+            machine.looking_glass_path = if mib == 0 { String::new() } else { path.to_owned() };
         }
         "sound" => {
             only_for_windows(&machine, key)?;
@@ -641,6 +660,9 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
         line(out, "vram-whole-card", &switch(machine.vram_whole_card))?;
         let glass = match machine.looking_glass_mib {
             0 => "off".to_owned(),
+            mib if !machine.looking_glass_path.is_empty() => {
+                format!("{mib} MiB at {}", machine.looking_glass_path)
+            }
             mib => format!(
                 "{mib} MiB at {}",
                 context.paths.shared_memory.join(crate::vm_args::looking_glass::FILE_NAME).display()

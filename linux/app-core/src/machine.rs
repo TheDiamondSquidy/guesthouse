@@ -389,6 +389,10 @@ pub struct Machine {
     /// in the shared memory folder. Zero, the default, is off. Left out of the file when off.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub looking_glass_mib: u32,
+    /// Where Looking Glass's memory is: a device of the KVMFR module, as `/dev/kvmfr0`, or empty for
+    /// a file the app makes in the shared memory folder. Left out of the file when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub looking_glass_path: String,
 }
 
 impl Machine {
@@ -465,6 +469,7 @@ impl Machine {
             emulator_cpus: String::new(),
             cpu_tuning: false,
             looking_glass_mib: 0,
+            looking_glass_path: String::new(),
         }
     }
 
