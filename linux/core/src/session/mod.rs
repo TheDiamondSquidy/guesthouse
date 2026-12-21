@@ -630,8 +630,22 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                     log::warn!("the guest sent command {number}, which isn't supported");
                 }
                 // What it carried is the only clue to what the guest wanted, or was reporting.
-                log::debug!("refused command {number} length={} bytes={}", message.len(), Refused(message));
-                answer_status(Status::NOT_SUPPORTED, out);
+                if let Some(answer) = UnknownAnswer::for_command(number) {
+                    log::info!(
+                        "answered command {number} with status {:#x} and {} zero bytes, as set; it carried {}",
+                        answer.status,
+                        answer.zeros,
+                        Refused(message)
+                    );
+                    answer.write(out);
+                } else {
+                    log::debug!(
+                        "refused command {number} length={} bytes={}",
+                        message.len(),
+                        Refused(message)
+                    );
+                    answer_status(Status::NOT_SUPPORTED, out);
+                }
             }
             None => answer_status(Status::NOT_SUPPORTED, out),
         }
@@ -848,6 +862,41 @@ impl<'a, M> Services<'a, M> {
     }
 }
 
+/// An answer set for a command this host doesn't know, by `GUESTHOUSE_GPUPV_ANSWER_<number>`, as
+/// `STATUS` or `STATUS:ZEROS`: the status, in decimal or 0x hex, and how many zero bytes follow it.
+/// Experimental, for finding out what an older guest, as Windows 10 is, wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnknownAnswer {
+    pub status: u32,
+    pub zeros: usize,
+}
+
+impl UnknownAnswer {
+    const MOST_ZEROS: usize = 64 * 1024;
+
+    fn for_command(number: u32) -> Option<Self> {
+        Self::parse(&std::env::var(format!("GUESTHOUSE_GPUPV_ANSWER_{number}")).ok()?)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let (status, zeros) = match text.trim().split_once(':') {
+            Some((status, zeros)) => (status, zeros.trim().parse().ok()?),
+            None => (text, 0),
+        };
+        let status = status.trim();
+        let status = match status.strip_prefix("0x").or_else(|| status.strip_prefix("0X")) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => status.parse().ok()?,
+        };
+        Some(Self { status, zeros: zeros.min(Self::MOST_ZEROS) })
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        put_u32(out, self.status);
+        out.resize(out.len() + self.zeros, 0);
+    }
+}
+
 pub(crate) fn answer_status(status: Status, out: &mut Vec<u8>) {
     put_u32(out, status.0);
 }
@@ -876,5 +925,24 @@ impl std::fmt::Display for ReplyStart<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const SHOWN: usize = 16;
         self.0.iter().take(SHOWN).try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+#[cfg(test)]
+mod unknown_answer_tests {
+    use super::UnknownAnswer;
+
+    #[test]
+    fn an_answer_reads_as_status_and_zeros() {
+        assert_eq!(UnknownAnswer::parse("0"), Some(UnknownAnswer { status: 0, zeros: 0 }));
+        assert_eq!(UnknownAnswer::parse("0x0:16"), Some(UnknownAnswer { status: 0, zeros: 16 }));
+        assert_eq!(
+            UnknownAnswer::parse("0xC0000034:8"),
+            Some(UnknownAnswer { status: 0xC000_0034, zeros: 8 })
+        );
+        assert_eq!(UnknownAnswer::parse("no"), None);
+        let mut out = Vec::new();
+        UnknownAnswer { status: 1, zeros: 4 }.write(&mut out);
+        assert_eq!(out, [1, 0, 0, 0, 0, 0, 0, 0]);
     }
 }
