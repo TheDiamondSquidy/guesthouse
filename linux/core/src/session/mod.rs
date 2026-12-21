@@ -504,10 +504,16 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
         if !self.held
             && let Some(number) = command.map(Command::to_wire)
-            && let Some(&size) = reply_sizes_set().get(&number)
         {
-            log::info!("the reply to command {number} set from {} to {size} bytes", out.len());
-            out.resize(size, 0);
+            if let Some(&skip) = reply_skips_set().get(&number) {
+                let skip = skip.min(out.len());
+                log::info!("the reply to command {number} loses its first {skip} bytes");
+                out.drain(..skip);
+            }
+            if let Some(&size) = reply_sizes_set().get(&number) {
+                log::info!("the reply to command {number} set from {} to {size} bytes", out.len());
+                out.resize(size, 0);
+            }
         }
         // With GUESTHOUSE_VERBOSE, every message gets a line, as some only the core sees, and a
         // status that isn't success shows in the reply's first bytes for most of them.
@@ -874,13 +880,24 @@ impl<'a, M> Services<'a, M> {
 /// guest, as Windows 10 is, takes.
 fn reply_sizes_set() -> &'static HashMap<u32, usize> {
     static SET: std::sync::OnceLock<HashMap<u32, usize>> = std::sync::OnceLock::new();
-    SET.get_or_init(|| reply_sizes_from(std::env::vars()))
+    SET.get_or_init(|| numbers_by_command("GUESTHOUSE_GPUPV_REPLY_BYTES_", std::env::vars()))
 }
 
-fn reply_sizes_from(variables: impl Iterator<Item = (String, String)>) -> HashMap<u32, usize> {
+/// Bytes dropped from the front of a command's reply, by `GUESTHOUSE_GPUPV_REPLY_SKIP_<number>=N`,
+/// read once, before any size set for it. For a reply an older guest takes without the status
+/// word in front. Experimental, for Windows 10.
+fn reply_skips_set() -> &'static HashMap<u32, usize> {
+    static SET: std::sync::OnceLock<HashMap<u32, usize>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| numbers_by_command("GUESTHOUSE_GPUPV_REPLY_SKIP_", std::env::vars()))
+}
+
+fn numbers_by_command(
+    prefix: &str,
+    variables: impl Iterator<Item = (String, String)>,
+) -> HashMap<u32, usize> {
     variables
         .filter_map(|(name, value)| {
-            let number = name.strip_prefix("GUESTHOUSE_GPUPV_REPLY_BYTES_")?.parse().ok()?;
+            let number = name.strip_prefix(prefix)?.parse().ok()?;
             let size: usize = value.trim().parse().ok()?;
             Some((number, size.min(UnknownAnswer::MOST_ZEROS)))
         })
@@ -959,7 +976,8 @@ mod unknown_answer_tests {
 
     #[test]
     fn reply_sizes_are_read_by_command_number() {
-        let set = super::reply_sizes_from(
+        let set = super::numbers_by_command(
+            "GUESTHOUSE_GPUPV_REPLY_BYTES_",
             [
                 ("GUESTHOUSE_GPUPV_REPLY_BYTES_2".to_owned(), "1072".to_owned()),
                 ("GUESTHOUSE_GPUPV_REPLY_BYTES_x".to_owned(), "8".to_owned()),
