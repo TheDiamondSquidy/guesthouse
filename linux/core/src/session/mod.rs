@@ -502,6 +502,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             put_u32(out, Status::UNSUCCESSFUL.0);
             return Answer::Now;
         }
+        if !self.held
+            && let Some(number) = command.map(Command::to_wire)
+            && let Some(&size) = reply_sizes_set().get(&number)
+        {
+            log::info!("the reply to command {number} set from {} to {size} bytes", out.len());
+            out.resize(size, 0);
+        }
         // With GUESTHOUSE_VERBOSE, every message gets a line, as some only the core sees, and a
         // status that isn't success shows in the reply's first bytes for most of them.
         log::debug!(
@@ -862,6 +869,24 @@ impl<'a, M> Services<'a, M> {
     }
 }
 
+/// Reply sizes set by `GUESTHOUSE_GPUPV_REPLY_BYTES_<number>=N`, read once: the reply to that
+/// command is cut, or padded with zeros, to N bytes. Experimental, for finding out what an older
+/// guest, as Windows 10 is, takes.
+fn reply_sizes_set() -> &'static HashMap<u32, usize> {
+    static SET: std::sync::OnceLock<HashMap<u32, usize>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| reply_sizes_from(std::env::vars()))
+}
+
+fn reply_sizes_from(variables: impl Iterator<Item = (String, String)>) -> HashMap<u32, usize> {
+    variables
+        .filter_map(|(name, value)| {
+            let number = name.strip_prefix("GUESTHOUSE_GPUPV_REPLY_BYTES_")?.parse().ok()?;
+            let size: usize = value.trim().parse().ok()?;
+            Some((number, size.min(UnknownAnswer::MOST_ZEROS)))
+        })
+        .collect()
+}
+
 /// An answer set for a command this host doesn't know, by `GUESTHOUSE_GPUPV_ANSWER_<number>`, as
 /// `STATUS` or `STATUS:ZEROS`: the status, in decimal or 0x hex, and how many zero bytes follow it.
 /// Experimental, for finding out what an older guest, as Windows 10 is, wants.
@@ -931,6 +956,20 @@ impl std::fmt::Display for ReplyStart<'_> {
 #[cfg(test)]
 mod unknown_answer_tests {
     use super::UnknownAnswer;
+
+    #[test]
+    fn reply_sizes_are_read_by_command_number() {
+        let set = super::reply_sizes_from(
+            [
+                ("GUESTHOUSE_GPUPV_REPLY_BYTES_2".to_owned(), "1072".to_owned()),
+                ("GUESTHOUSE_GPUPV_REPLY_BYTES_x".to_owned(), "8".to_owned()),
+                ("PATH".to_owned(), "/bin".to_owned()),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.get(&2), Some(&1072));
+    }
 
     #[test]
     fn an_answer_reads_as_status_and_zeros() {
