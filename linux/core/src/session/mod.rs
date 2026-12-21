@@ -498,6 +498,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let command = MessageHeader::parse(message).map(|header| header.command);
         if let Err(failure) = self.dispatch(command, message, out) {
             log::warn!("{command:?} failed: {failure}");
+            log::debug!("the failed message, length {}: {}", message.len(), Refused(message));
             out.clear();
             put_u32(out, Status::UNSUCCESSFUL.0);
             return Answer::Now;
