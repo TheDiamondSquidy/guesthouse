@@ -502,6 +502,12 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             put_u32(out, Status::UNSUCCESSFUL.0);
             return Answer::Now;
         }
+        if let Some(number) = command.map(Command::to_wire)
+            && reply_dumps_set().contains_key(&number)
+        {
+            log::info!("command {number} asked {}", Refused(message));
+            log::info!("command {number} answered {}", Refused(out));
+        }
         if !self.held
             && let Some(number) = command.map(Command::to_wire)
         {
@@ -889,6 +895,13 @@ fn reply_sizes_set() -> &'static HashMap<u32, usize> {
 fn reply_skips_set() -> &'static HashMap<u32, usize> {
     static SET: std::sync::OnceLock<HashMap<u32, usize>> = std::sync::OnceLock::new();
     SET.get_or_init(|| numbers_by_command("GUESTHOUSE_GPUPV_REPLY_SKIP_", std::env::vars()))
+}
+
+/// Commands whose request and reply are logged whole (up to 1 KiB each), by
+/// `GUESTHOUSE_GPUPV_DUMP_<number>=1`, read once. Experimental, for Windows 10.
+fn reply_dumps_set() -> &'static HashMap<u32, usize> {
+    static SET: std::sync::OnceLock<HashMap<u32, usize>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| numbers_by_command("GUESTHOUSE_GPUPV_DUMP_", std::env::vars()))
 }
 
 fn numbers_by_command(
