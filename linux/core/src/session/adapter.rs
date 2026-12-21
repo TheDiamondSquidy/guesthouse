@@ -94,6 +94,11 @@ fn identity_size(version: u32, set: Option<usize>) -> Option<usize> {
     }
 }
 
+/// Sets the identity answer's flags outright, whatever the interface version: 0x40 asks the guest to
+/// send without waiting for each reply, 0x20 to keep CPU views. Experimental, for trying them on
+/// Windows 10.
+const FLAGS_VARIABLE: &str = "GUESTHOUSE_GPUPV_FLAGS";
+
 /// Sets the WDDM version an older guest is told, in the caps' spelling (0x2700), in place of
 /// [`OLDER_DRIVER_MODEL_CAPS`]. Experimental, for Windows 10.
 const WDDM_VARIABLE: &str = "GUESTHOUSE_GPUPV_WDDM";
@@ -139,7 +144,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let facts = self.backend.facts();
         let wanted = if self.config.async_messages { ASYNC_MESSAGES } else { 0 }
             | if self.config.keep_cpu_views { KEEP_CPU_VIEWS } else { 0 };
-        let flags = flags_for_version(wanted, self.interface_version);
+        let flags = match std::env::var(FLAGS_VARIABLE).ok().and_then(|text| parse_number(&text)) {
+            Some(set) => {
+                log::info!("identity flags set to {set:#x}, as {FLAGS_VARIABLE} says");
+                set
+            }
+            None => flags_for_version(wanted, self.interface_version),
+        };
         if flags != wanted {
             log::info!(
                 "identity flags {wanted:#x} cut to {flags:#x} for interface version {}",
