@@ -7,10 +7,11 @@ use guesthouse_backend::{
     Backend, BackendError, GuestBooks, GuestMemory, ProcessMemory, RegistryName, VendorQuery, VideoMemoryUse,
 };
 use guesthouse_messages::adapter::{
-    ASYNC_MESSAGES, AdapterQuery, CapsQuery, DRIVER_MODEL_NUMBER, DisplayMode, FLIP_QUEUE_ANSWER_SIZE,
-    IDENTITY_ANSWER_SIZE, IDENTITY_COPY_MODE_AT, INTERFACE_VERSION, IdentityAnswer, KEEP_CPU_VIEWS, Offer,
-    SetIoSpace, adapter_identity, description_answer, driver_caps, flags_for_version, flip_queue,
-    guest_adapter_id, node_description, node_of, open_adapter, physical_adapter_ids, segment_sizes,
+    ASYNC_MESSAGES, AdapterQuery, CAPS_DRIVER_MODEL, CapsQuery, DRIVER_MODEL_NUMBER, DisplayMode,
+    FLIP_QUEUE_ANSWER_SIZE, IDENTITY_ANSWER_SIZE, IDENTITY_COPY_MODE_AT, INTERFACE_VERSION, IdentityAnswer,
+    KEEP_CPU_VIEWS, OLDER_DRIVER_MODEL_CAPS, Offer, SetIoSpace, adapter_identity, description_answer,
+    driver_caps, driver_model_number, flags_for_version, flip_queue, guest_adapter_id, node_description,
+    node_of, open_adapter, physical_adapter_ids, segment_sizes,
 };
 use guesthouse_messages::address::{
     ReservationRequest, available_for_reservation, memory_answer, memory_group,
@@ -93,7 +94,25 @@ fn identity_size(version: u32, set: Option<usize>) -> Option<usize> {
     }
 }
 
+/// Sets the WDDM version an older guest is told, in the caps' spelling (0x2700), in place of
+/// [`OLDER_DRIVER_MODEL_CAPS`]. Experimental, for Windows 10.
+const WDDM_VARIABLE: &str = "GUESTHOUSE_GPUPV_WDDM";
+
 impl<B: Backend, M: GuestMemory> Session<B, M> {
+    /// The WDDM version to tell a guest older than this host's interface, in the caps' spelling, or
+    /// nothing for a current guest, which is told this host's own.
+    pub(super) fn older_driver_model(&self) -> Option<u32> {
+        if self.interface_version >= INTERFACE_VERSION {
+            return None;
+        }
+        Some(
+            std::env::var(WDDM_VARIABLE)
+                .ok()
+                .and_then(|text| parse_number(&text))
+                .unwrap_or(OLDER_DRIVER_MODEL_CAPS),
+        )
+    }
+
     pub(super) fn open_adapter(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         if let Some(id) = guest_adapter_id(message) {
             log::debug!("the guest calls the adapter {id:#x}");
@@ -195,7 +214,15 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     pub(super) fn query_driver_caps(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let query = CapsQuery::parse(message)?;
+        let start = out.len();
         driver_caps(query, self.backend.facts().node_count, out)?;
+        if query.kind == CapsQuery::GENERAL
+            && let Some(caps) = self.older_driver_model()
+            && out.len() >= start + CAPS_DRIVER_MODEL + 4
+        {
+            log::info!("caps: WDDM version {caps:#x} for interface version {}", self.interface_version);
+            set_u32(out, start + CAPS_DRIVER_MODEL, caps);
+        }
         Ok(())
     }
 
@@ -314,7 +341,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             }
             AdapterQuery::FLIP_QUEUE if query.size == FLIP_QUEUE_ANSWER_SIZE => flip_queue(out),
             AdapterQuery::DRIVER_MODEL | AdapterQuery::DRIVER_MODEL_FOR_RENDER => {
-                put_u32(out, DRIVER_MODEL_NUMBER)
+                let number = self.older_driver_model().map_or(DRIVER_MODEL_NUMBER, driver_model_number);
+                put_u32(out, number)
             }
             AdapterQuery::DRIVER_VERSION | AdapterQuery::USER_DRIVER_VERSION => {
                 put_u64(out, facts.guest_driver_version)

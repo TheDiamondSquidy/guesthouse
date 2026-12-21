@@ -165,7 +165,8 @@ const CAPS_QUEUED_FLIPS: usize = 0x38;
 const CAPS_SCHEDULER: usize = 0x40;
 const CAPS_MEMORY_MANAGER: usize = 0x44;
 const CAPS_ASYMMETRIC_NODES: usize = 0x48;
-const CAPS_DRIVER_MODEL: usize = 0x150;
+/// Where the general caps give the WDDM version.
+pub const CAPS_DRIVER_MODEL: usize = 0x150;
 
 const SCHEDULER_MULTIPLE_ENGINES: u32 = 1 << 0;
 const SCHEDULER_PREEMPTION: u32 = 1 << 2;
@@ -328,6 +329,16 @@ impl DisplayMode {
 /// The driver model as adapter queries spell it.
 pub const DRIVER_MODEL_NUMBER: u32 = 3000;
 
+/// The WDDM version an older guest is told, in the caps' spelling (0x2700) and the adapter
+/// queries' (2700): 2.7, the newest Windows 10 knows. It refuses an adapter that claims WDDM 3.0.
+pub const OLDER_DRIVER_MODEL_CAPS: u32 = 0x2700;
+
+/// A WDDM version in the caps' spelling, as adapter queries spell it: 0x2700 is 2700.
+pub fn driver_model_number(caps: u32) -> u32 {
+    let digits = format!("{caps:x}");
+    digits.parse().unwrap_or(DRIVER_MODEL_NUMBER)
+}
+
 /// The card's PCI identity. The subsystem fields repeat the card's own numbers.
 pub fn physical_adapter_ids(vendor: u16, device: u16, revision: u8, out: &mut Vec<u8>) {
     let (vendor, device) = (u32::from(vendor), u32::from(device));
@@ -405,6 +416,12 @@ mod tests {
     fn a_newer_guest_gets_this_hosts_version() {
         let offer = Offer { version: 45, last_compatible: 16 };
         assert_eq!(offer.agreed(), INTERFACE_VERSION);
+    }
+
+    #[test]
+    fn a_wddm_version_spells_the_same_in_both_places() {
+        assert_eq!(driver_model_number(0x2700), 2700);
+        assert_eq!(driver_model_number(DRIVER_MODEL_CAPS), DRIVER_MODEL_NUMBER);
     }
 
     #[test]

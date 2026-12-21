@@ -511,7 +511,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if !self.held
             && let Some(number) = command.map(Command::to_wire)
         {
-            if let Some(&skip) = reply_skips_set().get(&number) {
+            let older_query = command == Some(Command::QueryAdapter)
+                && self.interface_version < guesthouse_messages::adapter::INTERFACE_VERSION
+                && out.get(..4) == Some(&Status::SUCCESS.0.to_le_bytes()[..]);
+            let skip = reply_skips_set().get(&number).copied().or(older_query.then_some(4));
+            if let Some(skip) = skip {
                 let skip = skip.min(out.len());
                 log::info!("the reply to command {number} loses its first {skip} bytes");
                 out.drain(..skip);
