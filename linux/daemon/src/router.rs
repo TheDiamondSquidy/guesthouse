@@ -52,13 +52,62 @@ pub struct Router<B, M> {
     session: Session<B, M>,
     reply: Vec<u8>,
     notice: Vec<u8>,
+    waits: WaitCount,
+}
+
+/// How many of the guest's messages wait for their answer, counted while timings are on, and said
+/// every ten seconds: with async messages a guest sends its submissions and signals without
+/// waiting, so a count that stays high says it doesn't use them.
+struct WaitCount {
+    since: Instant,
+    waited: u64,
+    sent_on: u64,
+    submits_waited: u64,
+    submits_sent_on: u64,
+}
+
+impl WaitCount {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn new() -> Self {
+        Self { since: Instant::now(), waited: 0, sent_on: 0, submits_waited: 0, submits_sent_on: 0 }
+    }
+
+    fn count(&mut self, waits: bool, submit: bool) {
+        match (waits, submit) {
+            (true, true) => self.submits_waited += 1,
+            (false, true) => self.submits_sent_on += 1,
+            _ => {}
+        }
+        if waits {
+            self.waited += 1
+        } else {
+            self.sent_on += 1
+        }
+        if self.since.elapsed() >= Self::EVERY {
+            log::info!(
+                "messages in {:.0} s: {} waited for their answer, {} didn't; of the submissions {} waited, {} didn't",
+                self.since.elapsed().as_secs_f64(),
+                self.waited,
+                self.sent_on,
+                self.submits_waited,
+                self.submits_sent_on
+            );
+            *self = Self::new();
+        }
+    }
 }
 
 const INITIAL_REPLY_CAPACITY: usize = 64 << 10;
 
 impl<B: Backend, M: GuestMemory> Router<B, M> {
     pub fn new(session: Session<B, M>) -> Self {
-        Self { session, reply: Vec::with_capacity(INITIAL_REPLY_CAPACITY), notice: Vec::new() }
+        Self {
+            session,
+            reply: Vec::with_capacity(INITIAL_REPLY_CAPACITY),
+            notice: Vec::new(),
+            waits: WaitCount::new(),
+        }
     }
 
     pub fn session(&self) -> &Session<B, M> {
@@ -107,6 +156,17 @@ impl<B: Backend, M: GuestMemory> Router<B, M> {
         // a message number, would be taken for one's size each time it comes to 16.
         let message =
             if self.session.guest_uses_extended_header() { strip_extended_header(message) } else { message };
+        if self.session.timings_mut().is_enabled() {
+            let command = guesthouse_messages::MessageHeader::parse(message).map(|header| header.command);
+            let submit = matches!(
+                command,
+                Some(
+                    guesthouse_messages::Command::SubmitToHardwareQueue
+                        | guesthouse_messages::Command::SubmitToContext
+                )
+            );
+            self.waits.count(wants_reply, submit);
+        }
         let answer = self.session.handle_message_reply_first(message, ticket, &mut self.reply);
         // A handler's notices go out before its reply, the order the guest has always seen. So do
         // window events, on the reply's own channel, which QEMU handles in order.
