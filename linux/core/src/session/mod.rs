@@ -211,6 +211,9 @@ pub struct Session<B, M> {
     /// in the gap.
     pub(crate) display_driver: Option<u32>,
     pub(crate) queues_made: u32,
+    /// The interface version agreed when the guest opened the adapter: this host's own until then,
+    /// and an older one for an older guest, as Windows 10 is.
+    pub(crate) interface_version: u32,
     /// Statistics have been refused once, which is worth saying once.
     /// The kinds of statistics refused so far, each said once in the log.
     pub(crate) statistics_refused: HashSet<Option<u32>>,
@@ -342,6 +345,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             gates: HashMap::new(),
             rings_not_before: HashMap::new(),
             queues_made: 0,
+            interface_version: guesthouse_messages::adapter::INTERFACE_VERSION,
             statistics_refused: HashSet::new(),
             node_times: HashMap::new(),
             spill_noted: false,

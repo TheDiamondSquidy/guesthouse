@@ -9,7 +9,12 @@ use crate::{HEADER_SIZE, Status};
 // The host's side of the interface: the handle it gives the adapter and the identifiers the guest
 // keeps. Any value would do for the handle and the adapter id, as only this host reads them back.
 const HOST_ADAPTER_HANDLE: u32 = 0x4000_0000;
-const INTERFACE_VERSION: u32 = 40;
+/// The newest interface version this host speaks, the one Windows 11 offers.
+pub const INTERFACE_VERSION: u32 = 40;
+/// The interface version that brought [`ASYNC_MESSAGES`].
+const ASYNC_MESSAGES_VERSION: u32 = 40;
+/// The interface version that brought [`KEEP_CPU_VIEWS`].
+const KEEP_CPU_VIEWS_VERSION: u32 = 0x21;
 const DRIVER_INTERFACE_VERSION: u32 = 0xF003;
 const ADAPTER_ID: (u32, u32) = (0x0000_0ABC, 0x0000_0001);
 /// Where the guest's offer gives the identifier its own Windows chose for the adapter.
@@ -29,14 +34,53 @@ pub const KEEP_CPU_VIEWS: u32 = 0x20;
 const DESCRIPTION_CHARS: usize = 80;
 const HARDWARE_ID_CHARS: usize = 260;
 
-/// Answers the guest's offer of an interface version.
-pub fn open_adapter(message: &[u8], out: &mut Vec<u8>) -> Result<(), Malformed> {
-    let last_compatible = u32_at(message, HEADER_SIZE + 4)?;
+/// What the guest offered when it opened the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offer {
+    /// The newest interface version the guest speaks.
+    pub version: u32,
+    /// The oldest version it can still work with.
+    pub last_compatible: u32,
+}
+
+impl Offer {
+    pub fn parse(message: &[u8]) -> Result<Self, Malformed> {
+        Ok(Self {
+            version: u32_at(message, HEADER_SIZE)?,
+            last_compatible: u32_at(message, HEADER_SIZE + 4)?,
+        })
+    }
+
+    /// The version both sides speak: the guest's own when it is older than this host's, as
+    /// Windows 10's is, and this host's otherwise.
+    pub fn agreed(&self) -> u32 {
+        if self.version == 0 { INTERFACE_VERSION } else { self.version.min(INTERFACE_VERSION) }
+    }
+}
+
+/// Answers the guest's offer of an interface version with the version both sides speak, and gives
+/// that version back.
+pub fn open_adapter(message: &[u8], out: &mut Vec<u8>) -> Result<u32, Malformed> {
+    let offer = Offer::parse(message)?;
+    let agreed = offer.agreed();
     put_u32(out, HOST_ADAPTER_HANDLE);
     put_u32(out, Status::SUCCESS.0);
-    put_u32(out, INTERFACE_VERSION);
-    put_u32(out, last_compatible);
-    Ok(())
+    put_u32(out, agreed);
+    put_u32(out, offer.last_compatible);
+    Ok(agreed)
+}
+
+/// The flags of `flags` the guest can take at interface version `version`: an older guest is told
+/// of nothing it doesn't know.
+pub fn flags_for_version(flags: u32, version: u32) -> u32 {
+    let mut kept = flags;
+    if version < ASYNC_MESSAGES_VERSION {
+        kept &= !ASYNC_MESSAGES;
+    }
+    if version < KEEP_CPU_VIEWS_VERSION {
+        kept &= !KEEP_CPU_VIEWS;
+    }
+    kept
 }
 
 /// The identifier the guest's Windows gave the adapter, which its programs see, if the offer has it.
@@ -51,6 +95,9 @@ pub struct IdentityAnswer<'a> {
     pub device: u16,
     pub flags: u32,
 }
+
+/// The whole identity answer, as an interface-40 guest takes it.
+pub const IDENTITY_ANSWER_SIZE: usize = 16 + 8 + DESCRIPTION_CHARS * 2 + HARDWARE_ID_CHARS * 2 + 8;
 
 pub fn adapter_identity(answer: &IdentityAnswer<'_>, out: &mut Vec<u8>) {
     put_u32(out, 0);
@@ -337,6 +384,39 @@ mod tests {
         assert_eq!(out.len(), 16);
         assert_eq!(u32_at(&out, 8), Ok(INTERFACE_VERSION));
         assert_eq!(u32_at(&out, 12), Ok(7));
+    }
+
+    #[test]
+    fn an_older_guest_gets_its_own_version_back() {
+        let mut message = vec![0; HEADER_SIZE + 8];
+        message[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(&27u32.to_le_bytes());
+        message[HEADER_SIZE + 4] = 16;
+        let mut out = Vec::new();
+        assert_eq!(open_adapter(&message, &mut out), Ok(27));
+        assert_eq!(u32_at(&out, 8), Ok(27));
+        assert_eq!(u32_at(&out, 12), Ok(16));
+    }
+
+    #[test]
+    fn a_newer_guest_gets_this_hosts_version() {
+        let offer = Offer { version: 45, last_compatible: 16 };
+        assert_eq!(offer.agreed(), INTERFACE_VERSION);
+    }
+
+    #[test]
+    fn an_older_guest_is_told_of_no_flag_it_doesnt_know() {
+        let both = ASYNC_MESSAGES | KEEP_CPU_VIEWS;
+        assert_eq!(flags_for_version(both, 40), both);
+        assert_eq!(flags_for_version(both, 0x21), KEEP_CPU_VIEWS);
+        assert_eq!(flags_for_version(both, 27), 0);
+    }
+
+    #[test]
+    fn the_identity_answer_size_is_the_whole_answer() {
+        let mut out = Vec::new();
+        let answer = IdentityAnswer { description: "Card", vendor: 1, device: 2, flags: 0 };
+        adapter_identity(&answer, &mut out);
+        assert_eq!(out.len(), IDENTITY_ANSWER_SIZE);
     }
 
     #[test]

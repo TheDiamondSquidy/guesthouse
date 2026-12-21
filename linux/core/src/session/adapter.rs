@@ -8,9 +8,9 @@ use guesthouse_backend::{
 };
 use guesthouse_messages::adapter::{
     ASYNC_MESSAGES, AdapterQuery, CapsQuery, DRIVER_MODEL_NUMBER, DisplayMode, FLIP_QUEUE_ANSWER_SIZE,
-    IdentityAnswer, KEEP_CPU_VIEWS, SetIoSpace, adapter_identity, description_answer, driver_caps,
-    flip_queue, guest_adapter_id, node_description, node_of, open_adapter, physical_adapter_ids,
-    segment_sizes,
+    IDENTITY_ANSWER_SIZE, INTERFACE_VERSION, IdentityAnswer, KEEP_CPU_VIEWS, Offer, SetIoSpace,
+    adapter_identity, description_answer, driver_caps, flags_for_version, flip_queue, guest_adapter_id,
+    node_description, node_of, open_adapter, physical_adapter_ids, segment_sizes,
 };
 use guesthouse_messages::address::{
     ReservationRequest, available_for_reservation, memory_answer, memory_group,
@@ -54,26 +54,73 @@ fn memory_by_process(allocations: &HashMap<u32, Allocation>, pids: &HashMap<u32,
     processes
 }
 
+/// Sets how many bytes of the identity answer the guest gets, for trying out what an older guest
+/// takes. Experimental, for Windows 10.
+const IDENTITY_BYTES_VARIABLE: &str = "GUESTHOUSE_GPUPV_IDENTITY_BYTES";
+/// What an older guest gets of the identity answer when nothing else is set: all but the host's
+/// vGPU identifier at its end, which is a guess at the older layout.
+const OLDER_IDENTITY_SIZE: usize = IDENTITY_ANSWER_SIZE - 8;
+
+fn identity_bytes_override() -> Option<usize> {
+    std::env::var(IDENTITY_BYTES_VARIABLE).ok()?.trim().parse().ok()
+}
+
+/// How much of the identity answer to send, when less than all of it: what was set, or for an
+/// older guest, the guess at its layout.
+fn identity_size(version: u32, set: Option<usize>) -> Option<usize> {
+    match set {
+        Some(size) => Some(size.min(IDENTITY_ANSWER_SIZE)),
+        None if version < INTERFACE_VERSION => Some(OLDER_IDENTITY_SIZE),
+        None => None,
+    }
+}
+
 impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub(super) fn open_adapter(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         if let Some(id) = guest_adapter_id(message) {
             log::debug!("the guest calls the adapter {id:#x}");
             self.backend.adapter_opened(id);
         }
-        open_adapter(message, out)?;
+        if let Ok(offer) = Offer::parse(message) {
+            log::info!(
+                "the guest offers interface version {} (oldest it takes {}); this host speaks {INTERFACE_VERSION}",
+                offer.version,
+                offer.last_compatible
+            );
+        }
+        self.interface_version = open_adapter(message, out)?;
+        if self.interface_version < INTERFACE_VERSION {
+            log::warn!(
+                "the guest speaks an older interface, version {}, which is untested here",
+                self.interface_version
+            );
+        }
         Ok(())
     }
 
     pub(super) fn adapter_identity(&self, out: &mut Vec<u8>) {
         let facts = self.backend.facts();
+        let wanted = if self.config.async_messages { ASYNC_MESSAGES } else { 0 }
+            | if self.config.keep_cpu_views { KEEP_CPU_VIEWS } else { 0 };
+        let flags = flags_for_version(wanted, self.interface_version);
+        if flags != wanted {
+            log::info!(
+                "identity flags {wanted:#x} cut to {flags:#x} for interface version {}",
+                self.interface_version
+            );
+        }
         let answer = IdentityAnswer {
             description: &facts.name,
             vendor: facts.card.vendor,
             device: facts.card.device,
-            flags: if self.config.async_messages { ASYNC_MESSAGES } else { 0 }
-                | if self.config.keep_cpu_views { KEEP_CPU_VIEWS } else { 0 },
+            flags,
         };
+        let start = out.len();
         adapter_identity(&answer, out);
+        if let Some(size) = identity_size(self.interface_version, identity_bytes_override()) {
+            log::info!("identity answer cut from {IDENTITY_ANSWER_SIZE} to {size} bytes");
+            out.truncate(start + size);
+        }
     }
 
     pub(super) fn is_feature_enabled(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
@@ -322,5 +369,22 @@ mod tests {
             memory_by_process(&allocations, &pids),
             [ProcessMemory { pid: 1532, bytes: 1 }, ProcessMemory { pid: 6600, bytes: 12288 }]
         );
+    }
+}
+
+#[cfg(test)]
+mod interface_version_tests {
+    use super::*;
+
+    #[test]
+    fn a_current_guest_gets_the_whole_identity() {
+        assert_eq!(identity_size(INTERFACE_VERSION, None), None);
+    }
+
+    #[test]
+    fn an_older_guest_gets_the_older_layout_unless_told_otherwise() {
+        assert_eq!(identity_size(27, None), Some(IDENTITY_ANSWER_SIZE - 8));
+        assert_eq!(identity_size(27, Some(24)), Some(24));
+        assert_eq!(identity_size(INTERFACE_VERSION, Some(10_000)), Some(IDENTITY_ANSWER_SIZE));
     }
 }
