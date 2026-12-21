@@ -103,8 +103,11 @@ impl<B: Backend, M: GuestMemory> Router<B, M> {
         let wants_reply = header.flags.wants_completion();
         let ticket = ReplyTicket { channel: channel as u8, transaction: header.transaction };
         let ticket = wants_reply.then_some(ticket);
-        let answer =
-            self.session.handle_message_reply_first(strip_extended_header(message), ticket, &mut self.reply);
+        // An older guest, as Windows 10 is, puts no header before its messages, and its first field,
+        // a message number, would be taken for one's size each time it comes to 16.
+        let message =
+            if self.session.guest_uses_extended_header() { strip_extended_header(message) } else { message };
+        let answer = self.session.handle_message_reply_first(message, ticket, &mut self.reply);
         // A handler's notices go out before its reply, the order the guest has always seen. So do
         // window events, on the reply's own channel, which QEMU handles in order.
         let sent =

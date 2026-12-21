@@ -554,6 +554,14 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.held = true;
     }
 
+    /// Whether the guest puts the small header before each message that `strip_extended_header`
+    /// takes away. Windows 11 does. An older guest, as Windows 10 (interface 27) is, doesn't, and
+    /// its first field is a message number, so stripping would cut message 16 short. Until the
+    /// adapter is opened this is the current guest's way.
+    pub fn guest_uses_extended_header(&self) -> bool {
+        self.interface_version >= guesthouse_messages::adapter::INTERFACE_VERSION
+    }
+
     /// The guest has restarted, which only a vendor's backend may care about.
     pub fn guest_restarted(&mut self) {
         self.backend.guest_restarted();
