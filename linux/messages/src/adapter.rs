@@ -96,6 +96,10 @@ pub struct IdentityAnswer<'a> {
     pub flags: u32,
 }
 
+/// Where the identity answer says how the guest gets the driver's files: its second word, after the
+/// device types.
+pub const IDENTITY_COPY_MODE_AT: usize = 4;
+
 /// The whole identity answer, as an interface-40 guest takes it.
 pub const IDENTITY_ANSWER_SIZE: usize = 16 + 8 + DESCRIPTION_CHARS * 2 + HARDWARE_ID_CHARS * 2 + 8;
 

@@ -8,9 +8,9 @@ use guesthouse_backend::{
 };
 use guesthouse_messages::adapter::{
     ASYNC_MESSAGES, AdapterQuery, CapsQuery, DRIVER_MODEL_NUMBER, DisplayMode, FLIP_QUEUE_ANSWER_SIZE,
-    IDENTITY_ANSWER_SIZE, INTERFACE_VERSION, IdentityAnswer, KEEP_CPU_VIEWS, Offer, SetIoSpace,
-    adapter_identity, description_answer, driver_caps, flags_for_version, flip_queue, guest_adapter_id,
-    node_description, node_of, open_adapter, physical_adapter_ids, segment_sizes,
+    IDENTITY_ANSWER_SIZE, IDENTITY_COPY_MODE_AT, INTERFACE_VERSION, IdentityAnswer, KEEP_CPU_VIEWS, Offer,
+    SetIoSpace, adapter_identity, description_answer, driver_caps, flags_for_version, flip_queue,
+    guest_adapter_id, node_description, node_of, open_adapter, physical_adapter_ids, segment_sizes,
 };
 use guesthouse_messages::address::{
     ReservationRequest, available_for_reservation, memory_answer, memory_group,
@@ -60,6 +60,24 @@ const IDENTITY_BYTES_VARIABLE: &str = "GUESTHOUSE_GPUPV_IDENTITY_BYTES";
 /// What an older guest gets of the identity answer when nothing else is set: all but the host's
 /// vGPU identifier at its end, which is a guess at the older layout.
 const OLDER_IDENTITY_SIZE: usize = IDENTITY_ANSWER_SIZE - 8;
+
+/// Sets the driver store copy mode the identity answer gives, which is 0 otherwise. Windows 10 asks
+/// the host for the driver's files under 0; another mode may have it use its own copy in
+/// HostDriverStore. Experimental, for Windows 10.
+const COPY_MODE_VARIABLE: &str = "GUESTHOUSE_GPUPV_COPY_MODE";
+
+fn copy_mode_override() -> Option<u32> {
+    parse_number(&std::env::var(COPY_MODE_VARIABLE).ok()?)
+}
+
+/// A number as decimal, or as hexadecimal after `0x`.
+fn parse_number(text: &str) -> Option<u32> {
+    let text = text.trim();
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
 
 fn identity_bytes_override() -> Option<usize> {
     std::env::var(IDENTITY_BYTES_VARIABLE).ok()?.trim().parse().ok()
@@ -117,6 +135,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         };
         let start = out.len();
         adapter_identity(&answer, out);
+        if let Some(mode) = copy_mode_override() {
+            log::info!("identity: the driver store copy mode is set to {mode}");
+            set_u32(out, start + IDENTITY_COPY_MODE_AT, mode);
+        }
         if let Some(size) = identity_size(self.interface_version, identity_bytes_override()) {
             log::info!("identity answer cut from {IDENTITY_ANSWER_SIZE} to {size} bytes");
             out.truncate(start + size);
@@ -375,6 +397,13 @@ mod tests {
 #[cfg(test)]
 mod interface_version_tests {
     use super::*;
+
+    #[test]
+    fn a_copy_mode_reads_as_decimal_or_hex() {
+        assert_eq!(parse_number(" 2 "), Some(2));
+        assert_eq!(parse_number("0x10"), Some(16));
+        assert_eq!(parse_number("two"), None);
+    }
 
     #[test]
     fn a_current_guest_gets_the_whole_identity() {
