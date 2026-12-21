@@ -552,7 +552,11 @@ mod tests {
         }
         assert_eq!(smt_threads(&scratch.path("plain")), 1);
         assert_eq!(smt_threads(&scratch.path("smt2")), 2);
-        assert_eq!(smt_threads(&scratch.path("missing")), 1, "a PC that says nothing has no threads to count");
+        assert_eq!(
+            smt_threads(&scratch.path("missing")),
+            1,
+            "a PC that says nothing has no threads to count"
+        );
     }
 
     #[test]
@@ -561,7 +565,8 @@ mod tests {
         // Four cores of two threads, the second threads last: 0 and 4 share a core, and so on.
         for cpu in 0..8u32 {
             let (first, second) = (cpu % 4, cpu % 4 + 4);
-            scratch.write(&format!("smt/cpu{cpu}/topology/thread_siblings_list"), format!("{first},{second}\n"));
+            scratch
+                .write(&format!("smt/cpu{cpu}/topology/thread_siblings_list"), format!("{first},{second}\n"));
         }
         // A kernel that says core_cpus_list is read from that.
         scratch.write("smt/cpu9/topology/core_cpus_list", "9-10\n");

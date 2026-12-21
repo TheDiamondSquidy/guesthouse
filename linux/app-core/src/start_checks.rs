@@ -193,7 +193,11 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
         let present = host::cpus_present(&context.cpus);
         let missing: Vec<u32> = chosen.iter().copied().filter(|cpu| !present.contains(cpu)).collect();
         (!missing.is_empty()).then(|| {
-            format!("This PC has no CPU {}. Choose from {}.", host::cpu_list(&missing), host::cpu_list(&present))
+            format!(
+                "This PC has no CPU {}. Choose from {}.",
+                host::cpu_list(&missing),
+                host::cpu_list(&present)
+            )
         })
     };
     let emulator = host::parse_cpu_list(&machine.emulator_cpus).unwrap_or_default();

@@ -11,7 +11,8 @@ fn smt_pc(scratch: &Scratch, context: &mut crate::context::Context) {
     for cpu in 0..8u32 {
         let (first, second) = (cpu % 4, cpu % 4 + 4);
         scratch.write(&format!("smtcpus/cpu{cpu}/topology/core_cpus_list"), format!("{first},{second}\n"));
-        scratch.write(&format!("smtcpus/cpu{cpu}/topology/thread_siblings_list"), format!("{first},{second}\n"));
+        scratch
+            .write(&format!("smtcpus/cpu{cpu}/topology/thread_siblings_list"), format!("{first},{second}\n"));
     }
     context.cpus = scratch.path("smtcpus");
 }
@@ -47,7 +48,12 @@ fn emulator_cpus_say_where_qemus_own_threads_go() {
     let scratch = Scratch::new();
     let mut context = plain_task_context(&scratch);
     smt_pc(&scratch, &mut context);
-    let chosen = Machine { pin_cpus: "0-1".to_owned(), emulator_cpus: "6,7".to_owned(), cores: 2, ..machine(&context) };
+    let chosen = Machine {
+        pin_cpus: "0-1".to_owned(),
+        emulator_cpus: "6,7".to_owned(),
+        cores: 2,
+        ..machine(&context)
+    };
     let plan = plan_for(&context, &chosen, Boot::Gpu);
     assert_eq!(plan.vcpu_pins, vec![0, 1]);
     assert_eq!(plan.pin.as_deref(), Some("6-7"));

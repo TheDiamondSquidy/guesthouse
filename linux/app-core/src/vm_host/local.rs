@@ -178,6 +178,9 @@ impl LocalHost<'_> {
 
     fn spawn_qemu(&self, plan: &VmPlan, memory: Option<&GuestMemory>, handed: &Handed) -> Result<Child> {
         super::qemu_probe::check(plan)?;
+        if let Some(glass) = &plan.looking_glass {
+            glass.prepare()?;
+        }
         self.spawn_tpm(plan)?;
         // QEMU's output and the guest's serial port go through pipes into files held to a size.
         let output =

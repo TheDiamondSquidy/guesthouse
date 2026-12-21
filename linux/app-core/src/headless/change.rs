@@ -28,12 +28,13 @@ use std::path::{Path, PathBuf};
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
 const FOLLOWS_THIS_PC: &str = "Use the entire CPU is on, so the cores follow this PC. Turn it off first, in the \
                                app's Hardware settings under Processor and Memory.";
-const SETTINGS: [&str; 36] = [
+const SETTINGS: [&str; 37] = [
     "cores",
     "ram",
     PROFILE,
     "vram",
     "vram-whole-card",
+    crate::vm_args::looking_glass::SETTING,
     "screen",
     "refresh",
     "network",
@@ -255,6 +256,19 @@ pub(super) fn set(
             if machine.vram_gib > most {
                 machine.vram_gib = most;
             }
+        }
+        crate::vm_args::looking_glass::SETTING => {
+            only_for_windows(&machine, key)?;
+            must_be_off(context, &machine)?;
+            let mib = if value == "off" { 0 } else { whole_number(key, value.trim_end_matches(['M', 'm']))? };
+            if !crate::vm_args::looking_glass::valid_size(mib) {
+                return Err(Failure(format!(
+                    "{key} is off, or a size in MiB that is a power of two from {} to {}, as 64 or 128.",
+                    crate::vm_args::looking_glass::SMALLEST_MIB,
+                    crate::vm_args::looking_glass::LARGEST_MIB
+                )));
+            }
+            machine.looking_glass_mib = mib;
         }
         "sound" => {
             only_for_windows(&machine, key)?;
@@ -625,6 +639,14 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
             if machine.vram_gib == 0 { "no cap".to_owned() } else { format!("{} GiB", machine.vram_gib) };
         line(out, "vram", &cap)?;
         line(out, "vram-whole-card", &switch(machine.vram_whole_card))?;
+        let glass = match machine.looking_glass_mib {
+            0 => "off".to_owned(),
+            mib => format!(
+                "{mib} MiB at {}",
+                context.paths.shared_memory.join(crate::vm_args::looking_glass::FILE_NAME).display()
+            ),
+        };
+        line(out, crate::vm_args::looking_glass::SETTING, &glass)?;
         line(out, "screen", &machine.screen)?;
         line(out, "refresh", &format!("{} Hz", machine.refresh_hz))?;
         line(out, "sound", &switch(machine.sound))?;

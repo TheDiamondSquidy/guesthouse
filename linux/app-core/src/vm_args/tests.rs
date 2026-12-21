@@ -990,3 +990,28 @@ fn full_cpu_uses_the_available_threads_and_restores_the_saved_count() {
         assert_eq!(VmPlan::new(&ctx, &machine, Boot::Gpu, slots::first(), 0).cores, 4);
     }
 }
+
+#[test]
+fn looking_glass_adds_its_shared_memory_last_and_the_jail_lets_qemu_open_it() {
+    let (_scratch, without) = plan(&windows(), Boot::Gpu);
+    assert!(!without.qemu_arguments().iter().any(|word| word.contains("ivshmem")), "off by default");
+    let (_scratch, with) = plan(&Machine { looking_glass_mib: 64, ..windows() }, Boot::Gpu);
+    let words = with.qemu_arguments();
+    let device = words.iter().position(|word| word == "ivshmem-plain,memdev=looking-glass").unwrap();
+    assert_eq!(words[device - 1], "-device");
+    assert!(words[device - 2].contains("/looking-glass,size=64M,share=on"), "{}", words[device - 2]);
+    assert_eq!(device, words.len() - 1, "last, so the guest's other devices keep their places");
+    assert_eq!(words.len(), without.qemu_arguments().len() + 4, "and nothing else is added");
+    let glass = with.looking_glass.clone().unwrap();
+    let rules = format!(
+        "{:?}",
+        with.qemu_jail_plan(&super::QemuJail {
+            launcher: "/p/guesthouse-jail".into(),
+            namespaces: true,
+            qemu_sandbox: true,
+            sound_socket: None,
+            backing_files: Vec::new(),
+        })
+    );
+    assert!(rules.contains(&glass.path.display().to_string()), "{rules}");
+}

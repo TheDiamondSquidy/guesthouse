@@ -13,6 +13,7 @@ mod disk_node;
 mod drive_rules;
 mod drives;
 mod forwarding_jail;
+pub mod looking_glass;
 mod macos;
 mod nic;
 mod own_linux;
@@ -206,6 +207,8 @@ pub struct VmPlan {
     pub vcpu_pins: Vec<u32>,
     /// Whether the guest's CPU takes the host's invariant TSC and cache sizes.
     pub cpu_tuning: bool,
+    /// The shared memory for Looking Glass, if the machine has it on.
+    pub looking_glass: Option<looking_glass::LookingGlass>,
     /// Expose two threads per guest core with either paired pins or shared guest SMT.
     pub thread_pairs: bool,
     /// This PC's CPU tells a guest of its threads only when asked to (AMD's `topoext`).
@@ -346,6 +349,10 @@ impl VmPlan {
             pin: None,
             vcpu_pins: Vec::new(),
             cpu_tuning: machine.cpu_tuning,
+            looking_glass: looking_glass::LookingGlass::for_setting(
+                &context.paths.shared_memory,
+                machine.looking_glass_mib,
+            ),
             thread_pairs,
             topoext: thread_pairs && crate::pin_layout::has_topoext(&context.processes),
             share: Some(machine.share.clone()).filter(|share| !share.is_empty()),

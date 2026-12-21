@@ -385,6 +385,10 @@ pub struct Machine {
     /// domain with `cache mode="passthrough"` does. Windows machines only. Left out of the file when off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cpu_tuning: bool,
+    /// The size in MiB of the shared memory Looking Glass gets, an IVSHMEM device backed by a file
+    /// in the shared memory folder. Zero, the default, is off. Left out of the file when off.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub looking_glass_mib: u32,
 }
 
 impl Machine {
@@ -460,6 +464,7 @@ impl Machine {
             pin_cpus: String::new(),
             emulator_cpus: String::new(),
             cpu_tuning: false,
+            looking_glass_mib: 0,
         }
     }
 
